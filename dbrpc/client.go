@@ -46,6 +46,9 @@ type Client struct {
 	// every newer feature as one the server lacks -- a statement about the server, made
 	// from a fact about this client. See featureRefusal.
 	peerAttrsGiven bool
+	// noWireNames keeps wire-row streams in the inline-names form even against a server that
+	// offers the name table (see wirenames.go). Set only by tests, to compare the two forms.
+	noWireNames bool
 
 	// Observer, if set before use, receives a timing breakdown for each completed unary
 	// call. It lets an embedder (e.g. a collector's Prometheus metrics) localize where a

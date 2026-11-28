@@ -54,6 +54,9 @@ func AppendInternedFromInline(dst []byte, src Ad, t *InternTable, hot map[uint32
 	if !c.ok {
 		return dst, false
 	}
+	if len(hot) == 0 {
+		return appendInternedNoHot(dst, c, t, n)
+	}
 
 	entries := getScratch()
 	defer func() { putScratch(entries) }()
@@ -77,6 +80,30 @@ func AppendInternedFromInline(dst []byte, src Ad, t *InternTable, hot map[uint32
 		return dst, false
 	}
 	return frame(dst, 0 /* interned: no flags */, hots, int(n), entries), true
+}
+
+// appendInternedNoHot is AppendInternedFromInline with no hot header. The header is then known
+// before any entry, so the entries are written straight into dst: no scratch region, no second
+// copy, and nothing allocated per record. On failure dst is returned as it was passed.
+func appendInternedNoHot(dst []byte, c *cursor, t *InternTable, n uint64) ([]byte, bool) {
+	base := len(dst)
+	dst = append(dst, magicByte, formatVer, 0 /* interned: no flags */)
+	dst = binary.AppendUvarint(dst, 0) // hot header: empty
+	dst = binary.AppendUvarint(dst, n)
+	for i := uint64(0); i < n && c.ok; i++ {
+		name := c.readNameBytes()
+		if !c.ok {
+			return dst[:base], false
+		}
+		dst = binary.AppendUvarint(dst, uint64(t.InternBytes(name)))
+		if !transcodeNode(c, &dst, t, 0) {
+			return dst[:base], false
+		}
+	}
+	if !c.ok {
+		return dst[:base], false
+	}
+	return dst, true
 }
 
 // transcodeNode copies one node from c to out, rewriting the inline-name variants into their

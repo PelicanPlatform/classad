@@ -576,6 +576,13 @@ func (c *Client) QueryRawWireRefsStream(ctx context.Context, table, constraint s
 }
 
 func (c *Client) queryRawWireStream(ctx context.Context, o op, flags uint32, table, constraint string, attrs []string, limit int, redact bool, yield func(row []byte) bool) error {
+	// The name-table form rides opQueryRawWireOpts's flags word, so a plain request moves to
+	// that opcode when the server offers it; opQueryRawWire's frame has no room for a flag.
+	var names *wireNameDec
+	if c.wireNamesWanted() {
+		o, flags = opQueryRawWireOpts, flags|wireFlagNames
+		names = newWireNameDec(attrs)
+	}
 	build := func(id uint64) []byte {
 		b := putStr(req(id, o), table)
 		b = putI32(b, int32(limit))
@@ -614,10 +621,20 @@ func (c *Client) queryRawWireStream(ctx context.Context, o op, flags uint32, tab
 			switch status {
 			case stStream:
 				n := int(body.i32())
+				rows, nerr := names.frameRows(body, n)
+				if nerr != nil {
+					drain(ch)
+					return nerr
+				}
 				for i := 0; i < n; i++ {
-					row := body.bytesRef()
-					if body.err != nil {
+					row := rows.bytesRef()
+					if rows.err != nil {
 						return errShort
+					}
+					row, nerr = names.row(row)
+					if nerr != nil {
+						drain(ch)
+						return nerr
 					}
 					if !yield(row) {
 						drain(ch)
@@ -765,6 +782,13 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 	// (the row count is patched at flush), so a steady stream allocates nothing
 	// and copies each row exactly once -- write() hands the buffer to a
 	// synchronous, non-retaining WriteMsg, making reuse safe.
+	//
+	// A names stream rewrites each row to the interned form and appends the frame's new names
+	// at flush; their bytes are inside the budget (see wirenames.go).
+	var names *wireNameEnc
+	if flags&wireFlagNames != 0 {
+		names = newWireNameEnc(attrs)
+	}
 	head := respHead(reqID, stStream)
 	countAt := len(head)
 	frame := make([]byte, 0, WireBatchBudget+countAt+64)
@@ -779,6 +803,7 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 			return
 		}
 		binary.LittleEndian.PutUint32(frame[countAt:countAt+4], uint32(rows))
+		frame = names.appendTrailer(frame)
 		write(frame)
 		begin()
 		rows = 0
@@ -788,10 +813,12 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 		if cancelled(ctx) {
 			return
 		}
-		if rows > 0 && payloadLen()+4+len(row) > WireBatchBudget {
+		out, trailer := names.encode(row)
+		if rows > 0 && payloadLen()+4+len(out)+trailer > WireBatchBudget {
 			flush()
 		}
-		frame = putBytes(frame, row)
+		frame = putBytes(frame, out)
+		names.accept()
 		rows++
 		n++
 		if limit > 0 && n >= limit {

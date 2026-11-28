@@ -51,6 +51,9 @@ type InternTable struct {
 	// func(uint32) (string, bool) otherwise allocates a closure per call -- once per node
 	// decoded, which on a row walk is per attribute of per record.
 	resolve func(uint32) (string, bool)
+	// exact disables case folding: "Owner" and "OWNER" get different ids, so an id resolves
+	// back to the exact spelling it was interned from. See NewInternTableExact.
+	exact bool
 }
 
 // internEntry is one id's published state: its canonical (first-seen) casing and
@@ -83,6 +86,24 @@ func NewInternTableWithPrivacy(privacy func(string) bool) *InternTable {
 	return t
 }
 
+// NewInternTableExact returns an empty table that does NOT fold case: each distinct spelling
+// gets its own id. It is for a transport that rewrites names to ids and back and must hand the
+// reader the bytes the writer had -- a folding table would respell every later casing of a name
+// as its first one, which a ClassAd reads the same and renders differently.
+func NewInternTableExact() *InternTable {
+	t := NewInternTableWithPrivacy(nil)
+	t.exact = true
+	return t
+}
+
+// fold is the byFold key for name.
+func (t *InternTable) fold(name string) string {
+	if t.exact {
+		return name
+	}
+	return strings.ToLower(name)
+}
+
 // Intern returns the id for name, allocating a new id (and recording name's
 // casing) the first time a fold-equal name is seen.
 func (t *InternTable) Intern(name string) uint32 {
@@ -96,7 +117,7 @@ func (t *InternTable) Intern(name string) uint32 {
 	}
 
 	// Slow path: fold and look up or allocate.
-	fold := strings.ToLower(name)
+	fold := t.fold(name)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// Re-check byExact in case a concurrent Intern added it since the RUnlock.
@@ -147,7 +168,7 @@ func (t *InternTable) LookupID(name string) (uint32, bool) {
 	if id, ok := t.byExact[name]; ok { // exact-casing hit: no fold needed
 		return id, true
 	}
-	id, ok := t.byFold[strings.ToLower(name)]
+	id, ok := t.byFold[t.fold(name)]
 	return id, ok
 }
 

@@ -59,6 +59,14 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 	if c.Supports(FeatTopKRows) == SupportNo {
 		return nil, ErrTopKRowsUnsupported
 	}
+	var names *wireNameDec
+	if c.wireNamesWanted() {
+		names = newWireNameDec(spec.Attrs)
+	}
+	// pending are this frame's rows on a names stream: aliases of the frame, re-inlined into
+	// owned copies once the frame's trailer has been read.
+	type pendingRow struct{ group, row int }
+	var pending []pendingRow
 	build := func(id uint64) []byte {
 		b := putStr(req(id, opTopKRows), table)
 		b = putStr(b, constraint)
@@ -80,6 +88,9 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 		b = putI32(b, int32(len(spec.Attrs)))
 		for _, a := range spec.Attrs {
 			b = putStr(b, a)
+		}
+		if names != nil {
+			b = putU8(b, byte(wireFlagNames))
 		}
 		return b
 	}
@@ -107,6 +118,7 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 			switch status {
 			case stStream:
 				n := int(body.i32())
+				pending = pending[:0]
 				for i := 0; i < n; i++ {
 					switch body.u8() {
 					case topKItemGroup:
@@ -143,8 +155,14 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 						}
 						// bytesRef aliases the frame, which is reused; a kept row is
 						// copied. There are at most K per group, which is the point.
-						out[len(out)-1].Rows = append(out[len(out)-1].Rows,
-							append([]byte(nil), row...))
+						// A names stream's row is copied when it is re-inlined, below.
+						g := &out[len(out)-1]
+						if names != nil {
+							pending = append(pending, pendingRow{len(out) - 1, len(g.Rows)})
+							g.Rows = append(g.Rows, row)
+							continue
+						}
+						g.Rows = append(g.Rows, append([]byte(nil), row...))
 					default:
 						drain(ch)
 						return nil, errShort
@@ -152,6 +170,20 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 				}
 				if body.err != nil {
 					return nil, errShort
+				}
+				if names != nil {
+					if err := names.readNames(body); err != nil {
+						drain(ch)
+						return nil, err
+					}
+					for _, p := range pending {
+						row, err := names.row(out[p.group].Rows[p.row])
+						if err != nil {
+							drain(ch)
+							return nil, err
+						}
+						out[p.group].Rows[p.row] = append([]byte(nil), row...)
+					}
 				}
 			case stStreamEnd:
 				return out, c.streamEnd(strm)
@@ -201,7 +233,9 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 	for i := range attrs {
 		attrs[i] = r.str()
 	}
-	if r.err != nil {
+	// The wire-row flags trail the request, optional; unknown bits are refused.
+	flags, _ := r.optU8()
+	if r.err != nil || uint32(flags)&^wireFlagNames != 0 {
 		write(respBad(reqID))
 		return
 	}
@@ -275,7 +309,11 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 	if cancelled(ctx) {
 		return
 	}
-	writeTopKRows(reqID, rows, write)
+	var names *wireNameEnc
+	if uint32(flags)&wireFlagNames != 0 {
+		names = newWireNameEnc(attrs)
+	}
+	writeTopKRows(reqID, rows, write, names)
 }
 
 // writeTopKRows streams the groups and terminates the stream.
@@ -284,7 +322,10 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 // K rows and K is the caller's number: one frame per group would overrun MaxMessageSize for a
 // large K, and one frame per ROW would send a frame per row for a small one. Batching by bytes
 // is right at both ends, and a group simply continues into the next frame.
-func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byte)) {
+//
+// names, when not nil, rewrites each row to the interned form and trails each frame with its
+// new names, inside the budget (see wirenames.go).
+func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byte), names *wireNameEnc) {
 	head := respHead(reqID, stStream)
 	countAt := len(head)
 	frame := make([]byte, 0, WireBatchBudget+countAt+64)
@@ -299,6 +340,7 @@ func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byt
 			return
 		}
 		binary.LittleEndian.PutUint32(frame[countAt:countAt+4], uint32(items))
+		frame = names.appendTrailer(frame)
 		write(frame)
 		begin()
 	}
@@ -322,11 +364,13 @@ func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byt
 		for _, row := range g.Rows {
 			// A group HEADER is never split from its own frame's start, but its rows
 			// may land in later frames -- the client carries the open group across.
-			if items > 0 && payloadLen()+5+len(row) > WireBatchBudget {
+			out, trailer := names.encode(row)
+			if items > 0 && payloadLen()+5+len(out)+trailer > WireBatchBudget {
 				flush()
 			}
 			frame = append(frame, topKItemRow)
-			frame = putBytes(frame, row)
+			frame = putBytes(frame, out)
+			names.accept()
 			items++
 		}
 	}

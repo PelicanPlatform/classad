@@ -340,6 +340,13 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		return
 	}
 	wantStats := readJoinStatsByte(r)
+	// The wire-row flags follow the stats byte, as optional as it is. Unknown bits are refused
+	// as opQueryRawWireOpts refuses them.
+	flags, _ := r.optU8()
+	if uint32(flags)&^wireFlagNames != 0 {
+		write(respBad(reqID))
+		return
+	}
 
 	var stats db.JoinStats
 	if qlog != nil {
@@ -378,6 +385,13 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	// Rows build directly into one reused frame buffer behind a reserved header (the row
 	// count is patched at flush), so a steady stream allocates nothing and copies each row
 	// exactly once -- write hands the buffer to a synchronous, non-retaining WriteMsg.
+	//
+	// A names stream has no projection list to seed from -- a joined row's names are the
+	// sides' -- so every name goes through the stream's table (see wirenames.go).
+	var names *wireNameEnc
+	if uint32(flags)&wireFlagNames != 0 {
+		names = newWireNameEnc(nil)
+	}
 	head := respHead(reqID, stStream)
 	countAt := len(head)
 	frame := make([]byte, 0, WireBatchBudget+countAt+64)
@@ -392,6 +406,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 			return
 		}
 		binary.LittleEndian.PutUint32(frame[countAt:countAt+4], uint32(rows))
+		frame = names.appendTrailer(frame)
 		write(frame)
 		begin()
 		rows = 0
@@ -401,10 +416,12 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		if cancelled(ctx) {
 			return
 		}
-		if rows > 0 && payloadLen()+4+len(row) > WireBatchBudget {
+		out, trailer := names.encode(row)
+		if rows > 0 && payloadLen()+4+len(out)+trailer > WireBatchBudget {
 			flush()
 		}
-		frame = putBytes(frame, row)
+		frame = putBytes(frame, out)
+		names.accept()
 		rows++
 	}
 	flush()
@@ -784,7 +801,22 @@ func (c *Client) joinWire(ctx context.Context, jr JoinRequest, redact bool, yiel
 		return err
 	}
 	wantStats := c.wantJoinStats(rep)
-	_, ch, strm, err := c.callStream(ctx, joinFrameOp(jr, o, layout, true, redact, wantStats))
+	build := joinFrameOp(jr, o, layout, true, redact, wantStats)
+	var names *wireNameDec
+	if c.wireNamesWanted() {
+		// The flags byte follows the stats byte, so the stats byte is written even when no
+		// trailer is asked for.
+		names = newWireNameDec(nil)
+		plain := build
+		build = func(id uint64) []byte {
+			b := plain(id)
+			if !wantStats {
+				b = putU8(b, 0)
+			}
+			return putU8(b, byte(wireFlagNames))
+		}
+	}
+	_, ch, strm, err := c.callStream(ctx, build)
 	if err != nil {
 		return err
 	}
@@ -804,10 +836,20 @@ func (c *Client) joinWire(ctx context.Context, jr JoinRequest, redact bool, yiel
 			switch status {
 			case stStream:
 				n := int(body.i32())
+				rows, nerr := names.frameRows(body, n)
+				if nerr != nil {
+					drain(ch)
+					return nerr
+				}
 				for i := 0; i < n; i++ {
-					row := body.bytesRef()
-					if body.err != nil {
+					row := rows.bytesRef()
+					if rows.err != nil {
 						return errShort
+					}
+					row, nerr = names.row(row)
+					if nerr != nil {
+						drain(ch)
+						return nerr
 					}
 					if !yield(row) {
 						drain(ch)

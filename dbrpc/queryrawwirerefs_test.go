@@ -410,12 +410,14 @@ func TestQueryRawWireUnknownFlagIsRefused(t *testing.T) {
 		}
 	}
 
-	// The bit this server implements is served.
-	if err := send(wireFlagRefs); err != nil {
-		t.Fatalf("wireFlagRefs: %v", err)
+	// The bits this server implements are served.
+	for _, flags := range []uint32{wireFlagRefs, wireFlagNames, wireFlagRefs | wireFlagNames} {
+		if err := send(flags); err != nil {
+			t.Fatalf("flags %#x: %v", flags, err)
+		}
 	}
 	// An unimplemented bit, alone or alongside a known one, is refused.
-	for _, flags := range []uint32{1 << 31, wireFlagRefs | 1<<1} {
+	for _, flags := range []uint32{1 << 31, wireFlagRefs | 1<<2} {
 		if err := send(flags); !errors.Is(err, ErrRawWireUnsupported) {
 			t.Errorf("flags %#x: err = %v, want the stBadReq refusal", flags, err)
 		}
