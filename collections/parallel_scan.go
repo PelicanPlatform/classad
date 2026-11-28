@@ -59,8 +59,9 @@ func (c *Collection) gatherTasks() (tasks []scanTask, totalBytes int, release fu
 // before any worker starts.
 func (c *Collection) gatherTasksPruned(qp queryPlan) (tasks []scanTask, totalBytes int, release func()) {
 	var pinned [][]segWindow
+	ph := qp.phases() // the release closure captures this alone: capturing qp would move the plan to the heap
 	for _, sh := range c.shards {
-		s0, wins := sh.snapshotFor(qp.ph)
+		s0, wins := sh.snapshotFor(ph)
 		if len(wins) == 0 {
 			continue
 		}
@@ -73,7 +74,7 @@ func (c *Collection) gatherTasksPruned(qp queryPlan) (tasks []scanTask, totalByt
 	}
 	return tasks, totalBytes, func() {
 		for _, w := range pinned {
-			releaseWindowsFor(w, qp.ph)
+			releaseWindowsFor(w, ph)
 		}
 	}
 }

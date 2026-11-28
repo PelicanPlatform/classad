@@ -43,7 +43,7 @@ func (c *Collection) ScanRawProjectedStats(projection []string, chaseRefs, redac
 		p := c.newRawProjector(projection, chaseRefs, redact)
 		emit := c.yieldRawProjected(yield, p)
 		// No query, so every record is a candidate for the columnar projection (see rawProjPlan).
-		q := queryPlan{proj: c.rawProjPlan(projection, chaseRefs), sealed: sealedUseFor(redact), stats: stats, ph: ph}
+		q := queryPlan{proj: c.rawProjPlan(projection, chaseRefs), sealed: sealedUseFor(redact), stats: stats}
 		ph.Record(PhasePlan, m)
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {

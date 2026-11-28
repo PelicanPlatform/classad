@@ -37,10 +37,6 @@ type queryPlan struct {
 	// stats, when non-nil, accumulates per-scan work counts for EXPLAIN ANALYZE. nil on the
 	// normal path (no overhead beyond nil checks).
 	stats *ScanStats
-	// ph, when non-nil, receives the scan's phase timings (stats.Phases, see QueryPhases). Held
-	// apart from stats because the parallel paths swap stats for a per-worker block, and the
-	// phases belong to the query goroutine alone: workerPlan drops it.
-	ph *QueryPhases
 	// fold is this plan for the query's CurrentTime-folded form (vm.Query.Folded), evaluated in
 	// windows proven free of CurrentTime (segWindow.ctFree); nil when the query has none. It shares
 	// the plan's wireScope, projection and stats. See at.
@@ -100,7 +96,6 @@ func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats,
 		proj:     proj,
 		probes:   q.Probes(),
 		stats:    stats,
-		ph:       ph,
 		sealed:   sealedUseFor(redact),
 	}
 	qp.noColDecide = redact && c.keylessComputedHides(q)
@@ -112,6 +107,14 @@ func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats,
 	}
 	return qp
 }
+
+// phases is the plan's phase sink: its stats block's (ScanStats.Phases), nil when the scan is not
+// timed. Read through stats rather than held in a field of its own: the plan is captured by value
+// in the parallel workers' closures, and a field more would push it over the size the compiler
+// captures by value, moving it to the heap on every fan-out, timed or not. The phases belong to the
+// query goroutine alone, and they follow from that too: a worker's plan carries the worker's own
+// stats block (or none), which has no phases.
+func (qp *queryPlan) phases() *QueryPhases { return qp.stats.phases() }
 
 // prunesCT reports whether qp's probes were computed with CurrentTime folded to the pinned time
 // (vm.Query.ReadsCurrentTime), so they may prune only a window proven free of CurrentTime.
@@ -145,7 +148,6 @@ func (c *Collection) workerPlan(qp queryPlan) queryPlan {
 	qp.ws = ws
 	qp.resolver = ws.resolve
 	qp.stats = nil
-	qp.ph = nil
 	// The projection plan caches one segment's resolved id space IN ITSELF (projPlan.localWanted),
 	// so despite its name it is execution state and not program. Workers steal different segments,
 	// so a shared one is both a data race on the cache fields and a chance to narrow a record with
@@ -158,7 +160,7 @@ func (c *Collection) workerPlan(qp queryPlan) queryPlan {
 	}
 	if qp.fold != nil {
 		f := *qp.fold
-		f.m, f.ws, f.resolver, f.stats, f.ph, f.proj = f.q.Matcher(), ws, ws.resolve, nil, nil, qp.proj
+		f.m, f.ws, f.resolver, f.stats, f.proj = f.q.Matcher(), ws, ws.resolve, nil, qp.proj
 		qp.fold = &f
 	}
 	return qp
@@ -197,13 +199,13 @@ func (rp readPlan) disjunctive() bool { return rp.groups != nil }
 // trace can draw both: the catch-up builds index entries for records written since the last
 // seal, which is work of a different kind and can dwarf the planning itself.
 func (c *Collection) planReadQuery(qp queryPlan) readPlan {
-	m := qp.ph.Mark()
+	m := qp.phases().Mark()
 	rp := c.planReadShape(qp)
-	qp.ph.Record(PhasePlan, m)
+	qp.phases().Record(PhasePlan, m)
 	if rp.disjunctive() || (len(rp.usable) > 0 && !unsatisfiable(rp.usable)) {
-		m = qp.ph.Mark()
+		m = qp.phases().Mark()
 		c.catchUpIndexes()
-		qp.ph.Record(PhaseIndexCatchUp, m)
+		qp.phases().Record(PhaseIndexCatchUp, m)
 	}
 	return rp
 }

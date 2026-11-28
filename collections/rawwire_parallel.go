@@ -52,7 +52,11 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 // runParallelWireQuery times itself: the snapshot, the waits for workers and the rows handed on,
 // with the workers' own time summed apart.
 func (c *Collection) runParallelWireScanAs(sel *wireSubsetSelector, needed int, ph *QueryPhases, yield func([]byte) bool) bool {
-	tasks, totalBytes, release := c.gatherTasksPruned(queryPlan{ph: ph})
+	var gq queryPlan
+	if ph != nil {
+		gq.stats = &ScanStats{Phases: ph} // timed: its counts are discarded, as the unconstrained scan's always were
+	}
+	tasks, totalBytes, release := c.gatherTasksPruned(gq)
 	W := 0
 	if c.qsem != nil && len(tasks) >= 2 && totalBytes >= c.parallelMinBytes {
 		want := c.queryPar
@@ -82,10 +86,7 @@ func (c *Collection) runParallelWireScanAs(sel *wireSubsetSelector, needed int, 
 	// silently and only on the parallel path.
 	seal := c.renderKey(sel.redact)
 
-	var workerBusy []time.Duration
-	if ph != nil {
-		workerBusy = make([]time.Duration, W)
-	}
+	workerBusy := workerBusySlots(ph, W)
 	results := make(chan wireRowBatch, W)
 	// Arena free-list: the consumer recycles drained batches back to the workers,
 	// so a steady scan reuses ~2W arenas total instead of allocating one per 64KB

@@ -1787,8 +1787,8 @@ func (c *Collection) scanShardIndexed(sh *shard, usable []usableProbe, qp queryP
 		// so an impossible query costs no pins, no page faults, and no decompression.
 		return true
 	}
-	s0, wins := sh.snapshotFor(qp.ph)
-	defer releaseWindowsFor(wins, qp.ph)
+	s0, wins := sh.snapshotFor(qp.phases())
+	defer releaseWindowsFor(wins, qp.phases())
 	// Zone-prune before walking candidates, exactly as the scan does. The index's own
 	// per-segment skip (skipsPrefix) only reaches segments whose index covers the probe; a
 	// segment sealed before the attribute was indexed has no postings to consult and would
@@ -1800,13 +1800,13 @@ func (c *Collection) scanShardIndexed(sh *shard, usable []usableProbe, qp queryP
 	walk := c.zoneWalk(wins, qp)
 	visit, stopped := c.refVisitor(s0, qp, emit)
 	ct := qp.prunesCT()
-	m := qp.ph.Mark()
+	m := qp.phases().Mark()
 	src := conjCandidates{usable: usable, ds: c.newDeltaScope(sh, s0, walk, usable, ct), ct: ct}
-	qp.ph.Record(PhaseIndexProbe, m)
+	qp.phases().Record(PhaseIndexProbe, m)
 	// The walk is PhaseRecords net of the per-segment probes forEachCandidateRef records inside it.
-	m = qp.ph.Mark()
+	m = qp.phases().Mark()
 	c.forEachCandidateRef(s0, walk, src, c.reverseScan, qp.stats, visit)
-	qp.ph.Record(PhaseRecords, m)
+	qp.phases().Record(PhaseRecords, m)
 	return !stopped()
 }
 
@@ -2067,16 +2067,16 @@ func (c *Collection) scanShardIndexedGroups(sh *shard, groups [][]usableProbe, p
 	if none {
 		return true // every disjunct is impossible: the union is empty
 	}
-	s0, wins := sh.snapshotFor(qp.ph)
-	defer releaseWindowsFor(wins, qp.ph)
+	s0, wins := sh.snapshotFor(qp.phases())
+	defer releaseWindowsFor(wins, qp.phases())
 	walk := c.zoneWalkGroups(wins, qp, plan)
 	visit, stopped := c.refVisitor(s0, qp, emit)
-	m := qp.ph.Mark()
+	m := qp.phases().Mark()
 	src := c.newGroupCandidates(sh, s0, walk, groups, qp.prunesCT())
-	qp.ph.Record(PhaseIndexProbe, m)
-	m = qp.ph.Mark()
+	qp.phases().Record(PhaseIndexProbe, m)
+	m = qp.phases().Mark()
 	c.forEachCandidateRef(s0, walk, src, c.reverseScan, qp.stats, visit)
-	qp.ph.Record(PhaseRecords, m)
+	qp.phases().Record(PhaseRecords, m)
 	return !stopped()
 }
 
@@ -2085,8 +2085,8 @@ func (c *Collection) scanShardIndexedGroups(sh *shard, groups [][]usableProbe, p
 func (c *Collection) zoneWalkGroups(wins []segWindow, qp queryPlan, plan []vm.ProbeGroup) []segWindow {
 	walk := wins
 	if c.hasZones.Load() {
-		m := qp.ph.Mark()
-		defer qp.ph.Record(PhaseZonePrune, m)
+		m := qp.phases().Mark()
+		defer qp.phases().Record(PhaseZonePrune, m)
 		ct := qp.prunesCT()
 		walk = make([]segWindow, 0, len(wins))
 		for _, w := range wins {

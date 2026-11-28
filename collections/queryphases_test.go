@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -185,5 +186,43 @@ func TestPhaseNames(t *testing.T) {
 			t.Errorf("phase %d has name %q", ph, n)
 		}
 		seen[n] = true
+	}
+}
+
+// The phases of a serial scan land where they happen, not merely somewhere: planning is one
+// stretch a trace can draw (every part of it recorded, back to back), the snapshot is taken before
+// the walk rather than only released after it, and an index-candidate walk times its per-segment
+// probes inside the walk, not only the delta scope set up before it. Each is a property the
+// accounted fraction cannot see, because the time a missing interval would have claimed still
+// lands in a neighbouring phase. Retried because a preemption between two back-to-back intervals
+// can open a gap no code put there.
+func TestPhasesLandWhereTheyHappen(t *testing.T) {
+	c := phaseFixture(t, 20000, 1)
+	scans := phaseScans(t)
+	for _, name := range []string{"wire refs", "wire refs indexed", "project", "raw projected refs"} {
+		var problems []string
+		for range 3 {
+			var ph QueryPhases
+			scans[name](c, &ScanStats{Phases: &ph})
+			problems = problems[:0]
+			if !ph.Contiguous(PhasePlan) {
+				problems = append(problems, fmt.Sprintf("plan is not one stretch: first %v end %v dur %v",
+					ph.First[PhasePlan], ph.End[PhasePlan], ph.Dur[PhasePlan]))
+			}
+			if ph.First[PhaseSnapshot] >= ph.First[PhaseRecords] {
+				problems = append(problems, fmt.Sprintf("first snapshot at %v, not before the walk at %v",
+					ph.First[PhaseSnapshot], ph.First[PhaseRecords]))
+			}
+			if name == "wire refs indexed" && ph.End[PhaseIndexProbe] <= ph.First[PhaseRecords] {
+				problems = append(problems, fmt.Sprintf("no index probe inside the walk: probes end %v, walk starts %v",
+					ph.End[PhaseIndexProbe], ph.First[PhaseRecords]))
+			}
+			if len(problems) == 0 {
+				break
+			}
+		}
+		for _, p := range problems {
+			t.Errorf("%s: %s", name, p)
+		}
 	}
 }

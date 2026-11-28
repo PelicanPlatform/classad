@@ -50,7 +50,7 @@ func (c *Collection) ScanRawWireStats(projection []string, redact bool, stats *S
 			return
 		}
 		emit := c.yieldWireRow(yield, sel)
-		q := queryPlan{sealed: sealedUseFor(redact), stats: stats, ph: ph}
+		q := queryPlan{sealed: sealedUseFor(redact), stats: stats}
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {
 				return

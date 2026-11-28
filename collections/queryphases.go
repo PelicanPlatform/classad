@@ -223,6 +223,16 @@ func (p *QueryPhases) addWorker(busy time.Duration) {
 	p.WorkerBusy += busy
 }
 
+// workerBusySlots is the per-worker busy-time slice a parallel scan fills when it is timed, nil
+// when it is not. Assigned once, so the worker closures capture the slice header by value rather
+// than moving a variable to the heap on the untraced path.
+func workerBusySlots(p *QueryPhases, workers int) []time.Duration {
+	if p == nil {
+		return nil
+	}
+	return make([]time.Duration, workers)
+}
+
 // Accounted is the sum of every phase: the part of the query's wall time the phases explain.
 func (p *QueryPhases) Accounted() time.Duration {
 	if p == nil {
