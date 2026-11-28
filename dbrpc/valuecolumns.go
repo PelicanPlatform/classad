@@ -278,8 +278,64 @@ func (e *valueEncoder) accumulate(b *collections.Batch, lo, hi int) {
 	e.accRows += hi - lo
 }
 
+// batchTake decides how many rows of b, from lo, the frame being built can take: up to the row
+// cap and up to the byte budget, counting what the accumulator already holds. It returns the end
+// of the take and the frame's byte bound with it. hi == lo means the accumulated rows leave no
+// room for even the next one; an empty frame always takes at least one row, however large.
+//
+// The whole remaining range is measured column by column first, which is a tight loop per
+// column, and the common case -- rows small enough that the cap binds first -- ends there. Only
+// a range over the budget is walked row by row to find where to cut it.
+func (e *valueEncoder) batchTake(b *collections.Batch, lo int) (hi, bytes int) {
+	hi = min(lo+ValueBatchRows-e.accRows, b.N)
+	if all := e.accBytes + e.batchRangeBound(b, lo, hi); all <= e.budget {
+		return hi, all
+	}
+	limit := hi
+	hi, bytes = lo, e.accBytes
+	rows := e.accRows
+	for hi < limit {
+		rb := e.batchRangeBound(b, hi, hi+1)
+		if rows > 0 && bytes+rb > e.budget {
+			break
+		}
+		bytes += rb
+		rows++
+		hi++
+	}
+	return hi, bytes
+}
+
+// batchRangeBound is the most rows [lo,hi) of b can add to a frame: valueCellBound's accounting,
+// read from the producer's kinds and strings. A column the batch lacks is undefined throughout,
+// as appendBatch reports it.
+func (e *valueEncoder) batchRangeBound(b *collections.Batch, lo, hi int) int {
+	n := (hi - lo) * valueRowFixed(len(e.cols))
+	for ci := range e.cols {
+		if ci >= len(b.Cols) {
+			n += (hi - lo) * valueExcFixed
+			continue
+		}
+		col := &b.Cols[ci]
+		for i := lo; i < hi; i++ {
+			switch col.Kind[i] {
+			case collections.ValueInt, collections.ValueReal:
+				n += valueExcFixed + 8
+			case collections.ValueBool:
+				n += valueExcFixed + 1
+			case collections.ValueString:
+				n += valueExcFixed + 4 + len(col.Str[i])
+			default:
+				n += valueExcFixed
+			}
+		}
+	}
+	return n
+}
+
 // accReset drops the accumulated rows, keeping the capacity for the next frame.
 func (e *valueEncoder) accReset() {
+	e.accBytes = 0
 	for ci := range e.acc {
 		e.acc[ci].Kind = e.acc[ci].Kind[:0]
 		e.acc[ci].Num = e.acc[ci].Num[:0]
