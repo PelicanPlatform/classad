@@ -31,6 +31,10 @@ import (
 //     not help -- the reduction runs where the data is. Deterministic; surface it rather
 //     than retry, and do not read it as the aggregate being unsupported by the protocol,
 //     which is ErrNamedAggregateUnsupported and a different fix.
+//   - ErrFrameTooLarge: one frame of the request or of its reply was larger than the
+//     transport carries, so the request failed instead of answering short. The connection
+//     is healthy. Deterministic for the same data; narrow the request (fewer attributes, a
+//     smaller value) rather than retry it.
 //   - context.Canceled / context.DeadlineExceeded: the caller's context ended while
 //     waiting. Surface it; do not retry against the caller's wishes.
 //
@@ -70,11 +74,29 @@ func (e *ServerError) Is(target error) bool {
 		return strings.HasPrefix(e.Msg, internalErrorPrefix)
 	case ErrTooDeep:
 		return strings.HasPrefix(e.Msg, tooDeepPrefix)
+	case ErrFrameTooLarge:
+		return strings.HasPrefix(e.Msg, frameTooLargePrefix)
 	case db.ErrNoSuchAggregate:
 		return strings.HasPrefix(e.Msg, noSuchAggregatePrefix)
 	}
 	return false
 }
+
+// ErrFrameTooLarge reports a frame larger than the transport will carry. A MsgConn returns an
+// error wrapping it from WriteMsg when it refused a frame for its size WITHOUT writing any of
+// it, so the connection is still usable; cedarConn does, for a frame over the CEDAR stream's
+// MaxMessageSize. The server answers such a refusal of one of its reply frames by failing that
+// one request, and the client sees it as a *ServerError that matches ErrFrameTooLarge. A
+// client's own request frame refused the same way comes back from the call wrapping it.
+//
+// A transport that cannot make that promise -- one that may have written part of the frame --
+// must not wrap it: the server closes the connection on any other write failure, because the
+// framing after a partial write cannot be trusted.
+var ErrFrameTooLarge = errors.New("dbrpc: frame exceeds the transport's message limit")
+
+// frameTooLargePrefix opens the message of a reply-frame refusal, which the client maps to
+// ErrFrameTooLarge.
+const frameTooLargePrefix = "frame too large: "
 
 // ErrTooDeep is db.ErrTooDeep, the same error value, as the client sees it: the server refused a
 // write because a value in it nests deeper than the store can read back. It arrives as a

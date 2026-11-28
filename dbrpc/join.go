@@ -380,7 +380,8 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	// exactly once -- write hands the buffer to a synchronous, non-retaining WriteMsg.
 	head := respHead(reqID, stStream)
 	countAt := len(head)
-	frame := make([]byte, 0, WireBatchBudget+countAt+64)
+	budget := wireBatchBudget()
+	frame := make([]byte, 0, budget+countAt+64)
 	begin := func() {
 		frame = append(frame[:0], head...)
 		frame = putI32(frame, 0)
@@ -401,7 +402,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		if cancelled(ctx) {
 			return
 		}
-		if rows > 0 && payloadLen()+4+len(row) > WireBatchBudget {
+		if rows > 0 && payloadLen()+4+len(row) > budget {
 			flush()
 		}
 		frame = putBytes(frame, row)

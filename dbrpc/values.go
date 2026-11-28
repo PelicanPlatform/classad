@@ -262,11 +262,66 @@ func bitSet(b []byte, i int) bool {
 func setBit(b []byte, i int) { b[i>>3] |= 1 << (uint(i) & 7) }
 
 // ValueBatchRows caps how many rows one batch frame carries. It bounds the server's buffer (it
-// holds one batch before writing) and the client's, and it is a row count rather than a byte
-// budget because the buffering here is per COLUMN: the server cannot know a batch's encoded size
-// until it has decided each column's kind, which it can only do once the batch is complete.
-// A string column makes a batch large, so the count is modest.
+// holds one batch before writing) and the client's. It is not the only bound: a batch is also cut
+// when its encoded size could pass valueFrameBudget, which wide or string-heavy rows reach long
+// before the count (see valueCellBound).
 var ValueBatchRows = 2048
+
+// valueFrameBudget bounds one value batch frame in bytes, the margin bulk writes keep under the
+// transport's message limit (maxBatchFrameBytes). Without it the count alone decided, and 2,048
+// rows of 29 attributes made frames the CEDAR stream refused -- each one a batch the reader never
+// saw. A variable only so a test can reach the bound with small data.
+var valueFrameBudget = maxBatchFrameBytes
+
+// The frame's encoded size is not known until its batch is complete -- a column's kind is decided
+// over the whole batch -- so the encoder carries an UPPER BOUND as rows arrive and cuts the batch
+// before the bound would pass the budget.
+//
+// Each cell is counted at the cost of its most expensive form, the exception: a 4-byte row index
+// and a tag before the value. Every dense form is cheaper -- an int 8 bytes against 13, a string
+// 4+len against 9+len, a bool one bit against 6 bytes -- and a dictionary column is chosen only
+// when it encodes smaller than the plain one (see buildStringDict). On top of the cells, each row
+// costs a validity bit per column, and each column a fixed header.
+const (
+	// valueFrameFixed: the response head (12), the row count and the column count.
+	valueFrameFixed = 12 + 4 + 4
+	// valueColumnFixed: the kind byte and four u32 fields (the validity length, the dense count,
+	// the dictionary or bool-bits length, the exception count), plus a byte for the validity
+	// bitmap's rounding and slack.
+	valueColumnFixed = 1 + 4*4 + 8
+	// valueExcFixed: an exception cell's row index and tag.
+	valueExcFixed = 4 + 1
+)
+
+// valueRowBudget is what a frame of ncols columns leaves for its rows.
+func valueRowBudget(ncols int) int {
+	return valueFrameBudget - valueFrameFixed - ncols*valueColumnFixed
+}
+
+// valueRowFixed is what a row costs before its cells: one validity bit per column, rounded up.
+func valueRowFixed(ncols int) int { return (ncols + 7) / 8 }
+
+// valueCellBound is the most v can add to a frame. A list or a nested ad crosses as its text,
+// which is measured by rendering it; those are the uncommon cells, and appendExcValue renders
+// them again.
+func valueCellBound(v classad.Value) int {
+	switch v.Type() {
+	case classad.UndefinedValue, classad.ErrorValue:
+		return valueExcFixed
+	case classad.IntegerValue, classad.RealValue:
+		return valueExcFixed + 8
+	case classad.BooleanValue:
+		return valueExcFixed + 1
+	case classad.StringValue:
+		str, _ := v.StringValue() //nolint:errcheck // the case label established the type
+		return valueExcFixed + 4 + len(str)
+	}
+	text, ok := v.Unparse()
+	if !ok {
+		text = v.String()
+	}
+	return valueExcFixed + 4 + len(text)
+}
 
 // ErrValuesUnsupported reports that the typed value stream is not available for this request:
 // a server too old to know the opcode, or a flag it does not understand. Delivered before any
@@ -537,8 +592,16 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 		if cancelled(ctx) {
 			return
 		}
+		// Cut the batch BEFORE a row that could take it past the byte budget. A row that is
+		// over the budget on its own still goes out, alone: it may yet fit the transport, and
+		// if it does not, the refusal fails this request visibly (see send).
+		rb := enc.rowBound(vals)
+		if enc.rows > 0 && enc.bytes+rb > enc.budget {
+			flush()
+		}
 		// The scan reuses the slice it yields, so the encoder copies each value in.
 		enc.append(vals)
+		enc.bytes += rb
 		n++
 		if enc.rows >= ValueBatchRows {
 			flush()
@@ -582,13 +645,22 @@ func columnSource(ref tableRef, constraint string, attrs []string, redact bool, 
 		// completes a frame on its own is written from the BORROWED columns, with nothing
 		// copied; what is left over is accumulated for the next frame.
 		for lo := 0; lo < b.N; {
-			want := ValueBatchRows - enc.accRows
-			hi := min(lo+want, b.N)
-			if enc.accRows == 0 && hi-lo == ValueBatchRows {
+			hi, bytes := enc.batchTake(b, lo)
+			if hi == lo {
+				// The rows already accumulated leave no room for the next one.
+				emitAcc()
+				continue
+			}
+			// The frame is full when the take stopped short of the batch's end (at the row cap
+			// or the byte budget) or reached the cap exactly; otherwise the next batch may
+			// still add to it.
+			full := hi < b.N || enc.accRows+hi-lo >= ValueBatchRows
+			if enc.accRows == 0 && full {
 				emit(b, lo, hi) // a whole frame, borrowed
 			} else {
 				enc.accumulate(b, lo, hi)
-				if enc.accRows >= ValueBatchRows {
+				enc.accBytes = bytes
+				if full {
 					emitAcc()
 				}
 			}
@@ -634,6 +706,12 @@ type valueEncoder struct {
 	// acc accumulates the producer's columns across batches; see accumulate.
 	acc     []collections.Column
 	accRows int
+	// budget is the byte bound on a frame's rows (valueRowBudget); bytes and accBytes are the
+	// upper bound on what the rows held so far encode to -- bytes for the row-at-a-time path's
+	// batch, accBytes for the accumulator's.
+	budget   int
+	bytes    int
+	accBytes int
 	// Dictionary scratch, same reasoning; see buildStringDict.
 	dictIndex map[string]int32
 	dictCodes []int32
@@ -694,8 +772,21 @@ type valueExc struct {
 const ownedStringCap = 4096
 
 func newValueEncoder(ncols int) *valueEncoder {
-	e := &valueEncoder{cols: make([][]classad.Value, ncols)}
+	e := &valueEncoder{cols: make([][]classad.Value, ncols), budget: valueRowBudget(ncols)}
 	return e
+}
+
+// rowBound is the most one row of vals can add to the encoder's frame.
+func (e *valueEncoder) rowBound(vals []classad.Value) int {
+	n := valueRowFixed(len(e.cols))
+	for i := range e.cols {
+		if i < len(vals) {
+			n += valueCellBound(vals[i])
+		} else {
+			n += valueExcFixed // padded with undefined, as append does
+		}
+	}
+	return n
 }
 
 // intern returns an owned copy of a borrowed string, reusing one it has already made.
@@ -715,6 +806,7 @@ func (e *valueEncoder) intern(s string) string {
 
 func (e *valueEncoder) reset() {
 	e.rows = 0
+	e.bytes = 0
 	for i := range e.cols {
 		e.cols[i] = e.cols[i][:0]
 	}

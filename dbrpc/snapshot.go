@@ -19,7 +19,7 @@ const snapChunk = 64 * 1024
 // streamSnapshot runs on a dispatch goroutine: it writes the backup as a sequence of
 // stStream frames (through the request's writer, which serializes on the connection, so
 // they are ordered) then a terminator.
-func (sc *serverConn) streamSnapshot(reqID uint64, r *reader, write func([]byte)) {
+func (sc *serverConn) streamSnapshot(ctx context.Context, reqID uint64, r *reader, write func([]byte)) {
 	if !sc.opts.Privileged {
 		write(respErr(reqID, "snapshot requires DAEMON authorization"))
 		return
@@ -29,7 +29,7 @@ func (sc *serverConn) streamSnapshot(reqID uint64, r *reader, write func([]byte)
 	if !ok {
 		return
 	}
-	w := &chunkWriter{write: write, reqID: reqID}
+	w := &chunkWriter{ctx: ctx, write: write, reqID: reqID}
 	if err := d.Snapshot(w); err != nil {
 		write(respErr(reqID, err.Error()))
 		return
@@ -38,19 +38,36 @@ func (sc *serverConn) streamSnapshot(reqID uint64, r *reader, write func([]byte)
 	write(respHead(reqID, stStreamEnd))
 }
 
-// chunkWriter batches db.Snapshot's writes into ~snapChunk stStream frames.
+// chunkWriter batches db.Snapshot's writes into stStream frames of at most snapChunk bytes.
+//
+// AT MOST, not "about": a single Write larger than a chunk -- a large ad's encoding, handed over
+// whole -- is cut into chunks rather than appended in one piece, which would build a frame as
+// large as the Write and, past the transport's message limit, a frame that cannot be sent. The
+// reader concatenates the chunks, so where they are cut does not matter.
 type chunkWriter struct {
+	ctx   context.Context
 	write func([]byte)
 	reqID uint64
 	buf   []byte
 }
 
 func (w *chunkWriter) Write(p []byte) (int, error) {
-	w.buf = append(w.buf, p...)
-	if len(w.buf) >= snapChunk {
-		w.emit()
+	// The request's context ends when the connection does or when one of its frames could
+	// not be sent (see send); either way nothing more of the snapshot can be delivered, so
+	// stop the dump rather than serialize the rest of the table for nobody.
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
 	}
-	return len(p), nil
+	n := len(p)
+	for len(p) > 0 {
+		take := min(len(p), snapChunk-len(w.buf))
+		w.buf = append(w.buf, p[:take]...)
+		p = p[take:]
+		if len(w.buf) >= snapChunk {
+			w.emit()
+		}
+	}
+	return n, nil
 }
 
 func (w *chunkWriter) emit() {

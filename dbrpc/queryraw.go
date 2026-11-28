@@ -513,7 +513,19 @@ func (s *Server) streamQueryRawProjectSeq(ctx context.Context, reqID uint64, r *
 // deployment can raise it for the last few percent on whole-ad scans (projected
 // streams are insensitive: their rows are small enough that every budget
 // batches deeply).
+//
+// Raising it past the transport's limit does not build frames the transport refuses: the
+// encoders read it through wireBatchBudget, which holds it under maxBatchFrameBytes.
 var WireBatchBudget = 64 << 10
+
+// wireFrameHead is a batched wire frame's bytes before its payload: the response head and
+// the item count.
+const wireFrameHead = 12 + 4
+
+// wireBatchBudget is WireBatchBudget held to what a frame can carry: a frame is its head plus
+// at most this many payload bytes (one item over it travels alone), and that must stay under
+// the transport's message limit with the margin bulk writes keep.
+func wireBatchBudget() int { return min(WireBatchBudget, maxBatchFrameBytes-wireFrameHead) }
 
 // ErrRawWireUnsupported reports that the wire-form row stream is not available for
 // this request, and the caller should fall back to a text row stream (which every
@@ -767,7 +779,8 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 	// synchronous, non-retaining WriteMsg, making reuse safe.
 	head := respHead(reqID, stStream)
 	countAt := len(head)
-	frame := make([]byte, 0, WireBatchBudget+countAt+64)
+	budget := wireBatchBudget()
+	frame := make([]byte, 0, budget+countAt+64)
 	begin := func() {
 		frame = append(frame[:0], head...)
 		frame = putI32(frame, 0) // row count, patched by flush
@@ -788,7 +801,7 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 		if cancelled(ctx) {
 			return
 		}
-		if rows > 0 && payloadLen()+4+len(row) > WireBatchBudget {
+		if rows > 0 && payloadLen()+4+len(row) > budget {
 			flush()
 		}
 		frame = putBytes(frame, row)

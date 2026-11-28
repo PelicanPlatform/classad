@@ -275,6 +275,10 @@ type requestTrace struct {
 	write  func([]byte)
 	qlog   func(QueryLog)
 	finish func(TraceResult)
+	// lost reports whether the request lost a reply frame (see send). The frames its handler
+	// wrote all look successful from here, so this is how a request failed for a refused frame
+	// is reported as an error rather than as the success its frames would suggest.
+	lost func() bool
 
 	mu  sync.Mutex
 	res TraceResult
@@ -315,5 +319,8 @@ func (rt *requestTrace) done() {
 	rt.mu.Lock()
 	res := rt.res
 	rt.mu.Unlock()
+	if rt.lost != nil && rt.lost() && res.Status == TraceOK {
+		res.Status = TraceError
+	}
 	rt.finish(res)
 }
