@@ -85,7 +85,10 @@ func (o op) recoverable() bool {
 // It is deferred DIRECTLY and calls recover itself: recover stops a panic only when the deferred
 // function calls it, so a helper doing the recover from inside a deferred closure would return nil
 // and let the panic through.
-func (sc *serverConn) containPanic(reqID uint64, o op) {
+// write is the request's writer, read through a pointer when the panic is handled, so the
+// error frame goes wherever the request's frames were going (a traced request's frames are
+// counted on their way).
+func (sc *serverConn) containPanic(reqID uint64, o op, write *func([]byte)) {
 	r := recover()
 	if r == nil {
 		return
@@ -104,8 +107,8 @@ func (sc *serverConn) containPanic(reqID uint64, o op) {
 	sc.s.logger().Error("dbrpc: request panicked; failing the request and continuing", attrs...)
 	// An error frame, then the end of the stream. A streaming client stops at the error; the end
 	// frame releases its pending entry (and any drain of it), and a unary client never reads it.
-	sc.write(respErr(reqID, fmt.Sprintf("%spanic serving %s: %v", internalErrorPrefix, o, r)))
-	sc.write(respHead(reqID, stStreamEnd))
+	(*write)(respErr(reqID, fmt.Sprintf("%spanic serving %s: %v", internalErrorPrefix, o, r)))
+	(*write)(respHead(reqID, stStreamEnd))
 }
 
 // logger is the server's logger: Server.Logger, or the process default.

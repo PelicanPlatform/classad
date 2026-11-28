@@ -17,29 +17,30 @@ const snapChunk = 64 * 1024
 // --- server: snapshot streams out ---
 
 // streamSnapshot runs on a dispatch goroutine: it writes the backup as a sequence of
-// stStream frames (via the serialized sc.write, so they are ordered) then a terminator.
-func (sc *serverConn) streamSnapshot(reqID uint64, r *reader) {
+// stStream frames (through the request's writer, which serializes on the connection, so
+// they are ordered) then a terminator.
+func (sc *serverConn) streamSnapshot(reqID uint64, r *reader, write func([]byte)) {
 	if !sc.opts.Privileged {
-		sc.write(respErr(reqID, "snapshot requires DAEMON authorization"))
+		write(respErr(reqID, "snapshot requires DAEMON authorization"))
 		return
 	}
 	table := r.str()
-	d, ok := sc.s.tableOr(reqID, opSnapshot, table, sc.write)
+	d, ok := sc.s.tableOr(reqID, opSnapshot, table, write)
 	if !ok {
 		return
 	}
-	w := &chunkWriter{sc: sc, reqID: reqID}
+	w := &chunkWriter{write: write, reqID: reqID}
 	if err := d.Snapshot(w); err != nil {
-		sc.write(respErr(reqID, err.Error()))
+		write(respErr(reqID, err.Error()))
 		return
 	}
 	w.flush()
-	sc.write(respHead(reqID, stStreamEnd))
+	write(respHead(reqID, stStreamEnd))
 }
 
 // chunkWriter batches db.Snapshot's writes into ~snapChunk stStream frames.
 type chunkWriter struct {
-	sc    *serverConn
+	write func([]byte)
 	reqID uint64
 	buf   []byte
 }
@@ -54,7 +55,7 @@ func (w *chunkWriter) Write(p []byte) (int, error) {
 
 func (w *chunkWriter) emit() {
 	// putBytes copies buf into the frame, so buf is safe to reset.
-	w.sc.write(putBytes(respHead(w.reqID, stStream), w.buf))
+	w.write(putBytes(respHead(w.reqID, stStream), w.buf))
 	w.buf = w.buf[:0]
 }
 
@@ -191,7 +192,7 @@ func (sc *serverConn) abortRestore() {
 // snapshot carries every attribute, including private ones. The server streams it in
 // chunks, so neither side buffers the whole database.
 func (c *Client) SnapshotTable(ctx context.Context, table string, w io.Writer) error {
-	_, ch, strm, err := c.callStream(func(id uint64) []byte {
+	_, ch, strm, err := c.callStream(ctx, func(id uint64) []byte {
 		return putStr(req(id, opSnapshot), table)
 	})
 	if err != nil {
@@ -229,7 +230,7 @@ func (c *Client) SnapshotTable(ctx context.Context, table string, w io.Writer) e
 // upload streams in chunks, so the client does not buffer the whole snapshot.
 func (c *Client) RestoreTable(ctx context.Context, table string, r io.Reader) error {
 	id := c.nextReq.Add(1)
-	ch, err := c.sendID(id, func(reqID uint64) []byte {
+	ch, err := c.sendID(ctx, id, func(reqID uint64) []byte {
 		return putStr(req(reqID, opRestore), table)
 	}, false)
 	if err != nil {
