@@ -114,7 +114,11 @@ func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats,
 // captures by value, moving it to the heap on every fan-out, timed or not. The phases belong to the
 // query goroutine alone, and they follow from that too: a worker's plan carries the worker's own
 // stats block (or none), which has no phases.
-func (qp *queryPlan) phases() *QueryPhases { return qp.stats.phases() }
+//
+// A value receiver, though the plan is large: it inlines to a field load, and a pointer receiver
+// would take the plan's address at every call, which is itself enough to move a plan the workers'
+// closures capture to the heap.
+func (qp queryPlan) phases() *QueryPhases { return qp.stats.phases() }
 
 // prunesCT reports whether qp's probes were computed with CurrentTime folded to the pinned time
 // (vm.Query.ReadsCurrentTime), so they may prune only a window proven free of CurrentTime.
