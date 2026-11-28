@@ -244,7 +244,7 @@ func (c *Client) RestoreTable(ctx context.Context, table string, r io.Reader) er
 		}
 		n, rerr := r.Read(buf)
 		if n > 0 {
-			if werr := c.conn.WriteMsg(putBytes(req(id, opRestoreChunk), buf[:n])); werr != nil {
+			if _, _, werr := c.writeFrame(putBytes(req(id, opRestoreChunk), buf[:n])); werr != nil {
 				return werr
 			}
 		}
@@ -255,7 +255,7 @@ func (c *Client) RestoreTable(ctx context.Context, table string, r io.Reader) er
 			return rerr
 		}
 	}
-	if werr := c.conn.WriteMsg(req(id, opRestoreEnd)); werr != nil {
+	if _, _, werr := c.writeFrame(req(id, opRestoreEnd)); werr != nil {
 		return werr
 	}
 	select {

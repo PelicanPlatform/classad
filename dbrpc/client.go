@@ -26,7 +26,8 @@ type Client struct {
 	// once corrupt the encrypted stream and the peer drops it on an authentication
 	// failure. Distinct from mu: the read loop takes mu to deliver responses, so holding
 	// mu across a blocking network write would stall demux (and could deadlock). The
-	// server side serializes its writes the same way (serverConn.write).
+	// server side serializes its writes the same way (serverConn.write). Every write
+	// goes through writeFrame, which takes it; nothing else calls conn.WriteMsg.
 	writeMu sync.Mutex
 
 	mu       sync.Mutex
@@ -257,8 +258,6 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 	}
 	c.pending[id] = &pending{ch: ch, stream: stream}
 	c.mu.Unlock()
-	// Serialize the actual send: the CEDAR stream is single-writer (shared frame buffer
-	// + AES-GCM nonce), so concurrent multiplexed calls must not interleave WriteMsg.
 	frame := build(id)
 	if c.sendExt {
 		frame = c.attachExt(ctx, frame)
@@ -267,13 +266,8 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 	if o, ok := frameOp(frame); ok {
 		st.Op = uint8(o)
 	}
-	t0 := time.Now()
-	c.writeMu.Lock()
-	st.WriteWait = time.Since(t0)
-	t1 := time.Now()
-	err := c.conn.WriteMsg(frame)
-	st.Send = time.Since(t1)
-	c.writeMu.Unlock()
+	var err error
+	st.WriteWait, st.Send, err = c.writeFrame(frame)
 	if err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
@@ -281,6 +275,23 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 		return nil, st, err
 	}
 	return ch, st, nil
+}
+
+// writeFrame puts one frame on the wire under writeMu. Every client-side write goes
+// through here: the transport is single-writer (see writeMu), and a write that skips the
+// lock can interleave with another call's and corrupt the CEDAR stream. The lock is held
+// for this one frame only, so a multi-frame request (a restore upload) lets other calls'
+// frames in between its own; the server demultiplexes them by request id.
+//
+// wait is how long it blocked acquiring the lock, send how long WriteMsg took: the
+// WriteWait and Send of CallStats.
+func (c *Client) writeFrame(frame []byte) (wait, send time.Duration, err error) {
+	t0 := time.Now()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	t1 := time.Now()
+	err = c.conn.WriteMsg(frame)
+	return t1.Sub(t0), time.Since(t1), err
 }
 
 // attachExt appends the request's extension block to frame, when there is anything to
