@@ -2,6 +2,7 @@ package dbrpc
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -43,38 +44,61 @@ func cancelTable(t *testing.T, n int) *db.Catalog {
 }
 
 // cancelMeter wraps the server's transport. It counts, per request, the frames the server
-// wrote by status, and notices each cancel frame the server reads.
+// wrote by status, notices each cancel frame the server reads, and reports each request's first
+// stream frame on first.
 //
 // gateAfter, when set, holds the server's writes for a request once that many stream frames of
-// it have gone out, until a cancel has arrived. That turns "the server stops soon after a
-// cancel" into a bound that does not depend on how fast this machine is: without the gate, a
-// fast server could finish the whole stream in the time the client takes to send the cancel,
-// and a slow one would look bounded with no cancel at all.
+// it have gone out, until a cancel naming that request has arrived. That turns "the server
+// stops soon after a cancel" into a bound that does not depend on how fast this machine is:
+// without the gate, a fast server could finish the whole stream in the time the client takes to
+// send the cancel, and a slow one would look bounded with no cancel at all.
 type cancelMeter struct {
 	MsgConn
 	gateAfter int
+	first     chan uint64 // each request's id, when its first stream frame is written
 
 	mu       sync.Mutex
 	byStatus map[uint64]map[int32]int
 	bytes    map[uint64]int64
 	cancels  int
-	seen     chan struct{} // closed at the first cancel read, or when the gate gives up
-	seenOnce sync.Once
+	opened   map[uint64]chan struct{} // per request: closed when a cancel for it is read, or the gate gives up
 }
 
 func newCancelMeter(c MsgConn, gateAfter int) *cancelMeter {
-	return &cancelMeter{MsgConn: c, gateAfter: gateAfter, byStatus: map[uint64]map[int32]int{},
-		bytes: map[uint64]int64{}, seen: make(chan struct{})}
+	return &cancelMeter{MsgConn: c, gateAfter: gateAfter, first: make(chan uint64, 1024),
+		byStatus: map[uint64]map[int32]int{}, bytes: map[uint64]int64{}, opened: map[uint64]chan struct{}{}}
+}
+
+// gate is request id's gate channel. Called under mu.
+func (m *cancelMeter) gate(id uint64) chan struct{} {
+	g := m.opened[id]
+	if g == nil {
+		g = make(chan struct{})
+		m.opened[id] = g
+	}
+	return g
+}
+
+// open opens request id's gate, once.
+func (m *cancelMeter) open(id uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g := m.gate(id)
+	select {
+	case <-g:
+	default:
+		close(g)
+	}
 }
 
 func (m *cancelMeter) ReadMsg() ([]byte, error) {
 	b, err := m.MsgConn.ReadMsg()
 	if err == nil {
-		if o, ok := frameOp(b); ok && o == opCancel {
+		if o, ok := frameOp(b); ok && o == opCancel && len(b) >= 17 {
 			m.mu.Lock()
 			m.cancels++
 			m.mu.Unlock()
-			m.seenOnce.Do(func() { close(m.seen) })
+			m.open(binary.LittleEndian.Uint64(b[9:17]))
 		}
 	}
 	return b, err
@@ -86,14 +110,15 @@ func (m *cancelMeter) WriteMsg(b []byte) error {
 	if m.gateAfter > 0 && st == stStream {
 		m.mu.Lock()
 		held := m.byStatus[id][stStream] >= m.gateAfter
+		g := m.gate(id)
 		m.mu.Unlock()
 		if held {
 			select {
-			case <-m.seen:
+			case <-g:
 			case <-time.After(5 * time.Second):
 				// No cancel is coming. Open the gate for good, so a test that expected one
 				// fails on its counts rather than timing out frame by frame.
-				m.seenOnce.Do(func() { close(m.seen) })
+				m.open(id)
 			}
 		}
 	}
@@ -104,8 +129,15 @@ func (m *cancelMeter) WriteMsg(b []byte) error {
 			m.byStatus[id] = map[int32]int{}
 		}
 		m.byStatus[id][st]++
+		firstRow := st == stStream && m.byStatus[id][stStream] == 1
 		m.bytes[id] += int64(len(b))
 		m.mu.Unlock()
+		if firstRow {
+			select {
+			case m.first <- id:
+			default:
+			}
+		}
 	}
 	return err
 }
@@ -131,9 +163,10 @@ func (m *cancelMeter) cancelsRead() int {
 // clientMeter wraps the client's transport and records the op of every request it writes.
 type clientMeter struct {
 	MsgConn
-	mu  sync.Mutex
-	ops []op
-	ids []uint64
+	mu     sync.Mutex
+	ops    []op
+	ids    []uint64
+	frames [][]byte // the cancel frames, whole
 }
 
 func (m *clientMeter) WriteMsg(b []byte) error {
@@ -142,6 +175,9 @@ func (m *clientMeter) WriteMsg(b []byte) error {
 		m.mu.Lock()
 		m.ops = append(m.ops, o)
 		m.ids = append(m.ids, id)
+		if o == opCancel {
+			m.frames = append(m.frames, append([]byte(nil), b...))
+		}
 		m.mu.Unlock()
 	}
 	return m.MsgConn.WriteMsg(b)
@@ -187,8 +223,12 @@ type cancelFixture struct {
 
 func serveCancel(t *testing.T, cat *db.Catalog, attrs map[string]string, gateAfter int) *cancelFixture {
 	t.Helper()
+	return serveCancelServer(t, NewServerCatalog(cat), func() { cat.Close() }, attrs, gateAfter)
+}
+
+func serveCancelServer(t *testing.T, s *Server, closeStore func(), attrs map[string]string, gateAfter int) *cancelFixture {
+	t.Helper()
 	f := &cancelFixture{logged: make(chan struct{}, 1024), traced: make(chan struct{}, 1024)}
-	s := NewServerCatalog(cat)
 	s.EnableQueryStats(QueryStatsOptions{})
 	cconn, sconn := cedarPipe()
 	f.server = newCancelMeter(sconn, gateAfter)
@@ -216,7 +256,7 @@ func serveCancel(t *testing.T, cat *db.Catalog, attrs map[string]string, gateAft
 	}
 	f.c = NewClient(f.client, WithPeerSessionAttrs(attrs),
 		WithTraceContext(func(context.Context) (TraceContext, bool) { return sampledTrace(), true }))
-	t.Cleanup(func() { f.c.Close(); s.Close(); cat.Close() })
+	t.Cleanup(func() { f.c.Close(); s.Close(); closeStore() })
 	return f
 }
 
@@ -323,10 +363,11 @@ func TestCancelStopsTheServer(t *testing.T) {
 		t.Errorf("trace: %d frames written + %d dropped != %d rows produced", tr.Frames, tr.Dropped, rows)
 	}
 
-	// The connection carries on.
-	all, err := f.c.QueryRawProject(ctx, "t", "ClusterId < 5", []string{"ClusterId"}, 0)
-	if err != nil || len(all) != 5 {
-		t.Fatalf("the next request got %d rows, err %v; want 5", len(all), err)
+	// The connection carries on. One row, so the gate (which holds a stream's second row until
+	// it is cancelled) does not hold it.
+	all, err := f.c.QueryRawProject(ctx, "t", "ClusterId == 5", []string{"ClusterId"}, 0)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("the next request got %d rows, err %v; want 1", len(all), err)
 	}
 }
 
