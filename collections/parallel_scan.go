@@ -60,7 +60,7 @@ func (c *Collection) gatherTasks() (tasks []scanTask, totalBytes int, release fu
 func (c *Collection) gatherTasksPruned(qp queryPlan) (tasks []scanTask, totalBytes int, release func()) {
 	var pinned [][]segWindow
 	for _, sh := range c.shards {
-		s0, wins := sh.snapshot()
+		s0, wins := sh.snapshotFor(qp.ph)
 		if len(wins) == 0 {
 			continue
 		}
@@ -73,7 +73,7 @@ func (c *Collection) gatherTasksPruned(qp queryPlan) (tasks []scanTask, totalByt
 	}
 	return tasks, totalBytes, func() {
 		for _, w := range pinned {
-			releaseWindows(w)
+			releaseWindowsFor(w, qp.ph)
 		}
 	}
 }

@@ -1573,8 +1573,8 @@ func (c *Collection) queryAs(q *vm.Query, redact bool) iter.Seq[*classad.ClassAd
 // caller's job, so one scan path serves both Query and QueryRaw. w aliases a
 // reused buffer -- emit must not retain it.
 func (c *Collection) scanShard(sh *shard, qp queryPlan, emit scanEmit) bool {
-	s0, wins := sh.snapshot()
-	defer releaseWindows(wins)
+	s0, wins := sh.snapshotFor(qp.ph)
+	defer releaseWindowsFor(wins, qp.ph)
 	return c.scanWindows(s0, wins, qp, emit)
 }
 
@@ -1582,8 +1582,10 @@ func (c *Collection) scanShard(sh *shard, qp queryPlan, emit scanEmit) bool {
 // OF queries): it scans the versions visible at s0 rather than the current commit
 // sequence.
 func (c *Collection) scanShardAt(sh *shard, s0 uint64, qp queryPlan, emit scanEmit) bool {
+	m := qp.ph.Mark()
 	wins := sh.snapshotAt(s0)
-	defer releaseWindows(wins)
+	qp.ph.Record(PhaseSnapshot, m)
+	defer releaseWindowsFor(wins, qp.ph)
 	return c.scanWindows(s0, wins, qp, emit)
 }
 
@@ -1592,11 +1594,15 @@ func (c *Collection) scanShardAt(sh *shard, s0 uint64, qp queryPlan, emit scanEm
 func (c *Collection) scanWindows(s0 uint64, wins []segWindow, qp queryPlan, emit scanEmit) bool {
 	visit, stopped := c.refVisitor(s0, qp, emit)
 	walk := c.zoneWalk(wins, qp)
+	// Timed once per shard, not per segment: the walk's exclusive time is the same either way, and
+	// what it encloses (the consumer's frame writes) is recorded by whoever does it.
+	m := qp.ph.Mark()
 	if c.reverseScan {
 		forEachVisibleRefReverse(s0, walk, visit)
 	} else {
 		forEachVisibleRef(s0, walk, visit)
 	}
+	qp.ph.Record(PhaseRecords, m)
 	return !stopped()
 }
 
@@ -1608,6 +1614,8 @@ func (c *Collection) scanWindows(s0 uint64, wins []segWindow, qp queryPlan, emit
 func (c *Collection) zoneWalk(wins []segWindow, qp queryPlan) []segWindow {
 	walk := wins
 	if len(qp.probes) > 0 && c.hasZones.Load() {
+		m := qp.ph.Mark()
+		defer qp.ph.Record(PhaseZonePrune, m)
 		ct := qp.prunesCT()
 		walk = make([]segWindow, 0, len(wins))
 		for _, w := range wins {

@@ -1171,6 +1171,23 @@ func releaseWindows(wins []segWindow) {
 	}
 }
 
+// snapshotFor is snapshot timed as PhaseSnapshot into ph (nil: untimed). The read lock is taken
+// inside, so a scan that waits behind a writer shows the wait here.
+func (sh *shard) snapshotFor(ph *QueryPhases) (s0 uint64, wins []segWindow) {
+	m := ph.Mark()
+	s0, wins = sh.snapshot()
+	ph.Record(PhaseSnapshot, m)
+	return s0, wins
+}
+
+// releaseWindowsFor is releaseWindows timed as PhaseSnapshot into ph: dropping the last pin on a
+// segment a compaction retired is what unmaps and unlinks it, on the scan's own goroutine.
+func releaseWindowsFor(wins []segWindow, ph *QueryPhases) {
+	m := ph.Mark()
+	releaseWindows(wins)
+	ph.Record(PhaseSnapshot, m)
+}
+
 // forEachVisible walks the frozen windows and calls fn with the ad bytes (and the
 // codec they were compressed with) of each record visible at S0
 // (seq <= S0 < supersededBySeq) — exactly one version per key that existed at S0.

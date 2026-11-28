@@ -110,9 +110,9 @@ func (db *DB) QueryRawProjected(constraint string, projection []string, redact b
 // An empty/true constraint takes the no-WHERE scan path and leaves stats zero.
 func (db *DB) QueryRawProjectedStats(constraint string, projection []string, redact bool, stats *collections.ScanStats) (iter.Seq[collections.RawAd], error) {
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gated(db, db.c.ScanRawProjected(projection, false, redact)), nil
+		return gated(db, db.c.ScanRawProjectedStats(projection, false, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}
@@ -148,9 +148,9 @@ func (db *DB) QueryRawProjectedRefs(constraint string, projection []string, reda
 // path and leaves stats zero.
 func (db *DB) QueryRawProjectedRefsStats(constraint string, projection []string, redact bool, stats *collections.ScanStats) (iter.Seq[collections.RawAd], error) {
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gated(db, db.c.ScanRawProjected(projection, true, redact)), nil
+		return gated(db, db.c.ScanRawProjectedStats(projection, true, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}
@@ -197,9 +197,9 @@ func (db *DB) QueryRawWireStats(constraint string, projection []string, redact b
 		return nil, ErrRawWireUnsupported
 	}
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gated(db, db.c.ScanRawWire(projection, redact)), nil
+		return gated(db, db.c.ScanRawWireStats(projection, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}
@@ -228,9 +228,9 @@ func (db *DB) QueryRawWireRefsStats(constraint string, projection []string, reda
 		return nil, ErrRawWireUnsupported
 	}
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gated(db, db.c.ScanRawWireRefs(projection, redact)), nil
+		return gated(db, db.c.ScanRawWireRefsStats(projection, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}

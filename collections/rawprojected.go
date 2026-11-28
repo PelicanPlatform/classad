@@ -31,11 +31,20 @@ import (
 // projection means no attribute filter (the whole ad, matching QueryRawProject
 // semantics upstream). Inline-name collections yield nothing, as with ScanRaw.
 func (c *Collection) ScanRawProjected(projection []string, chaseRefs, redact bool) iter.Seq[RawAd] {
+	return c.ScanRawProjectedStats(projection, chaseRefs, redact, nil)
+}
+
+// ScanRawProjectedStats is ScanRawProjected that also fills stats (may be nil) with the scan's
+// work breakdown and, when stats.Phases is set, its phase timings.
+func (c *Collection) ScanRawProjectedStats(projection []string, chaseRefs, redact bool, stats *ScanStats) iter.Seq[RawAd] {
 	return func(yield func(RawAd) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		p := c.newRawProjector(projection, chaseRefs, redact)
 		emit := c.yieldRawProjected(yield, p)
 		// No query, so every record is a candidate for the columnar projection (see rawProjPlan).
-		q := queryPlan{proj: c.rawProjPlan(projection, chaseRefs), sealed: sealedUseFor(redact)}
+		q := queryPlan{proj: c.rawProjPlan(projection, chaseRefs), sealed: sealedUseFor(redact), stats: stats, ph: ph}
+		ph.Record(PhasePlan, m)
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {
 				return
@@ -55,8 +64,12 @@ func (c *Collection) QueryRawProjected(q *vm.Query, projection []string, chaseRe
 // stop early) before reading stats; a partial iteration leaves partial counts.
 func (c *Collection) QueryRawProjectedStats(q *vm.Query, projection []string, chaseRefs, redact bool, stats *ScanStats) iter.Seq[RawAd] {
 	return func(yield func(RawAd) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		p := c.newRawProjector(projection, chaseRefs, redact)
-		c.scanQuery(c.newQueryPlan(q, c.rawProjPlan(projection, chaseRefs), stats, redact), c.yieldRawProjected(yield, p))
+		proj := c.rawProjPlan(projection, chaseRefs)
+		ph.Record(PhasePlan, m)
+		c.scanQuery(c.newQueryPlan(q, proj, stats, redact), c.yieldRawProjected(yield, p))
 	}
 }
 

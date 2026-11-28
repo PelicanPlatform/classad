@@ -1,6 +1,10 @@
 package db
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/PelicanPlatform/classad/collections"
+)
 
 // One shape for the two aggregate ladders.
 //
@@ -107,15 +111,24 @@ func (r aggRung) Answer(req AggRequest) ([]AggRow, bool, error) { return r.fn(re
 // Reaching the end means the last rung declined, which it is not allowed to do. That is a bug in
 // the ladder, not an unanswerable query, so the error says so and names the rung rather than
 // returning an empty result that would read as "no matching rows".
-func runAggLadder(ladder []AggStrategy, req AggRequest) ([]AggRow, error) {
+//
+// ph (nil: untimed) receives the ladder's phase timings. Each rung is one interval: one
+// that declines is collections.PhaseDeclined, the one that answers PhaseAggregate -- net of what its
+// own scan recorded inside it (planning, the record walk), so a scan rung's aggregate phase is its
+// final reduction and a columnar rung's is the whole of its pass.
+func runAggLadder(ladder []AggStrategy, req AggRequest, ph *collections.QueryPhases) ([]AggRow, error) {
 	for _, s := range ladder {
+		m := ph.Mark()
 		rows, ok, err := s.Answer(req)
 		if err != nil {
+			ph.Record(collections.PhaseAggregate, m)
 			return nil, err
 		}
 		if !ok {
+			ph.Record(collections.PhaseDeclined, m)
 			continue
 		}
+		ph.Record(collections.PhaseAggregate, m)
 		return rows, nil
 	}
 	last := "an empty ladder"

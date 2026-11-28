@@ -280,6 +280,8 @@ func (s *Server) streamQueryRawProjectRefsStats(ctx context.Context, reqID uint6
 // projection they use, and wantStats (chaseRefs only) appends a scan-stats trailer.
 func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog), chaseRefs, wantStats bool) {
 	start := time.Now()
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
 	table := r.str()
 	limit := int(r.i32())
 	constraint := r.str()
@@ -291,19 +293,13 @@ func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *
 	n := 0
 	// The scan breakdown is computed when the client asked for it (EXPLAIN ANALYZE) and
 	// ALSO whenever the server is aggregating queries, so the aggregate can report what
-	// pruned and what did not instead of leaving its most diagnostic column blank.
-	var stats *collections.ScanStats
-	if wantStats || s.queryStatsOn() {
-		stats = &collections.ScanStats{}
-	}
+	// pruned and what did not instead of leaving its most diagnostic column blank -- and
+	// for a traced request, which is timed as well.
+	stats := tracedScan(wantStats || s.queryStatsOn(), ph)
 	if qlog != nil {
 		defer func() {
-			q := QueryLog{Op: projectOpName(chaseRefs), Table: table, Constraint: constraint, Limit: limit,
-				Rows: n, Projection: len(attrs), Duration: time.Since(start)}
-			if stats != nil {
-				q.Scan = *stats
-			}
-			qlog(q)
+			qlog(QueryLog{Op: projectOpName(chaseRefs), Table: table, Constraint: constraint, Limit: limit,
+				Rows: n, Projection: len(attrs), Duration: time.Since(start), Scan: logScan(stats), Phases: logPhases(ph)})
 		}()
 	}
 	if r.err != nil {
@@ -319,7 +315,7 @@ func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *
 	var seq iter.Seq[collections.RawAd]
 	var err error
 	redact := !includePrivate
-	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
 	// A continuous aggregate's sealed buckets are not in its backing, so the projection runs
@@ -369,7 +365,7 @@ func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *
 		}
 	}
 	if sealed != nil && (limit <= 0 || n < limit) {
-		var sstats collections.ScanStats
+		sstats := collections.ScanStats{Phases: ph}
 		var sseq iter.Seq[collections.RawAd]
 		var serr error
 		switch {
@@ -657,6 +653,8 @@ func (s *Server) streamQueryRawWireOpts(ctx context.Context, reqID uint64, r *re
 // frame is frozen.
 func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog), withFlags bool) {
 	start := time.Now()
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
 	table := r.str()
 	limit := int(r.i32())
 	var flags uint32
@@ -684,25 +682,18 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 	// only when the server is aggregating -- but it is collected, because this is the op
 	// most clients actually read with, and leaving it blank left the aggregate's most
 	// diagnostic column empty for the common case.
-	var stats *collections.ScanStats
-	if s.queryStatsOn() {
-		stats = &collections.ScanStats{}
-	}
+	stats := tracedScan(s.queryStatsOn(), ph)
 	if qlog != nil {
 		defer func() {
-			q := QueryLog{Op: wireOpName(chaseRefs), Table: table, Constraint: constraint, Limit: limit,
-				Rows: n, Projection: len(attrs), Duration: time.Since(start)}
-			if stats != nil {
-				q.Scan = *stats
-			}
-			qlog(q)
+			qlog(QueryLog{Op: wireOpName(chaseRefs), Table: table, Constraint: constraint, Limit: limit,
+				Rows: n, Projection: len(attrs), Duration: time.Since(start), Scan: logScan(stats), Phases: logPhases(ph)})
 		}()
 	}
 	if r.err != nil {
 		write(respBad(reqID))
 		return
 	}
-	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
 	ref := s.resolveTable(table)

@@ -415,6 +415,8 @@ func (b *ValueBatch) clone() ValueBatch {
 
 func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
 	start := time.Now()
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
 	table := r.str()
 	limit := int(r.i32())
 	flags := uint32(r.i32())
@@ -426,19 +428,14 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 		attrs = append(attrs, r.str())
 	}
 	n := 0
-	var stats *collections.ScanStats
-	if s.queryStatsOn() {
-		stats = &collections.ScanStats{}
-	}
-	var colStats collections.ColumnScanStats
+	stats := tracedScan(s.queryStatsOn(), ph)
+	colStats := collections.ColumnScanStats{Phases: ph}
 	if qlog != nil {
 		defer func() {
 			q := QueryLog{Op: "QueryValues", Table: table, Constraint: constraint, Limit: limit,
-				Rows: n, Projection: len(attrs), Duration: time.Since(start)}
-			if stats != nil {
-				q.Scan = *stats
-			}
+				Rows: n, Projection: len(attrs), Duration: time.Since(start), Scan: logScan(stats), Phases: logPhases(ph)}
 			q.Columns = colStats
+			q.Columns.Phases = nil
 			qlog(q)
 		}()
 	}
@@ -450,7 +447,7 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 		write(respBad(reqID))
 		return
 	}
-	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
 
@@ -498,7 +495,9 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 		// Into the encoder's own buffer, which keeps the capacity the last batch reached.
 		// write is synchronous and may not retain the frame, so by the time the next batch
 		// overwrites it this one has gone out.
+		m := ph.Mark()
 		enc.frame = enc.encode(appendRespHead(enc.frame[:0], reqID, stStream))
+		ph.Record(collections.PhaseEncode, m)
 		write(enc.frame)
 		enc.reset()
 	}
@@ -516,7 +515,9 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 	// The column path writes a frame per batch chunk, straight from the producer's columns;
 	// flush above is the row-at-a-time path's, which the record scan below still uses.
 	emit := func(b *collections.Batch, lo, hi int) {
+		m := ph.Mark()
 		enc.frame = enc.encodeBatchFrame(appendRespHead(enc.frame[:0], reqID, stStream), b, lo, hi)
+		ph.Record(collections.PhaseEncode, m)
 		write(enc.frame)
 	}
 	// The accumulated columns are the same shape as a batch's, so the one frame writer serves
@@ -559,6 +560,7 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 func columnSource(ref tableRef, constraint string, attrs []string, redact bool, ctx context.Context,
 	enc *valueEncoder, emit func(b *collections.Batch, lo, hi int), emitAcc func(), n *int,
 	colStats *collections.ColumnScanStats) bool {
+	ph := queryPhases(ctx)
 	var seq iter.Seq[*collections.Batch]
 	var err error
 	switch ref.kind {
@@ -581,6 +583,10 @@ func columnSource(ref tableRef, constraint string, attrs []string, redact bool, 
 		// Straight from the producer's columns, never through classad.Value. A batch that
 		// completes a frame on its own is written from the BORROWED columns, with nothing
 		// copied; what is left over is accumulated for the next frame.
+		//
+		// Per batch, the whole of this is the consumer: PhaseEncode, net of the frames emit
+		// encodes and writes, which it records itself.
+		m := ph.Mark()
 		for lo := 0; lo < b.N; {
 			want := ValueBatchRows - enc.accRows
 			hi := min(lo+want, b.N)
@@ -595,6 +601,7 @@ func columnSource(ref tableRef, constraint string, attrs []string, redact bool, 
 			*n += hi - lo
 			lo = hi
 		}
+		ph.Record(collections.PhaseEncode, m)
 	}
 	emitAcc()
 	return true

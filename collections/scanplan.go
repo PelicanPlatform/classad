@@ -37,6 +37,10 @@ type queryPlan struct {
 	// stats, when non-nil, accumulates per-scan work counts for EXPLAIN ANALYZE. nil on the
 	// normal path (no overhead beyond nil checks).
 	stats *ScanStats
+	// ph, when non-nil, receives the scan's phase timings (stats.Phases, see QueryPhases). Held
+	// apart from stats because the parallel paths swap stats for a per-worker block, and the
+	// phases belong to the query goroutine alone: workerPlan drops it.
+	ph *QueryPhases
 	// fold is this plan for the query's CurrentTime-folded form (vm.Query.Folded), evaluated in
 	// windows proven free of CurrentTime (segWindow.ctFree); nil when the query has none. It shares
 	// the plan's wireScope, projection and stats. See at.
@@ -73,6 +77,9 @@ type queryPlan struct {
 // chained scan, the disjunctive index path, the point-in-time scan), and those scans
 // read the constraint's attributes out of every record just the same.
 func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats, redact bool) queryPlan {
+	ph := stats.phases()
+	m := ph.Mark()
+	defer ph.Record(PhasePlan, m)
 	if redact {
 		q = c.keylessQuery(q) // before anything is planned from it: see vm.Query.Hiding
 	}
@@ -93,6 +100,7 @@ func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats,
 		proj:     proj,
 		probes:   q.Probes(),
 		stats:    stats,
+		ph:       ph,
 		sealed:   sealedUseFor(redact),
 	}
 	qp.noColDecide = redact && c.keylessComputedHides(q)
@@ -137,6 +145,7 @@ func (c *Collection) workerPlan(qp queryPlan) queryPlan {
 	qp.ws = ws
 	qp.resolver = ws.resolve
 	qp.stats = nil
+	qp.ph = nil
 	// The projection plan caches one segment's resolved id space IN ITSELF (projPlan.localWanted),
 	// so despite its name it is execution state and not program. Workers steal different segments,
 	// so a shared one is both a data race on the cache fields and a chance to narrow a record with
@@ -149,7 +158,7 @@ func (c *Collection) workerPlan(qp queryPlan) queryPlan {
 	}
 	if qp.fold != nil {
 		f := *qp.fold
-		f.m, f.ws, f.resolver, f.stats, f.proj = f.q.Matcher(), ws, ws.resolve, nil, qp.proj
+		f.m, f.ws, f.resolver, f.stats, f.ph, f.proj = f.q.Matcher(), ws, ws.resolve, nil, nil, qp.proj
 		qp.fold = &f
 	}
 	return qp
@@ -183,10 +192,18 @@ func (rp readPlan) disjunctive() bool { return rp.groups != nil }
 //
 // A read that will walk index candidates first brings the segment indexes up to date
 // (catchUpIndexes), so it does not walk every record written since the last Reindex.
+//
+// Planning is PhasePlan and the catch-up PhaseIndexCatchUp, recorded as separate intervals so a
+// trace can draw both: the catch-up builds index entries for records written since the last
+// seal, which is work of a different kind and can dwarf the planning itself.
 func (c *Collection) planReadQuery(qp queryPlan) readPlan {
+	m := qp.ph.Mark()
 	rp := c.planReadShape(qp)
+	qp.ph.Record(PhasePlan, m)
 	if rp.disjunctive() || (len(rp.usable) > 0 && !unsatisfiable(rp.usable)) {
+		m = qp.ph.Mark()
 		c.catchUpIndexes()
+		qp.ph.Record(PhaseIndexCatchUp, m)
 	}
 	return rp
 }

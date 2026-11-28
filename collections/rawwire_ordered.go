@@ -3,6 +3,7 @@ package collections
 import (
 	"slices"
 	"sync/atomic"
+	"time"
 )
 
 // AN ORDERED FAN-OUT, FOR THE READS THAT PROMISE NEWEST-FIRST.
@@ -151,6 +152,12 @@ func (c *Collection) runOrderedWireQuery(qp queryPlan, sel *wireSubsetSelector, 
 	if qp.stats != nil {
 		workerStats = make([]ScanStats, W)
 	}
+	// Each worker's busy time, when the query is timed: summed into WorkerBusy once the workers
+	// are done, never into the query goroutine's phases, which it runs concurrently with.
+	var workerBusy []time.Duration
+	if qp.ph != nil {
+		workerBusy = make([]time.Duration, W)
+	}
 
 	lanes := make([]chan wireRowChunk, W)
 	for i := range lanes {
@@ -245,8 +252,17 @@ func (c *Collection) runOrderedWireQuery(qp queryPlan, sel *wireSubsetSelector, 
 				if stopped.Load() {
 					return
 				}
+				var t0 time.Time
+				if workerBusy != nil {
+					t0 = phaseClock()
+				}
 				visit, _ := c.refVisitorState(&st, tasks[idx].s0, wqp, emit)
 				forEachVisibleWindowRefReverse(tasks[idx].s0, tasks[idx].win, &offs, visit)
+				if workerBusy != nil {
+					// Per segment. It includes a send blocked on a full lane from inside the walk
+					// (a worker that outran the consumer), so it is an upper bound on work done.
+					workerBusy[wi] += phaseClock().Sub(t0)
+				}
 				if full || !flush() {
 					return
 				}
@@ -274,21 +290,31 @@ func (c *Collection) runOrderedWireQuery(qp queryPlan, sel *wireSubsetSelector, 
 		for i := range workerStats {
 			qp.stats.mergeWorker(&workerStats[i])
 		}
+		for _, b := range workerBusy {
+			qp.ph.addWorker(b)
+		}
 	}()
 
 	// THE ORDER. Task i's rows are on lane i%W because worker w was dealt tasks w, w+W, ...; the
 	// worker writes its tasks' chunks down that lane in the order it was dealt them, so reading
 	// lane i%W up to its next eof marker reads exactly task i.
+	//
+	// Timed per chunk when the query is: the wait for a lane is PhaseWorkerWait, the rows handed on
+	// from it PhaseEmit.
+	ph := qp.ph
 	for i := range tasks {
 		lane := lanes[i%W]
 		for {
+			m := ph.Mark()
 			ch, ok := <-lane
+			ph.Record(PhaseWorkerWait, m)
 			if !ok {
 				return true // the worker stopped early (or panicked); the defers settle it
 			}
 			if ch.eof {
 				break
 			}
+			m = ph.Mark()
 			stop := false
 			for j := 0; j+1 < len(ch.b.offs); j++ {
 				if !yield(ch.b.buf[ch.b.offs[j]:ch.b.offs[j+1]]) {
@@ -300,6 +326,7 @@ func (c *Collection) runOrderedWireQuery(qp queryPlan, sel *wireSubsetSelector, 
 			case recycle <- ch.b:
 			default: // free-list full; let the arena be collected
 			}
+			ph.Record(PhaseEmit, m)
 			if stop {
 				return true
 			}
@@ -336,6 +363,10 @@ func (c *Collection) walkTasksOrdered(tasks []scanTask, qp queryPlan, sel *wireS
 	emit := c.yieldWireRow(yield, sel)
 	var st scanVisitState
 	var offs []uint32
+	// On the query goroutine, so its walk is the query's PhaseRecords (workerPlan dropped the
+	// plan's phases; the caller's are timed here instead).
+	m := qp.ph.Mark()
+	defer qp.ph.Record(PhaseRecords, m)
 	for i := range tasks {
 		visit, stopped := c.refVisitorState(&st, tasks[i].s0, wqp, emit)
 		forEachVisibleWindowRefReverse(tasks[i].s0, tasks[i].win, &offs, visit)
@@ -379,9 +410,12 @@ func (c *Collection) runWireFanout(qp queryPlan, sel *wireSubsetSelector, needed
 // margin was the fixture, whose ads carry eight attributes, so projecting three of them leaves
 // nothing to narrow. At the width a completed-job ad actually has, the projection is worth 8x in
 // time and 90x in allocations (see db.BenchmarkRawWireRefsByWidth).
-func (c *Collection) runUnconstrainedWireFanout(proj *projPlan, sel *wireSubsetSelector, redact bool, yield func([]byte) bool) bool {
+//
+// stats, when non-nil, takes the segment counts and (stats.Phases) the timings, as on the serial
+// path the caller falls back to.
+func (c *Collection) runUnconstrainedWireFanout(proj *projPlan, sel *wireSubsetSelector, redact bool, stats *ScanStats, yield func([]byte) bool) bool {
 	if c.reverseScan {
-		return c.runOrderedWireQuery(queryPlan{proj: proj, sealed: sealedUseFor(redact)}, sel, sel.neededCount(), yield)
+		return c.runOrderedWireQuery(queryPlan{proj: proj, sealed: sealedUseFor(redact), stats: stats, ph: stats.phases()}, sel, sel.neededCount(), yield)
 	}
-	return c.runParallelWireScan(sel, sel.neededCount(), yield)
+	return c.runParallelWireScanAs(sel, sel.neededCount(), stats.phases(), yield)
 }

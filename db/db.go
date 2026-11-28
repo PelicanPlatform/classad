@@ -1262,7 +1262,7 @@ func (db *DB) QueryProject(constraint string, attrs []string) (iter.Seq[[]classa
 // time went, specifically a large RecordsReassembled, the slow per-record path. Stats accumulate
 // as the returned sequence is consumed.
 func (db *DB) QueryProjectStats(constraint string, attrs []string, stats *collections.ScanStats) (iter.Seq[[]classad.Value], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}
@@ -1278,7 +1278,7 @@ func (db *DB) QueryProjectRedacted(constraint string, attrs []string) (iter.Seq[
 
 // QueryProjectStatsRedacted is QueryProjectStats with QueryProjectRedacted's entitlement.
 func (db *DB) QueryProjectStatsRedacted(constraint string, attrs []string, stats *collections.ScanStats) (iter.Seq[[]classad.Value], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
 	}

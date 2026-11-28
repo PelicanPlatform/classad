@@ -207,18 +207,16 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 	}
 	spec := TopKRowsSpec{GroupCols: groups, OrderBy: order, K: k, Attrs: attrs}
 
-	var stats *collections.ScanStats
-	if s.queryStatsOn() {
-		stats = &collections.ScanStats{}
-	}
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
+	stats := tracedScan(s.queryStatsOn(), ph)
 	obs := QueryLog{Op: "TopKRows", Table: table, Constraint: constraint, Groups: groups,
 		Limit: k, Projection: len(attrs)}
 	if qlog != nil {
 		defer func() {
-			if stats != nil {
-				obs.Scan = *stats
-			}
+			obs.Scan = logScan(stats)
 			obs.Duration = time.Since(start)
+			obs.Phases = logPhases(ph)
 			qlog(obs)
 		}()
 	}
@@ -229,7 +227,7 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 	// the request outright when it ASKS for a private attribute, which is the clearer
 	// answer than returning it as undefined.
 	if !includePrivate {
-		if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+		if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 			return
 		}
 		for _, g := range groups {
@@ -275,7 +273,9 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 	if cancelled(ctx) {
 		return
 	}
+	m := ph.Mark()
 	writeTopKRows(reqID, rows, write)
+	ph.Record(collections.PhaseEncode, m)
 }
 
 // writeTopKRows streams the groups and terminates the stream.

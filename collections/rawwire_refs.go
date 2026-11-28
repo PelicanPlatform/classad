@@ -28,7 +28,15 @@ import (
 // own attribute references, so each row evaluates self-contained at the far end. An empty
 // projection already ships every attribute and behaves exactly like ScanRawWire.
 func (c *Collection) ScanRawWireRefs(projection []string, redact bool) iter.Seq[[]byte] {
+	return c.ScanRawWireRefsStats(projection, redact, nil)
+}
+
+// ScanRawWireRefsStats is ScanRawWireRefs that also fills stats (may be nil) with the scan's work
+// breakdown and, when stats.Phases is set, its phase timings.
+func (c *Collection) ScanRawWireRefsStats(projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		sel := c.newWireSubsetSelectorRefs(projection, redact, true)
 		// THE SAME PROJECTION PLAN THE CONSTRAINED SPELLING BUILDS, for the same reason and
 		// with the same safety argument (see QueryRawWireRefsStats below). Without it this
@@ -37,11 +45,12 @@ func (c *Collection) ScanRawWireRefs(projection []string, redact bool) iter.Seq[
 		// archive of 80-attribute ads projecting 3, `true` was 107-118 ms against 14 ms for
 		// `JobStatus >= 0`, byte for byte the same output.
 		proj := c.rawRefsProjPlan(projection)
-		if c.runUnconstrainedWireFanout(proj, sel, redact, yield) {
+		ph.Record(PhasePlan, m)
+		if c.runUnconstrainedWireFanout(proj, sel, redact, stats, yield) {
 			return
 		}
 		emit := c.yieldWireRow(yield, sel)
-		q := queryPlan{proj: proj, sealed: sealedUseFor(redact)}
+		q := queryPlan{proj: proj, sealed: sealedUseFor(redact), stats: stats, ph: ph}
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {
 				return
@@ -59,6 +68,8 @@ func (c *Collection) QueryRawWireRefs(q *vm.Query, projection []string, redact b
 // per-scan work breakdown.
 func (c *Collection) QueryRawWireRefsStats(q *vm.Query, projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		sel := c.newWireSubsetSelectorRefs(projection, redact, true)
 		// A projection plan, but one MARKED as feeding a consumer that evaluates. Passing no
 		// plan at all costs the columnar fast path on every record: measured on 20k real job
@@ -71,6 +82,7 @@ func (c *Collection) QueryRawWireRefsStats(q *vm.Query, projection []string, red
 		// naming an expression that reaches outside itself falls back per record, which is
 		// exactly the behaviour passing no plan gave unconditionally.
 		proj := c.rawRefsProjPlan(projection)
+		ph.Record(PhasePlan, m)
 		qp := c.newQueryPlan(q, proj, stats, redact)
 		rp := c.planReadQuery(qp)
 		if c.queryPar > 1 && !rp.disjunctive() && len(rp.usable) == 0 {

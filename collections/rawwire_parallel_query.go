@@ -2,6 +2,7 @@ package collections
 
 import (
 	"sync/atomic"
+	"time"
 )
 
 // wireQueryFanouts counts the constrained wire reads that actually fanned out.
@@ -79,6 +80,11 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 	if qp.stats != nil {
 		workerStats = make([]ScanStats, W)
 	}
+	// Each worker's busy time, when the query is timed; see runOrderedWireQuery.
+	var workerBusy []time.Duration
+	if qp.ph != nil {
+		workerBusy = make([]time.Duration, W)
+	}
 	results := make(chan wireRowBatch, W)
 	recycle := make(chan wireRowBatch, 2*W+2)
 	getBatch := func() wireRowBatch {
@@ -147,8 +153,15 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 				}
 				// A visitor per window because it binds the window's shard snapshot sequence;
 				// st carries the expensive state across them.
+				var t0 time.Time
+				if workerBusy != nil {
+					t0 = phaseClock()
+				}
 				visit, _ := c.refVisitorState(&st, tasks[idx].s0, wqp, emit)
 				forEachVisibleWindowRef(tasks[idx].s0, tasks[idx].win, visit)
+				if workerBusy != nil {
+					workerBusy[wi] += phaseClock().Sub(t0) // includes a send blocked on a full results channel
+				}
 			}
 		})
 	}
@@ -167,8 +180,21 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 		for i := range workerStats {
 			qp.stats.mergeWorker(&workerStats[i])
 		}
+		for _, b := range workerBusy {
+			qp.ph.addWorker(b)
+		}
 	}()
-	for b := range results {
+	// Timed per batch when the query is: the wait for one is PhaseWorkerWait, its rows handed on
+	// PhaseEmit.
+	ph := qp.ph
+	for {
+		m := ph.Mark()
+		b, ok := <-results
+		ph.Record(PhaseWorkerWait, m)
+		if !ok {
+			break
+		}
+		m = ph.Mark()
 		stop := false
 		for i := 0; i+1 < len(b.offs); i++ {
 			if !yield(b.buf[b.offs[i]:b.offs[i+1]]) {
@@ -180,6 +206,7 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 		case recycle <- b:
 		default: // free-list full; let the arena be collected
 		}
+		ph.Record(PhaseEmit, m)
 		if stop {
 			stopped.Store(true)
 			for range results {
