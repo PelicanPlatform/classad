@@ -17,28 +17,28 @@ import (
 // non-privileged reader, as everywhere.
 
 // streamArchiveQuery streams an archive's newest-first, limit-capped matches.
-func (sc *serverConn) streamArchiveQuery(reqID uint64, r *reader) {
+func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
 	start := time.Now()
 	name := r.str()
 	limit := int(r.i32())
 	constraint := r.str()
 	n := 0
-	if sc.qlog != nil {
+	if qlog != nil {
 		defer func() {
-			sc.qlog(QueryLog{Op: "ArchiveQuery", Table: name, Constraint: constraint,
+			qlog(QueryLog{Op: "ArchiveQuery", Table: name, Constraint: constraint,
 				Limit: limit, Rows: n, Duration: time.Since(start)})
 		}()
 	}
 	if r.err != nil {
-		sc.write(respBad(reqID))
+		write(respBad(reqID))
 		return
 	}
-	if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, sc.write) {
+	if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, write) {
 		return
 	}
 	a, ok := sc.s.cat.ArchiveTable(name)
 	if !ok {
-		sc.write(respErr(reqID, "no such archive: "+name))
+		write(respErr(reqID, "no such archive: "+name))
 		return
 	}
 	// An unprivileged session reads with no key, as on a mutable table: a sealed attribute arrives
@@ -49,17 +49,17 @@ func (sc *serverConn) streamArchiveQuery(reqID uint64, r *reader) {
 	}
 	seq, err := query(constraint, limit) // limit pushed down (newest-first)
 	if err != nil {
-		sc.write(respErr(reqID, err.Error()))
+		write(respErr(reqID, err.Error()))
 		return
 	}
 	for ad := range seq {
-		if cancelled(sc.ctx) {
+		if cancelled(ctx) {
 			return // client gone
 		}
-		sc.write(putStr(respHead(reqID, stStream), adString(ad, sc.opts.IncludePrivate)))
+		write(putStr(respHead(reqID, stStream), adString(ad, sc.opts.IncludePrivate)))
 		n++
 	}
-	sc.write(respHead(reqID, stStreamEnd))
+	write(respHead(reqID, stStreamEnd))
 }
 
 // streamArchiveAggregate runs a server-side GROUP BY over a history table and streams one
@@ -67,35 +67,35 @@ func (sc *serverConn) streamArchiveQuery(reqID uint64, r *reader) {
 // columns and aggregate specs, resolves the archive, and reduces via db's shared aggregate
 // engine so the result is identical to the same aggregate over a mutable table. Private
 // attributes are refused for an unprivileged reader, as with the mutable aggregate.
-func (sc *serverConn) streamArchiveAggregate(reqID uint64, r *reader) {
-	sc.archiveAggregate(reqID, r, aggSpecBase, false, false)
+func (sc *serverConn) streamArchiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecBase, false, false)
 }
 
 // streamArchiveAggregateFiltered is streamArchiveAggregate's extended form: each group
 // column carries a bucket width and each spec a filter (opArchiveAggregateFiltered).
-func (sc *serverConn) streamArchiveAggregateFiltered(reqID uint64, r *reader) {
-	sc.archiveAggregate(reqID, r, aggSpecFiltered, false, false)
+func (sc *serverConn) streamArchiveAggregateFiltered(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, false, false)
 }
 
 // streamArchiveAggregateStats is streamArchiveAggregate that also streams the scan's ScanStats
 // trailer for EXPLAIN ANALYZE. It carries the extended frame (a superset), so it serves any
 // aggregate shape.
-func (sc *serverConn) streamArchiveAggregateStats(reqID uint64, r *reader) {
-	sc.archiveAggregate(reqID, r, aggSpecFiltered, true, false)
+func (sc *serverConn) streamArchiveAggregateStats(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, true, false)
 }
 
 // streamArchiveAggregateNamed is streamArchiveAggregateFiltered whose specs also carry the
 // NAME of a user-defined aggregate (opArchiveAggregateNamed). It ends in a byte saying whether
 // the client wants the ScanStats trailer, so one opcode serves the EXPLAIN ANALYZE variant too
 // rather than spending a second on the same frame.
-func (sc *serverConn) streamArchiveAggregateNamed(reqID uint64, r *reader) {
-	sc.archiveAggregate(reqID, r, aggSpecNamed, false, false)
+func (sc *serverConn) streamArchiveAggregateNamed(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, false)
 }
 
 // streamArchiveAggregateTyped is streamArchiveAggregateNamed whose reply carries the group
 // cells as values (opArchiveAggregateTyped). The request frame is the Named one.
-func (sc *serverConn) streamArchiveAggregateTyped(reqID uint64, r *reader) {
-	sc.archiveAggregate(reqID, r, aggSpecNamed, false, true)
+func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true)
 }
 
 // archiveAggregate is the body shared by the archive aggregate opcodes. form says how wide the
@@ -103,13 +103,13 @@ func (sc *serverConn) streamArchiveAggregateTyped(reqID uint64, r *reader) {
 // by a filter expression and an aggregate name -- rather than the base opcode's narrow one.
 // wantStats asks for the ScanStats trailer; the named frame carries that request itself, in a
 // trailing byte read below.
-func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm, wantStats, typed bool) {
+func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed bool) {
 	start := time.Now()
 	name := r.str()
 	constraint := r.str()
 	nGroup := int(r.i32())
 	if nGroup < 0 || nGroup > 1024 {
-		sc.write(respBad(reqID))
+		write(respBad(reqID))
 		return
 	}
 	groupCols := make([]GroupCol, nGroup)
@@ -119,7 +119,7 @@ func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm
 			groupCols[i].BucketWidth = int64(r.u64())
 		}
 	}
-	aggs, ok := readAggSpecs(r, reqID, sc.write, form)
+	aggs, ok := readAggSpecs(r, reqID, write, form)
 	if !ok {
 		return
 	}
@@ -129,7 +129,7 @@ func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm
 		// existed, so nothing that predates it can reach this line.
 		wantStats = r.u8() != 0
 		if r.err != nil {
-			sc.write(respBad(reqID))
+			write(respBad(reqID))
 			return
 		}
 	}
@@ -137,41 +137,41 @@ func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm
 	// one history aggregate is one shape however the client reached it: through the
 	// archive opcodes or by naming the table.
 	obs := QueryLog{Op: "ArchiveAggregate", Table: name, Constraint: constraint, Groups: groupCols, Aggs: aggs}
-	if sc.qlog != nil {
+	if qlog != nil {
 		defer func() {
 			obs.Duration = time.Since(start)
-			sc.qlog(obs)
+			qlog(obs)
 		}()
 	}
 	if !sc.opts.IncludePrivate {
-		if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, sc.write) {
+		if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, write) {
 			return
 		}
 		for _, g := range groupCols {
 			if classad.IsPrivateAttribute(g.Attr) {
-				sc.write(respErr(reqID, "cannot group by private attribute "+g.Attr))
+				write(respErr(reqID, "cannot group by private attribute "+g.Attr))
 				return
 			}
 		}
 		for _, a := range aggs {
 			if a.Arg != "*" && classad.IsPrivateAttribute(a.Arg) {
-				sc.write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
+				write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
 				return
 			}
 			// The authorization walker, not AggFilterAttrs: that one is ReadAttrs-based and reports
 			// nothing for a SCOPED reference, so a filter of `MY.ClaimId == "x"` passed the gate.
 			if ref, dynamic := db.PrivateConstraintRef(a.Filter); ref != "" {
-				sc.write(respErr(reqID, "cannot filter on private attribute "+ref))
+				write(respErr(reqID, "cannot filter on private attribute "+ref))
 				return
 			} else if dynamic {
-				sc.write(respErr(reqID, "cannot use a dynamic attribute reference in a filter"))
+				write(respErr(reqID, "cannot use a dynamic attribute reference in a filter"))
 				return
 			}
 		}
 	}
 	a, ok := sc.s.cat.ArchiveTable(name)
 	if !ok {
-		sc.write(respErr(reqID, "no such archive: "+name))
+		write(respErr(reqID, "no such archive: "+name))
 		return
 	}
 	// The scan breakdown is computed when the client asked for it (EXPLAIN ANALYZE) and
@@ -193,7 +193,7 @@ func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm
 		rows, err = aggregate(constraint, groupCols, aggs, nil)
 	}
 	if err != nil {
-		sc.write(respErr(reqID, aggErrMsg(err)))
+		write(respErr(reqID, aggErrMsg(err)))
 		return
 	}
 	obs.Rows = len(rows)
@@ -201,16 +201,16 @@ func (sc *serverConn) archiveAggregate(reqID uint64, r *reader, form aggSpecForm
 	frame := respHead(reqID, stStream)
 	head := len(frame)
 	for _, row := range rows {
-		if cancelled(sc.ctx) {
+		if cancelled(ctx) {
 			return // client gone
 		}
 		frame = appendAggRow(frame[:head], row, typed)
-		sc.write(frame)
+		write(frame)
 	}
 	if wantStats {
-		sc.write(putScanStats(respHead(reqID, stStreamStats), stats))
+		write(putScanStats(respHead(reqID, stStreamStats), stats))
 	}
-	sc.write(respHead(reqID, stStreamEnd))
+	write(respHead(reqID, stStreamEnd))
 }
 
 // --- client ---

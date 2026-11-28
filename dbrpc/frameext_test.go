@@ -13,8 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PelicanPlatform/classad/db"
 	"github.com/htcondor/cedar/stream"
+
+	"github.com/PelicanPlatform/classad/db"
 )
 
 func sampledTrace() TraceContext {
@@ -92,12 +93,12 @@ func TestTraceContextReachesServer(t *testing.T) {
 	finished := make(chan struct{}, 16)
 	sopts := ServeOptions{
 		Peer: "alice@example",
-		TraceRequest: func(ctx context.Context, req TracedRequest) func() {
+		TraceRequest: func(ctx context.Context, req TracedRequest) func(TraceResult) {
 			onCtx, ok := TraceContextFromContext(ctx)
 			mu.Lock()
 			calls = append(calls, seen{req, onCtx, ok})
 			mu.Unlock()
-			return func() { finished <- struct{}{} }
+			return func(TraceResult) { finished <- struct{}{} }
 		},
 	}
 	c, rec := tracePair(t, sopts,
@@ -165,7 +166,7 @@ func TestTraceContextReachesServer(t *testing.T) {
 // server's hook never hears of it.
 func TestUnsampledRequestIsUnchanged(t *testing.T) {
 	var called atomic.Bool
-	sopts := ServeOptions{TraceRequest: func(context.Context, TracedRequest) func() {
+	sopts := ServeOptions{TraceRequest: func(context.Context, TracedRequest) func(TraceResult) {
 		called.Store(true)
 		return nil
 	}}
@@ -434,5 +435,123 @@ func TestOpcodesFitBelowExtFlagAndAreNamed(t *testing.T) {
 	}
 	if seen < 80 {
 		t.Fatalf("found only %d opcode declarations; the pattern no longer matches how they are written", seen)
+	}
+}
+
+// resultPair serves a fresh database whose TraceRequest hook delivers each TraceResult, and
+// returns a client that traces under the contexts it is given.
+func resultPair(t *testing.T) (*Client, func() TraceResult) {
+	t.Helper()
+	results := make(chan TraceResult, 16)
+	c, _ := tracePair(t, ServeOptions{
+		TraceRequest: func(context.Context, TracedRequest) func(TraceResult) {
+			return func(r TraceResult) { results <- r }
+		},
+	}, WithPeerSessionAttrs(ServerSessionAttrs()), WithTraceContext(TraceContextFromContext))
+	next := func() TraceResult {
+		t.Helper()
+		select {
+		case r := <-results:
+			return r
+		case <-time.After(5 * time.Second):
+			t.Fatal("no TraceResult delivered")
+			return TraceResult{}
+		}
+	}
+	return c, next
+}
+
+func tracedCtx() context.Context {
+	return ContextWithTraceContext(context.Background(), sampledTrace())
+}
+
+// A traced query reports its outcome, every frame it wrote, and the work it logged -- the
+// same record QueryLog receives, without the constraint.
+func TestTraceResultForQuery(t *testing.T) {
+	c, next := resultPair(t)
+	tx, err := c.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err = tx.NewClassAd(context.Background(), "k"+strconv.Itoa(i), "X = "+strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := c.QueryTable(tracedCtx(), DefaultTable, "X >= 0", 0)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("QueryTable: %d rows, %v", len(rows), err)
+	}
+	r := next()
+	if r.Status != TraceOK {
+		t.Errorf("Status = %s, want ok", r.Status)
+	}
+	if r.Frames != 4 {
+		t.Errorf("Frames = %d, want 4 (three rows and the stream end)", r.Frames)
+	}
+	if r.Bytes <= 4*12 {
+		t.Errorf("Bytes = %d, want more than four bare headers", r.Bytes)
+	}
+	if r.WriteBlocked <= 0 {
+		t.Errorf("WriteBlocked = %v, want the time spent writing", r.WriteBlocked)
+	}
+	if !r.HasQuery || r.Query.Op != "Query" || r.Query.Table != DefaultTable || r.Query.Rows != 3 {
+		t.Errorf("Query = %+v (HasQuery %v), want a Query of %s with 3 rows", r.Query, r.HasQuery, DefaultTable)
+	}
+}
+
+// The outcome is the first error frame, whichever path wrote it: a lookup that misses, a
+// handler that panics (its error is written by the panic handler, after the handler has
+// unwound), and an archive read, whose handler writes through its own helpers.
+func TestTraceResultStatus(t *testing.T) {
+	c, next := resultPair(t)
+
+	tx, err := c.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := tx.LookupClassAd(tracedCtx(), "absent"); err != nil || found {
+		t.Fatalf("LookupClassAd: found=%v err=%v", found, err)
+	}
+	if r := next(); r.Status != TraceMissing || r.HasQuery {
+		t.Errorf("lookup of an absent key: Status = %s HasQuery = %v, want missing, false", r.Status, r.HasQuery)
+	}
+	if err := tx.Abort(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.ArchiveQuery(tracedCtx(), "no_such_archive", "true", 0); err == nil {
+		t.Fatal("ArchiveQuery on a missing archive succeeded")
+	}
+	if r := next(); r.Status != TraceError || r.Frames == 0 || !r.HasQuery || r.Query.Op != "ArchiveQuery" {
+		t.Errorf("archive read: %+v, want an error with its frames and its query counted", r)
+	}
+
+	setHook(t, &dispatchHook, func(o op) {
+		if o == opListTables {
+			panic("injected: list tables")
+		}
+	})
+	if _, err := c.Tables(tracedCtx()); err == nil {
+		t.Fatal("Tables succeeded through an injected panic")
+	}
+	if r := next(); r.Status != TraceError || r.Frames != 2 {
+		t.Errorf("panicking request: Status = %s Frames = %d, want error, 2 (the error and the stream end)", r.Status, r.Frames)
+	}
+}
+
+func TestTraceStatusOf(t *testing.T) {
+	for st, want := range map[int32]TraceStatus{
+		stOK: TraceOK, stStream: TraceOK, stStreamEnd: TraceOK, stStreamStats: TraceOK,
+		stErr: TraceError, stBadReq: TraceBadRequest, stMissing: TraceMissing, stConflict: TraceConflict,
+		-99: TraceError,
+	} {
+		if got := traceStatusOf(st); got != want {
+			t.Errorf("traceStatusOf(%d) = %s, want %s", st, got, want)
+		}
 	}
 }

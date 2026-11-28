@@ -94,28 +94,49 @@ type TracedRequest struct {
 }
 
 // in ServeOptions:
-TraceRequest func(ctx context.Context, req TracedRequest) func()
+TraceRequest func(ctx context.Context, req TracedRequest) func(TraceResult)
+
+type TraceResult struct {
+	Status       TraceStatus   // ok, error, bad_request, missing, conflict
+	Frames       int           // response frames written
+	Bytes        int64
+	WriteBlocked time.Duration // waiting for, then inside, the connection's writer
+	HasQuery     bool
+	Query        TracedQuery   // QueryLog's record, minus constraint and peer
+}
+
+type TracedQuery struct {
+	Op, Table                string
+	Limit, Rows, Projection  int
+	Duration                 time.Duration
+	Scan                     collections.ScanStats
+	Columns                  collections.ColumnScanStats
+}
 ```
 
-For a request that carries a valid trace context, the server stores it on the request's context (readable with `TraceContextFromContext`), then calls `TraceRequest` if set. The returned function is called when the handler returns, after its last frame is written. A request without a trace context costs one branch.
+For a request that carries a valid trace context, the server stores it on the request's context (readable with `TraceContextFromContext`), then calls `TraceRequest` if set. The returned function is called once the handler has returned and its last frame is written, with what the request did. A request without a trace context costs one branch.
+
+The result is collected by giving a traced request its own writer and query observer in place of the connection's. The writer records each frame's size and the time spent writing it, and takes the outcome from the first frame whose status is an error. The observer keeps the `QueryLog` record the handler already produces, so a query's scan work (segments pruned and scanned, records reassembled, columnar blocks) reaches the span with no new measurement. A handler that panics is reported as an error: the panic handler writes its error frame through the request's writer, and the result is delivered after it. An untraced request uses the connection's writer and observer unchanged.
+
+`WriteBlocked` separates a slow store from a slow reader. A server's writes block while the client is not reading, so a request whose time is mostly `WriteBlocked` was paced by its client.
 
 The hook does not get to replace the handler's context. Stream handlers read their context's cancellation as the connection closing and return without a terminator, so a context the hook could cancel on its own would leave the client waiting forever. The context handlers receive differs from the connection's only by the trace-context value.
 
-An embedder using OpenTelemetry starts a server span there with `trace.ContextWithRemoteSpanContext` and ends it in the returned function. Because the span's context does not reach the handler, dbrpc-internal child spans would need a different hook; none exist today. Its sampler should be `ParentBased(NeverSample())` for dbrpc spans: the client sends only sampled contexts, so a request without one is unsampled, and a root sampler on the server would record orphan spans for requests the caller chose not to trace.
+An embedder using OpenTelemetry starts a server span there with `trace.ContextWithRemoteSpanContext`, sets its status and attributes from the result, and ends it in the returned function. Because the span's context does not reach the handler, dbrpc-internal child spans would need a different hook; none exist today. Its sampler should be `ParentBased(NeverSample())` for dbrpc spans: the client sends only sampled contexts, so a request without one is unsampled, and a root sampler on the server would record orphan spans for requests the caller chose not to trace.
 
-The hook sees the opcode and peer only. It does not see the table or constraint: a constraint can name private attributes and values, and putting it in a span exports it to wherever traces go. `QueryLog` already carries both for operators who opt in to it.
+Neither the request nor the result carries the constraint or the peer: a constraint can name private attributes and values, and a span is exported to wherever traces go. `QueryLog` carries both for operators who opt in to it. The table name is in the result, for the embedder to use or drop.
 
 ## Cost
 
 | Path | Wire | Client | Server |
 |---|---|---|---|
 | not sampled, or `fn` unset, or peer lacks `frameext` | unchanged | one call to `fn`, or none | one bit test |
-| sampled | +29 bytes | append to the frame; reallocates only when the builder left under 29 bytes of capacity | trailer parse (no allocation), `context.WithValue`, plus whatever the hook allocates |
+| sampled | +29 bytes | append to the frame; reallocates only when the builder left under 29 bytes of capacity | trailer parse (no allocation), `context.WithValue`, the request's result collector (three small allocations: the struct and two method values), plus whatever the hook allocates |
 
-Building `TraceContext` from an OpenTelemetry `SpanContext`, and back, copies arrays and allocates nothing. The allocations on the sampled path are the context value and the embedder's span.
+Building `TraceContext` from an OpenTelemetry `SpanContext`, and back, copies arrays and allocates nothing. The allocations on the sampled path are the context value, the result collector and the embedder's span.
 
 ## Not covered
 
-- **Span status.** The hook's finish function takes no argument, so a span cannot record whether the request failed. Responses are written from many places through the connection's writer; capturing the status means wrapping that writer for traced requests. A later change, once there is a span to put it on.
-- **Trace IDs in `QueryLog`.** Stamping the trace ID onto each query log record would let a slow-query line be looked up in the tracing backend. Every query handler builds its own record, so this touches each of them.
+- **Trace IDs in `QueryLog`.** A slow-query log line cannot be looked up in the tracing backend. The trace result now carries the query's work, which covers most of the need.
+- **Join statistics.** `TracedQuery` carries scan and columnar statistics; a join's `db.JoinStats` reaches the client as a trailer but not the result.
 - **The CEDAR leg to HTCondor daemons.** A trace that reaches the schedd ends at the client span around the call; the C++ daemons do not take a trace context.

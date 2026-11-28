@@ -295,7 +295,10 @@ type ServeOptions struct {
 	// every request the caller did not sample.
 	//
 	// ctx carries the trace context (TraceContextFromContext). The returned function, if
-	// non-nil, is called when the handler returns, after its last frame is written.
+	// non-nil, is called once the handler has returned and its last frame is written, with
+	// what the request did: its outcome, the frames it wrote and the time spent writing them,
+	// and for a query the work it reported to QueryLog (see TraceResult). A request whose
+	// handler panicked is reported as TraceError.
 	//
 	// The hook does not choose the handler's context. Handlers read their context's
 	// cancellation as the connection closing and stop without replying, so a context the
@@ -306,7 +309,7 @@ type ServeOptions struct {
 	//
 	// Called from request goroutines concurrently; it must be safe for that and must not
 	// block.
-	TraceRequest func(ctx context.Context, req TracedRequest) func()
+	TraceRequest func(ctx context.Context, req TracedRequest) func(TraceResult)
 }
 
 // QueryLog is one observed query, passed to ServeOptions.QueryLog.
@@ -796,162 +799,164 @@ func (sc *serverConn) dispatch(frame []byte) {
 	if !ok {
 		return // unparseable header: cannot even address a response
 	}
+	// The request's writer and query observer: the connection's, unless the request is
+	// traced, when they also collect its TraceResult. Read through a pointer by
+	// containPanic, so its error frame reaches the trace too.
+	write, qlog := sc.write, sc.qlog
+	// Deferred before containPanic so it runs after it: a panicking request is reported
+	// once its error frame is written.
+	var rt *requestTrace
+	defer func() {
+		if rt != nil {
+			rt.done()
+		}
+	}()
 	if o.recoverable() {
-		defer sc.containPanic(reqID, o)
+		defer sc.containPanic(reqID, o, &write)
 	}
 	if ext.malformed {
-		sc.write(respBad(reqID))
+		write(respBad(reqID))
 		return
 	}
 	ctx := sc.ctx
 	if ext.hasTrace {
-		var done func()
-		ctx, done = sc.traceRequest(ctx, o, ext.trace)
-		if done != nil {
-			defer done()
+		ctx = ContextWithTraceContext(ctx, ext.trace)
+		if h := sc.opts.TraceRequest; h != nil {
+			if finish := h(ctx, TracedRequest{Op: o.String(), Peer: sc.opts.Peer, Trace: ext.trace}); finish != nil {
+				rt = &requestTrace{write: write, qlog: qlog, finish: finish}
+				write, qlog = rt.writeFrame, rt.logQuery
+			}
 		}
 	}
 	if h := dispatchHook.Load(); h != nil {
 		(*h)(o)
 	}
 	if sc.opts.ReadOnly && o.isMutating() {
-		sc.write(respErr(reqID, "read-only connection: "+o.String()+" not permitted"))
+		write(respErr(reqID, "read-only connection: "+o.String()+" not permitted"))
 		return
 	}
 	if sc.opts.TableWritable != nil {
 		if table, what, ok := sc.tableWriteTarget(o, body); ok && !sc.opts.TableWritable(table) {
-			sc.write(respTableReadOnly(reqID, table, what))
+			write(respTableReadOnly(reqID, table, what))
 			return
 		}
 	}
 	priv := sc.opts.IncludePrivate
 	switch o {
 	case opQuery:
-		sc.s.streamQuery(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQuery(ctx, reqID, body, priv, write, qlog)
 	case opQueryAsOf:
-		sc.s.streamQueryAsOf(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryAsOf(ctx, reqID, body, priv, write, qlog)
 	case opQueryRaw:
-		sc.s.streamQueryRaw(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRaw(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProj:
-		sc.s.streamQueryRawProject(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawProject(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjSeq:
-		sc.s.streamQueryRawProjectSeq(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawProjectSeq(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefs:
-		sc.s.streamQueryRawProjectRefs(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawProjectRefs(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefsStats:
-		sc.s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, write, qlog)
 	case opTopK:
-		sc.s.streamTopK(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamTopK(ctx, reqID, body, priv, write, qlog)
 	case opTopKStats:
-		sc.s.streamTopKStats(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamTopKStats(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWire:
-		sc.s.streamQueryRawWire(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawWire(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWireOpts:
-		sc.s.streamQueryRawWireOpts(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryRawWireOpts(ctx, reqID, body, priv, write, qlog)
 	case opJoin:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), sc.write, sc.qlog)
+		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), sc.write, sc.qlog)
+		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChain:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), sc.write, sc.qlog)
+		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChainWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), sc.write, sc.qlog)
+		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinAgg:
-		sc.s.streamJoinAggregate(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamJoinAggregate(ctx, reqID, body, priv, write, qlog)
 	case opJoinExplain:
-		sc.write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
 	case opJoinChainExplain:
-		sc.write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
 	// The banded opcodes lead with their layout, so the byte is read here and a value this
 	// build does not define is refused before any of it is interpreted as a plan.
 	case opJoinBand:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoin(ctx, reqID, body, priv, l, sc.write, sc.qlog)
+			sc.s.streamJoin(ctx, reqID, body, priv, l, write, qlog)
 		} else {
-			sc.write(respBad(reqID))
+			write(respBad(reqID))
 		}
 	case opJoinBandWire:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoinWire(ctx, reqID, body, priv, l, sc.write, sc.qlog)
+			sc.s.streamJoinWire(ctx, reqID, body, priv, l, write, qlog)
 		} else {
-			sc.write(respBad(reqID))
+			write(respBad(reqID))
 		}
 	case opJoinBandExplain:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.write(sc.s.explainJoin(reqID, body, priv, l))
+			write(sc.s.explainJoin(reqID, body, priv, l))
 		} else {
-			sc.write(respBad(reqID))
+			write(respBad(reqID))
 		}
 	case opQueryValues:
-		sc.s.streamQueryValues(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryValues(ctx, reqID, body, priv, write, qlog)
 	case opMatchSorted:
-		sc.s.streamMatchSorted(ctx, reqID, body, priv, sc.write)
+		sc.s.streamMatchSorted(ctx, reqID, body, priv, write)
 	case opOrdered:
-		sc.s.streamOrdered(ctx, reqID, body, priv, sc.write)
+		sc.s.streamOrdered(ctx, reqID, body, priv, write)
 	case opAggregate:
-		sc.s.streamAggregate(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamAggregate(ctx, reqID, body, priv, write, qlog)
 	case opAggregateFiltered:
-		sc.s.streamAggregateFiltered(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamAggregateFiltered(ctx, reqID, body, priv, write, qlog)
 	case opAggregateBucketed:
-		sc.s.streamAggregateBucketed(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamAggregateBucketed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateNamed:
-		sc.s.streamAggregateNamed(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateTyped:
-		sc.s.streamAggregateTyped(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opTopKRows:
-		sc.s.streamTopKRows(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
 	case opMatchTables:
-		sc.s.streamMatchTables(ctx, reqID, body, priv, sc.write)
+		sc.s.streamMatchTables(ctx, reqID, body, priv, write)
 	case opWatch:
 		sc.streamWatch(reqID, body, false)
 	case opWatchWire:
 		sc.streamWatch(reqID, body, true)
 	case opSnapshot:
-		sc.streamSnapshot(reqID, body)
+		sc.streamSnapshot(reqID, body, write)
 	case opArchiveQuery:
-		sc.streamArchiveQuery(reqID, body)
+		sc.streamArchiveQuery(ctx, reqID, body, write, qlog)
 	case opArchiveAggregate:
-		sc.streamArchiveAggregate(reqID, body)
+		sc.streamArchiveAggregate(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateFiltered:
-		sc.streamArchiveAggregateFiltered(reqID, body)
+		sc.streamArchiveAggregateFiltered(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateStats:
-		sc.streamArchiveAggregateStats(reqID, body)
+		sc.streamArchiveAggregateStats(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateNamed:
-		sc.streamArchiveAggregateNamed(reqID, body)
+		sc.streamArchiveAggregateNamed(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateTyped:
-		sc.streamArchiveAggregateTyped(reqID, body)
+		sc.streamArchiveAggregateTyped(ctx, reqID, body, write, qlog)
 	case opPrimaryKey:
-		sc.s.servePrimaryKey(reqID, body, sc.write)
+		sc.s.servePrimaryKey(reqID, body, write)
 	case opSetPrimaryKey:
-		sc.s.serveSetPrimaryKey(reqID, body, sc.write)
+		sc.s.serveSetPrimaryKey(reqID, body, write)
 	case opInsertSelect:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, sc.write)
+		sc.s.serveInsertSelect(ctx, reqID, body, priv, write)
 	case opInsertRows:
-		sc.s.serveInsertRows(ctx, reqID, body, priv, sc.write)
+		sc.s.serveInsertRows(ctx, reqID, body, priv, write)
 	case opQueryKeys:
-		sc.s.streamQueryKeys(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opTxnQuery:
-		sc.s.streamTxnQuery(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
 	case opTxnQueryKeys:
-		sc.s.streamTxnQueryKeys(ctx, reqID, body, priv, sc.write, sc.qlog)
+		sc.s.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opWatchStop:
 		sc.stopWatch(body.u64())
-		sc.write(resp(reqID, stOK))
+		write(resp(reqID, stOK))
 	default:
-		sc.write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.Privileged))
+		write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.Privileged))
 	}
-}
-
-// traceRequest puts a request's trace context on its context and gives the embedder's
-// TraceRequest hook, if any, the chance to start a span under it. The context it returns
-// differs from ctx by that value alone, so it is cancelled exactly when ctx is.
-func (sc *serverConn) traceRequest(ctx context.Context, o op, t TraceContext) (context.Context, func()) {
-	ctx = ContextWithTraceContext(ctx, t)
-	h := sc.opts.TraceRequest
-	if h == nil {
-		return ctx, nil
-	}
-	return ctx, h(ctx, TracedRequest{Op: o.String(), Peer: sc.opts.Peer, Trace: t})
 }
 
 // cancelled reports whether ctx is done -- checked in streaming loops so a long

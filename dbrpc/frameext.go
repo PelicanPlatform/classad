@@ -3,6 +3,10 @@ package dbrpc
 import (
 	"context"
 	"encoding/binary"
+	"sync"
+	"time"
+
+	"github.com/PelicanPlatform/classad/collections"
 )
 
 // Request extensions: per-request metadata that rides after a request's body.
@@ -175,4 +179,141 @@ type TracedRequest struct {
 	Op    string       // the opcode's name, as in QueryLog.Op
 	Peer  string       // ServeOptions.Peer
 	Trace TraceContext // the caller's span
+}
+
+// TraceStatus is a traced request's outcome as its client saw it.
+type TraceStatus uint8
+
+const (
+	// TraceOK is a request answered without an error frame.
+	TraceOK TraceStatus = iota
+	// TraceError is a request that failed, including one whose handler panicked.
+	TraceError
+	// TraceBadRequest is a request the server could not parse, or an opcode it does not
+	// implement.
+	TraceBadRequest
+	// TraceMissing is a lookup whose key or attribute does not exist: an answer, not a
+	// failure.
+	TraceMissing
+	// TraceConflict is a commit refused for write-write conflicts.
+	TraceConflict
+)
+
+func (s TraceStatus) String() string {
+	switch s {
+	case TraceOK:
+		return "ok"
+	case TraceError:
+		return "error"
+	case TraceBadRequest:
+		return "bad_request"
+	case TraceMissing:
+		return "missing"
+	case TraceConflict:
+		return "conflict"
+	}
+	return "unknown"
+}
+
+// traceStatusOf maps a response frame's status to a TraceStatus. Every non-negative status
+// is a reply or a stream frame, so only the negative ones change the outcome.
+func traceStatusOf(st int32) TraceStatus {
+	switch st {
+	case stBadReq:
+		return TraceBadRequest
+	case stMissing:
+		return TraceMissing
+	case stConflict:
+		return TraceConflict
+	}
+	if st < 0 {
+		return TraceError
+	}
+	return TraceOK
+}
+
+// TraceResult is what a traced request did, passed to the function ServeOptions.TraceRequest
+// returned once the request's last frame is written.
+type TraceResult struct {
+	// Status is the outcome: the first error frame the request wrote, or TraceOK.
+	Status TraceStatus
+
+	// Frames and Bytes count the response frames written for the request.
+	Frames int
+	Bytes  int64
+
+	// WriteBlocked is the time spent handing those frames to the connection: waiting for
+	// its writer, then writing. When it is most of the request's time, the client's reading
+	// set the pace, not the store.
+	WriteBlocked time.Duration
+
+	// HasQuery reports that Query is filled: the request was one of the reads, aggregates
+	// and joins that report to ServeOptions.QueryLog.
+	HasQuery bool
+	Query    TracedQuery
+}
+
+// TracedQuery is the part of a QueryLog record a trace can carry. The constraint and the
+// peer are left out: a constraint can name private attributes and their values, and a
+// trace is exported off the host. Groups and Aggs are left out to keep the result free
+// of allocation.
+type TracedQuery struct {
+	Op         string
+	Table      string
+	Limit      int
+	Rows       int
+	Projection int
+	Duration   time.Duration
+	Scan       collections.ScanStats
+	Columns    collections.ColumnScanStats
+}
+
+// requestTrace collects a traced request's TraceResult as its handler writes frames and
+// reports its query. It exists only for a request carrying a trace context to a server
+// with a TraceRequest hook.
+type requestTrace struct {
+	write  func([]byte)
+	qlog   func(QueryLog)
+	finish func(TraceResult)
+
+	mu  sync.Mutex
+	res TraceResult
+}
+
+// writeFrame is the request's writer: it records the frame, then writes it through the
+// connection's.
+func (rt *requestTrace) writeFrame(b []byte) {
+	start := time.Now()
+	rt.write(b)
+	blocked := time.Since(start)
+	rt.mu.Lock()
+	if len(b) >= 12 && rt.res.Status == TraceOK {
+		rt.res.Status = traceStatusOf(int32(binary.LittleEndian.Uint32(b[8:12])))
+	}
+	rt.res.Frames++
+	rt.res.Bytes += int64(len(b))
+	rt.res.WriteBlocked += blocked
+	rt.mu.Unlock()
+}
+
+// logQuery is the request's query observer: it keeps what a trace may carry, then passes
+// the record to the connection's.
+func (rt *requestTrace) logQuery(q QueryLog) {
+	rt.mu.Lock()
+	rt.res.HasQuery = true
+	rt.res.Query = TracedQuery{
+		Op: q.Op, Table: q.Table, Limit: q.Limit, Rows: q.Rows, Projection: q.Projection,
+		Duration: q.Duration, Scan: q.Scan, Columns: q.Columns,
+	}
+	rt.mu.Unlock()
+	if rt.qlog != nil {
+		rt.qlog(q)
+	}
+}
+
+func (rt *requestTrace) done() {
+	rt.mu.Lock()
+	res := rt.res
+	rt.mu.Unlock()
+	rt.finish(res)
 }
