@@ -119,20 +119,34 @@ func TestUntracedScanReadsNoClock(t *testing.T) {
 // fan-out's per-worker bookkeeping (a slice of busy times, allocated only when traced) is absent,
 // so the counts-only and traced runs of one scan must allocate exactly alike.
 func TestPhaseTimingAddsNoAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts vary under the race detector")
+	}
 	c := phaseFixture(t, 20000, 1)
 	for name, scan := range phaseScans(t) {
 		if name == "wire refs unconstrained" {
 			continue // the no-WHERE path pays for a phases-only ScanStats in db, not here
 		}
-		untraced := testing.AllocsPerRun(5, func() { scan(c, &ScanStats{}) })
-		nostats := testing.AllocsPerRun(5, func() { scan(c, nil) })
+		untraced := minAllocs(func() { scan(c, &ScanStats{}) })
+		nostats := minAllocs(func() { scan(c, nil) })
 		var ph QueryPhases
-		traced := testing.AllocsPerRun(5, func() { ph = QueryPhases{}; scan(c, &ScanStats{Phases: &ph}) })
+		traced := minAllocs(func() { ph = QueryPhases{}; scan(c, &ScanStats{Phases: &ph}) })
 		if traced != untraced {
 			t.Errorf("%s: %v allocations traced, %v with counts only", name, traced, untraced)
 		}
 		t.Logf("%-20s allocs: no stats %v, counts %v, traced %v", name, nostats, untraced, traced)
 	}
+}
+
+// minAllocs is the fewest allocations f made per run over a few measurements. A scan that
+// allocates thousands of times picks up a stray one now and then from the block cache and the
+// runtime; noise only ever adds, so the minimum is the scan's own count.
+func minAllocs(f func()) float64 {
+	best := testing.AllocsPerRun(5, f)
+	for range 4 {
+		best = min(best, testing.AllocsPerRun(5, f))
+	}
+	return best
 }
 
 // A phase recorded inside another is subtracted from it, so the phases of one goroutine never
@@ -205,7 +219,9 @@ func TestPhasesLandWhereTheyHappen(t *testing.T) {
 			var ph QueryPhases
 			scans[name](c, &ScanStats{Phases: &ph})
 			problems = problems[:0]
-			if !ph.Contiguous(PhasePlan) {
+			// The race detector's instrumentation stretches the few calls between back-to-back
+			// intervals past Contiguous's tolerance, so contiguity is checked only without it.
+			if !raceEnabled && !ph.Contiguous(PhasePlan) {
 				problems = append(problems, fmt.Sprintf("plan is not one stretch: first %v end %v dur %v",
 					ph.First[PhasePlan], ph.End[PhasePlan], ph.Dur[PhasePlan]))
 			}
