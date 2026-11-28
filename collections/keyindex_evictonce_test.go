@@ -170,3 +170,58 @@ func TestCompactionReEvictsPostBarrierSegments(t *testing.T) {
 		}
 	}
 }
+
+// TestSpliceClearsTheEvictionOfTheSegmentItRepoints: when the dead-segment splice moves a
+// directory head onto an older record in a sealed segment whose keys were evicted, that segment
+// is walked again at the next eviction pass. The head is normally current and so never in a dead
+// segment; this sets that state up directly.
+func TestSpliceClearsTheEvictionOfTheSegmentItRepoints(t *testing.T) {
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := range 1000 {
+		if err := c.Put([]byte(fmt.Sprintf("k%05d", i)), mustAd(t, fmt.Sprintf(`[ N = %d ]`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Reindex()
+	sh := c.shards[0]
+	key := []byte("k00003")
+	h := c.h.Hash(key)
+
+	sh.mu.RLock()
+	var old loc
+	var oldSeg *segment
+	sh.forEachSealedRecord(key, h, func(seg *segment, off uint32) bool {
+		old, oldSeg = loc{seg: seg.id, off: off}, seg
+		return false
+	})
+	_, resident := sh.dir[h]
+	sh.mu.RUnlock()
+	if oldSeg == nil || resident {
+		t.Fatalf("setup: key in a sealed segment %v, resident %v; want an evicted sealed key", oldSeg != nil, resident)
+	}
+	if oldSeg.keysEvicted.Load() == nil {
+		t.Fatal("setup: the sealed segment is not marked evicted")
+	}
+
+	// A newer version, whose chain link is pointed at the sealed one and whose segment is then
+	// treated as dead.
+	if err := c.Put(key, mustAd(t, `[ N = -3 ]`)); err != nil {
+		t.Fatal(err)
+	}
+	sh.mu.Lock()
+	head := sh.dir[h]
+	setRecNext(sh.segs[head.seg].data, head.off, old)
+	sh.spliceDeadFromChain(h, map[uint32]struct{}{head.seg: {}}, c.h)
+	moved := sh.dir[h]
+	sh.mu.Unlock()
+	if moved != old {
+		t.Fatalf("splice left the head at %v, want the sealed record %v", moved, old)
+	}
+	if oldSeg.keysEvicted.Load() != nil {
+		t.Error("the sealed segment the head now points into is still marked evicted")
+	}
+}
