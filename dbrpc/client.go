@@ -59,6 +59,11 @@ type Client struct {
 	// advertised the extension block. Both are fixed at construction.
 	traceFn func(context.Context) (TraceContext, bool)
 	sendExt bool
+
+	// sendCancel is whether a stream abandoned before its end is cancelled at the server
+	// (opCancel) as well as drained: the peer advertised FeatStreamCancel. Fixed at
+	// construction.
+	sendCancel bool
 }
 
 // CallStats is the per-call timing breakdown delivered to Client.Observer. The three
@@ -78,6 +83,7 @@ type CallStats struct {
 // stream's channel receives each result frame and is closed on the stream terminator.
 type pending struct {
 	ch     chan []byte
+	id     uint64
 	stream bool
 	// broken is the transport failure that closed ch, recorded by failAll before
 	// the close. A stream's channel is closed BOTH by the server's stream
@@ -97,6 +103,7 @@ func NewClient(conn MsgConn, opts ...ClientOption) *Client {
 		opt(c)
 	}
 	c.sendExt = c.traceFn != nil && c.SupportsNewer(FeatFrameExt)
+	c.sendCancel = c.SupportsNewer(FeatStreamCancel)
 	go c.readLoop()
 	return c
 }
@@ -256,7 +263,7 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 		c.mu.Unlock()
 		return nil, CallStats{}, err
 	}
-	c.pending[id] = &pending{ch: ch, stream: stream}
+	c.pending[id] = &pending{ch: ch, id: id, stream: stream}
 	c.mu.Unlock()
 	frame := build(id)
 	if c.sendExt {
@@ -688,7 +695,7 @@ func (c *Client) streamCtx(ctx context.Context, build func(id uint64) []byte) ([
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch) // backgrounds itself; keeps the read loop unblocked
+			c.abandon(strm, ch) // backgrounds itself; keeps the read loop unblocked
 			return out, ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -762,7 +769,7 @@ func (c *Client) streamEachTrailer(ctx context.Context, build func(id uint64) []
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch)
+			c.abandon(strm, ch)
 			return ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -779,7 +786,7 @@ func (c *Client) streamEachTrailer(ctx context.Context, build func(id uint64) []
 			switch status {
 			case stStream:
 				if !yield(body.str()) {
-					drain(ch) // consumer stopped early; let the server-side stream finish
+					c.abandon(strm, ch) // consumer stopped early; cancel and drain the rest
 					return nil
 				}
 			case trailer:
@@ -875,7 +882,7 @@ func (c *Client) OrderedTable(ctx context.Context, table string, index int, part
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return out, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {

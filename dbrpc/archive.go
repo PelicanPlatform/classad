@@ -415,7 +415,7 @@ func (c *Client) archiveAggregate(ctx context.Context, build func(uint64) []byte
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return out, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {

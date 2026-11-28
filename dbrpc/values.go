@@ -407,7 +407,7 @@ func (c *Client) QueryValuesStreamOpts(ctx context.Context, table, constraint st
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch)
+			c.abandon(strm, ch)
 			return ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -423,7 +423,7 @@ func (c *Client) QueryValuesStreamOpts(ctx context.Context, table, constraint st
 					return errShort
 				}
 				if !yield(&batch) {
-					drain(ch)
+					c.abandon(strm, ch)
 					return nil
 				}
 			case stBadReq:

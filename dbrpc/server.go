@@ -303,7 +303,8 @@ type ServeOptions struct {
 	// The hook does not choose the handler's context. Handlers read their context's
 	// cancellation as the connection closing and stop without replying, so a context the
 	// hook could cancel on its own would leave the client waiting for an answer that
-	// never comes.
+	// never comes. (A client's own cancel, opCancel, is different: the connection's writer
+	// ends that stream itself before cancelling the context. See cancel.go.)
 	//
 	// Restore uploads are handled inline in the read loop and are never traced.
 	//
@@ -692,7 +693,7 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 	// is how it reaches this connection's watches and scans.
 	ctx, cancel := context.WithCancel(s.root())
 	defer cancel() // stop this connection's watches when it closes
-	sc := &serverConn{s: s, ctx: ctx, opts: opts, watches: make(map[uint64]context.CancelFunc), txns: make(map[uint64]struct{})}
+	sc := &serverConn{s: s, ctx: ctx, opts: opts, watches: make(map[uint64]context.CancelFunc), reqs: make(map[uint64]*reqWriter), txns: make(map[uint64]struct{})}
 	if !s.addConn(sc, conn) {
 		return ErrServerClosed
 	}
@@ -716,9 +717,14 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 			sc.abortRestore()
 			return ErrServerClosed
 		}
+		reqID, o, body, ext, ok := reqHeaderExt(frame)
+		if !ok {
+			s.endRequest() // unparseable header: cannot even address a response
+			continue
+		}
 		// Restore-upload frames are handled inline (synchronously) so their chunks are
 		// spooled in receive order; every other op dispatches concurrently.
-		if reqID, o, body, ext, ok := reqHeaderExt(frame); ok && isRestoreOp(o) {
+		if isRestoreOp(o) {
 			if ext.malformed {
 				sc.write(respBad(reqID))
 			} else {
@@ -727,9 +733,41 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 			s.endRequest()
 			continue
 		}
+		// A cancel is looked up here, in frame order, so it finds any request whose frame came
+		// before it; it has no reply. See cancel.go.
+		if o == opCancel {
+			if rw := sc.cancelTarget(body); rw != nil {
+				// On its own goroutine: it writes the stream's terminator, and the read loop
+				// must never wait on the writer -- a request blocked writing to a client that
+				// is not reading holds it.
+				go func() {
+					defer s.endRequest()
+					rw.cancelByClient()
+				}()
+			} else {
+				s.endRequest()
+			}
+			continue
+		}
+		// The request's context and writer. The context is the connection's, cancelled as
+		// well when the request loses a frame (see send) or its client cancels it (see
+		// cancel.go), so its loops stop at their next check rather than produce a reply nobody
+		// will see. The writer is the request's own, so either fails or ends this request and
+		// nothing else.
+		//
+		// Made here rather than in the request's goroutine so a stream is registered for
+		// cancellation before the next frame is read: a cancel sent right behind its request
+		// must not find nothing to cancel because the goroutine had not started.
+		ctx, cancel := context.WithCancel(sc.ctx)
+		rw := &reqWriter{sc: sc, reqID: reqID, cancel: cancel}
+		registered := !ext.malformed && o.cancellable() && sc.register(rw)
 		go func() {
 			defer s.endRequest()
-			sc.dispatch(frame)
+			defer cancel()
+			if registered {
+				defer sc.unregister(rw)
+			}
+			sc.dispatch(ctx, rw, o, body, ext)
 		}()
 	}
 }
@@ -757,8 +795,8 @@ func isRestoreOp(o op) bool {
 }
 
 // serverConn is per-connection state: the serialized writer, a context cancelled when
-// the connection closes, and the live watches (by their request id) so opWatchStop
-// and connection close can cancel them.
+// the connection closes, the live watches (by their request id) so opWatchStop
+// and connection close can cancel them, and the live streams so opCancel can.
 type serverConn struct {
 	s    *Server
 	ctx  context.Context
@@ -779,6 +817,11 @@ type serverConn struct {
 	wmu     sync.Mutex
 	watches map[uint64]context.CancelFunc
 
+	// rmu guards reqs: the streams in flight that a client may cancel (opCancel), by
+	// request id. See cancel.go.
+	rmu  sync.Mutex
+	reqs map[uint64]*reqWriter
+
 	// tmu guards txns: the ids of transactions this connection opened and has not yet
 	// committed or aborted, so they can be aborted when the connection closes.
 	tmu  sync.Mutex
@@ -790,18 +833,10 @@ type serverConn struct {
 	restore *restoreUpload
 }
 
-func (sc *serverConn) dispatch(frame []byte) {
-	reqID, o, body, ext, ok := reqHeaderExt(frame)
-	if !ok {
-		return // unparseable header: cannot even address a response
-	}
-	// The request's context and writer. The context is the connection's, cancelled as well
-	// when the request loses a frame (see send), so its loops stop at their next check
-	// rather than produce a reply nobody will see. The writer is the request's own, so a
-	// lost frame fails this request and nothing else.
-	ctx, cancel := context.WithCancel(sc.ctx)
-	defer cancel()
-	rw := &reqWriter{sc: sc, reqID: reqID, cancel: cancel}
+// dispatch serves one request on its own goroutine. ctx and rw are the request's, made by the
+// read loop (see ServeConnOpts).
+func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *reader, ext frameExt) {
+	reqID := rw.reqID
 	// The request's writer and query observer: its own, unless the request is traced, when
 	// they also collect its TraceResult. Read through a pointer by containPanic, so its
 	// error frame reaches the trace too.
@@ -825,7 +860,7 @@ func (sc *serverConn) dispatch(frame []byte) {
 		ctx = ContextWithTraceContext(ctx, ext.trace)
 		if h := sc.opts.TraceRequest; h != nil {
 			if finish := h(ctx, TracedRequest{Op: o.String(), Peer: sc.opts.Peer, Trace: ext.trace}); finish != nil {
-				rt = &requestTrace{write: write, qlog: qlog, finish: finish, lost: rw.failed.Load}
+				rt = &requestTrace{rw: rw, qlog: qlog, finish: finish}
 				write, qlog = rt.writeFrame, rt.logQuery
 			}
 		}
@@ -1239,7 +1274,6 @@ func (s *Server) streamQueryAsOf(ctx context.Context, reqID uint64, r *reader, i
 
 // streamMatchSorted streams job's ranked matches (best first, up to limit).
 func (s *Server) streamMatchSorted(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte)) {
-	_ = ctx
 	table := r.str()
 	limit := r.i32()
 	jobText := r.str()
@@ -1263,6 +1297,10 @@ func (s *Server) streamMatchSorted(ctx context.Context, reqID uint64, r *reader,
 		matchSorted = d.MatchSortedRedacted
 	}
 	for _, ad := range matchSorted(job, int(limit)) {
+		// The ranking is done; rendering each match to text is the work left to stop.
+		if cancelled(ctx) {
+			return
+		}
 		write(putStr(respHead(reqID, stStream), adString(ad, includePrivate)))
 	}
 	write(respHead(reqID, stStreamEnd))
@@ -1272,7 +1310,6 @@ func (s *Server) streamMatchSorted(ctx context.Context, reqID uint64, r *reader,
 // its cluster signature (for resource-request-list folding). One-shot: the in-memory
 // resume cursor is not carried over the wire, so a full partition is streamed.
 func (s *Server) streamOrdered(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte)) {
-	_ = ctx
 	table := r.str()
 	index := r.i32()
 	partition := r.str()
@@ -1299,6 +1336,9 @@ func (s *Server) streamOrdered(ctx context.Context, reqID uint64, r *reader, inc
 		ordered = d.OrderedRedacted // read with no key rather than decrypt-then-filter
 	}
 	for oa := range ordered(int(index), partition, db.OrderCursor{}) {
+		if cancelled(ctx) {
+			return
+		}
 		b := putU64(respHead(reqID, stStream), oa.Signature)
 		b = putStr(b, adString(oa.Ad, includePrivate))
 		write(b)

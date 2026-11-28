@@ -792,7 +792,7 @@ func (c *Client) joinWire(ctx context.Context, jr JoinRequest, redact bool, yiel
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch)
+			c.abandon(strm, ch)
 			return ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -811,7 +811,7 @@ func (c *Client) joinWire(ctx context.Context, jr JoinRequest, redact bool, yiel
 						return errShort
 					}
 					if !yield(row) {
-						drain(ch)
+						c.abandon(strm, ch)
 						return nil
 					}
 				}

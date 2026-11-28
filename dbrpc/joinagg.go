@@ -103,7 +103,7 @@ func (c *Client) joinAggregate(ctx context.Context, jr JoinAggRequest, rep *Join
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return nil, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {

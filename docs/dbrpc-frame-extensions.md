@@ -97,9 +97,10 @@ type TracedRequest struct {
 TraceRequest func(ctx context.Context, req TracedRequest) func(TraceResult)
 
 type TraceResult struct {
-	Status       TraceStatus   // ok, error, bad_request, missing, conflict
-	Frames       int           // response frames written
+	Status       TraceStatus   // ok, error, bad_request, missing, conflict, cancelled
+	Frames       int           // response frames written (for a cancelled stream, before the cancel)
 	Bytes        int64
+	Dropped      int           // frames produced after a cancel or a lost frame, not written
 	WriteBlocked time.Duration // waiting for, then inside, the connection's writer
 	HasQuery     bool
 	Query        TracedQuery   // QueryLog's record, minus constraint and peer
@@ -120,7 +121,7 @@ The result is collected by giving a traced request its own writer and query obse
 
 `WriteBlocked` separates a slow store from a slow reader. A server's writes block while the client is not reading, so a request whose time is mostly `WriteBlocked` was paced by its client.
 
-The hook does not get to replace the handler's context. Stream handlers read their context's cancellation as the connection closing and return without a terminator, so a context the hook could cancel on its own would leave the client waiting forever. The context handlers receive differs from the connection's only by the trace-context value.
+The hook does not get to replace the handler's context. Stream handlers read their context's cancellation as the connection closing and return without a terminator, so a context the hook could cancel on its own would leave the client waiting forever. A client's `opCancel` (feature `streamcancel`) is the one other source of cancellation, and it does not have this problem: the connection's writer writes that stream's terminator itself, before cancelling the context, and drops whatever the handler writes after it (`dbrpc/cancel.go`). The context handlers receive differs from the connection's only by the trace-context value.
 
 An embedder using OpenTelemetry starts a server span there with `trace.ContextWithRemoteSpanContext`, sets its status and attributes from the result, and ends it in the returned function. Because the span's context does not reach the handler, dbrpc-internal child spans would need a different hook; none exist today. Its sampler should be `ParentBased(NeverSample())` for dbrpc spans: the client sends only sampled contexts, so a request without one is unsampled, and a root sampler on the server would record orphan spans for requests the caller chose not to trace.
 
