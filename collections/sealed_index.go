@@ -30,29 +30,44 @@ func snapshotPath(seg *segment) string {
 // Returns false (unmapping) on any mismatch; the sidecar is derived, so any doubt is left
 // unpublished and rebuilt later.
 func (c *Collection) publishSidecar(seg *segment, path string) bool {
+	r := readSidecar(path, seg.used)
+	return c.publishSidecarRead(seg, &r)
+}
+
+// sidecarPrep is the half of publishing a sidecar that reads only the file: the mapping, its parsed
+// container, and the sections that verified against the segment's extent. It depends on nothing in
+// the collection, so Open prepares many in parallel and publishes them in order
+// (publishSidecarRead), which is where the collection's state is touched.
+type sidecarPrep struct {
+	closer func() error // nil when the file could not be mapped or its container did not parse
+	sc     sidecarSections
+	ki     *mmapKeyIndex // nil when the key index is invalid or does not cover the segment
+	mm     *mmapSegIndex // the attribute index, when it verifies and covers the segment
+	col    []byte        // the columnar section's body, when it verifies and covers the segment
+}
+
+// readSidecar maps the sidecar at path and verifies its sections against a segment whose extent is
+// used. Every check here reads only the file's bytes: the container framing, the key index's CRC and
+// coverage, the attribute index's CRC and coverage, and the columnar section's CRC and coverage.
+// Those checksums are what touch every page of the sidecar, which is why this is the half run in
+// parallel.
+func readSidecar(path string, used int) (p sidecarPrep) {
 	data, closer, err := mapFile(path)
 	if err != nil {
-		return false
+		return p
 	}
 	sc := parseSidecar(data)
 	if !sc.ok {
 		_ = closer() //nolint:errcheck // best effort: unmapping a sidecar this call is done with
-		return false
+		return p
 	}
-	attr, key, col, zone := sc.attr, sc.key, sc.col, sc.zone
-	c.adoptPersistedZones(seg, zone)
-	// The profile is adopted here rather than recomputed for the same reason the zones are:
-	// rebuilding it decodes every record of every segment, which is what made reopen scale
-	// with the archive instead of with its segment count.
-	c.adoptPersistedProfile(seg, sc.profile, c.profileAttr())
-	ki, err := parseKeyIndex(key)
-	if err != nil || int(ki.upto) != seg.used {
-		_ = closer() //nolint:errcheck // best effort: unmapping a sidecar this call is done with
-		return false
+	p.closer, p.sc = closer, sc
+	ki, err := parseKeyIndex(sc.key)
+	if err != nil || int(ki.upto) != used {
+		return p
 	}
-	seg.ctAdoptKIDX(ki) // the key index covers exactly this segment's records, so its proof does
-	var mm *mmapSegIndex
-	if len(attr) > 0 && sidecarCRCValid(attr) {
+	p.ki = ki
+	if len(sc.attr) > 0 && sidecarCRCValid(sc.attr) {
 		// Publish the sidecar whatever configuration it was built under, provided it covers
 		// the whole segment. Which probes it can actually answer is decided per probe by
 		// coversProbe, which looks the attribute up in the categorical or value directory
@@ -64,16 +79,40 @@ func (c *Collection) publishSidecar(seg *segment, path string) bool {
 		// segments to sit on different index configurations at once -- which is what bounding
 		// index backfill to recent data needs. The upto check stays: an index that stops
 		// short of the segment's records would silently hide the ones past it.
-		if m, e := parseMmapSidecar(attr); e == nil && m != nil && int(m.upto) == seg.used {
-			mm = m
+		if m, e := parseMmapSidecar(sc.attr); e == nil && m != nil && int(m.upto) == used {
+			p.mm = m
 		}
 	}
+	p.col = readColSection(sc.col, used) // rejects truncated/corrupt/stale -> row-scan
+	return p
+}
+
+// publishSidecarRead publishes a prepared sidecar into seg, taking ownership of its mapping: the
+// mapping is either kept, released by the segment's reap, or unmapped here. The result is what
+// publishSidecar returns.
+func (c *Collection) publishSidecarRead(seg *segment, p *sidecarPrep) bool {
+	if p.closer == nil {
+		return false
+	}
+	closer, sc := p.closer, p.sc
+	c.adoptPersistedZones(seg, sc.zone)
+	// The profile is adopted here rather than recomputed for the same reason the zones are:
+	// rebuilding it decodes every record of every segment, which is what made reopen scale
+	// with the archive instead of with its segment count.
+	c.adoptPersistedProfile(seg, sc.profile, c.profileAttr())
+	ki := p.ki
+	if ki == nil {
+		_ = closer() //nolint:errcheck // best effort: unmapping a sidecar this call is done with
+		return false
+	}
+	seg.ctAdoptKIDX(ki) // the key index covers exactly this segment's records, so its proof does
+	mm := p.mm
 	// Columnar accelerator block (v2 container). Derived like the attribute index: any
 	// doubt (unparseable / wrong record count) leaves it unpublished, so the segment simply
 	// row-scans until the block is rebuilt. The unmarshal COPIES its streams, so the block is
 	// independent of this mapping.
 	var cs *colSegment
-	if body := readColSection(col, seg.used); body != nil { // rejects truncated/corrupt/stale -> row-scan
+	if body := p.col; body != nil {
 		cs = unmarshalColSegment(body, c.regionCodec(), c.intern.Intern)
 		c.canonColSchemas(cs) // one schema object per layout, not one per segment (schemacanon.go)
 		if cs != nil && !cs.bindDictRemap(c, seg.dict.Load()) {
@@ -83,7 +122,7 @@ func (c *Collection) publishSidecar(seg *segment, path string) bool {
 			cs.sidecarMapped = true
 		}
 	} else {
-		c.seedSchemaFromSection(col, seg.used)
+		c.seedSchemaFromSection(sc.col, seg.used)
 	}
 	// keyIdx is set exactly once per seal and is the "sealed" marker; CAS so a
 	// concurrent seal cannot leak a mapping.
@@ -511,15 +550,25 @@ func (c *Collection) sealAndEvictShard(sh *shard) {
 	sh.mu.Unlock()
 }
 
-// loadSealedIndex maps a sealed persistent segment's sidecar container on Open,
-// publishing its key index (always) and, when valid, its attribute index. A miss leaves
-// the segment unsealed so the reopen rebuilds it.
-func (c *Collection) loadSealedIndex(seg *segment) bool {
+// sidecarRead is one sealed segment's sidecar as Open's pool read it: whether the file exists (for
+// OpenIndexDiag) and the prepared sections, which publishSidecarRead then publishes.
+type sidecarRead struct {
+	exists bool
+	prep   sidecarPrep
+}
+
+// readSidecarAt reads a sealed persistent segment's sidecar container on Open, for
+// publishSidecarRead to publish its key index (always) and, when valid, its attribute index. A miss
+// leaves the segment unsealed so the reopen rebuilds it. It reads only the segment's extent and the
+// file, so Open runs it in parallel across segments.
+func readSidecarAt(seg *segment) (r sidecarRead) {
 	path := snapshotPath(seg)
 	if path == "" {
-		return false
+		return r
 	}
-	return c.publishSidecar(seg, path)
+	r.exists = sidecarFileExists(seg)
+	r.prep = readSidecar(path, seg.used)
+	return r
 }
 
 // sealSegmentIndexAnon is the in-memory analogue of sealSegmentIndex: it converts a sealed

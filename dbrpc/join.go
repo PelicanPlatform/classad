@@ -394,7 +394,8 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	}
 	head := respHead(reqID, stStream)
 	countAt := len(head)
-	frame := make([]byte, 0, WireBatchBudget+countAt+64)
+	budget := wireBatchBudget()
+	frame := make([]byte, 0, budget+countAt+64)
 	begin := func() {
 		frame = append(frame[:0], head...)
 		frame = putI32(frame, 0)
@@ -417,7 +418,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 			return
 		}
 		out, trailer := names.encode(row)
-		if rows > 0 && payloadLen()+4+len(out)+trailer > WireBatchBudget {
+		if rows > 0 && payloadLen()+4+len(out)+trailer > budget {
 			flush()
 		}
 		frame = putBytes(frame, out)

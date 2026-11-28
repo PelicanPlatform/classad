@@ -102,6 +102,15 @@ func (e *wireNameEnc) newBytes() int {
 	return n
 }
 
+// trailerBytes is the size of the trailer the current frame needs as it stands: 0 for the
+// plain stream.
+func (e *wireNameEnc) trailerBytes() int {
+	if e == nil {
+		return 0
+	}
+	return wireTrailerEmpty + e.pending
+}
+
 // accept records that the last encoded row went into the current frame.
 func (e *wireNameEnc) accept() {
 	if e == nil {

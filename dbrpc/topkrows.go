@@ -328,7 +328,8 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byte), names *wireNameEnc) {
 	head := respHead(reqID, stStream)
 	countAt := len(head)
-	frame := make([]byte, 0, WireBatchBudget+countAt+64)
+	budget := wireBatchBudget()
+	frame := make([]byte, 0, budget+countAt+64)
 	items := 0
 	begin := func() {
 		frame = append(frame[:0], head...)
@@ -346,7 +347,11 @@ func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byt
 	}
 	payloadLen := func() int { return len(frame) - countAt - 4 }
 	begin()
+	var spill []byte
 	for _, g := range groups {
+		// A group header is rendered and then measured, like opJoinAgg's rows: one that took
+		// the frame over the budget moves to the next frame, which is also where its rows go.
+		mark := len(frame)
 		frame = append(frame, topKItemGroup)
 		frame = putI32(frame, int32(len(g.Values)))
 		for _, v := range g.Values {
@@ -360,12 +365,20 @@ func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byt
 				frame = putStr(append(frame, excExpr), db.GroupValueText(v))
 			}
 		}
+		// The frame's name trailer is part of it: a header that leaves no room for the
+		// trailer its rows already need spills too.
+		if items > 0 && payloadLen()+names.trailerBytes() > budget {
+			spill = append(spill[:0], frame[mark:]...)
+			frame = frame[:mark]
+			flush()
+			frame = append(frame, spill...)
+		}
 		items++
 		for _, row := range g.Rows {
 			// A group HEADER is never split from its own frame's start, but its rows
 			// may land in later frames -- the client carries the open group across.
 			out, trailer := names.encode(row)
-			if items > 0 && payloadLen()+5+len(out)+trailer > WireBatchBudget {
+			if items > 0 && payloadLen()+5+len(out)+trailer > budget {
 				flush()
 			}
 			frame = append(frame, topKItemRow)

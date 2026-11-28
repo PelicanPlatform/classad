@@ -766,9 +766,6 @@ func (c *Collection) releaseLoadedSegments() error {
 	return errors.Join(errs...)
 }
 
-// loadShard mmaps the existing segment files under shardDir (in file-number order,
-// which is commit order), scans each for its written extent, and rebuilds the
-// shard's directory. Returns the highest segment file number seen.
 // sidecarFileExists reports whether a sealed segment has its .idx sidecar file on disk, to
 // distinguish (in OpenIndexDiag) a segment that predates sidecar persistence from one whose
 // present sidecar was rejected.
@@ -781,6 +778,130 @@ func sidecarFileExists(seg *segment) bool {
 	return err == nil
 }
 
+// segFile is a segment data file found in a shard directory: its counter, the dictionary its
+// name says its records were compressed under, and the name itself.
+type segFile struct {
+	num    uint64
+	dictID uint32
+	name   string
+}
+
+// mappedSeg is what mapping one segment file at open yields. Everything in it belongs to that
+// file alone; what it reports into the collection's shared state (a dictionary fingerprint
+// mismatch, the damage its extent recovery found) is carried here and applied by loadShard in
+// file order, so the open diagnostics read exactly as they did when files were mapped one at a
+// time.
+type mappedSeg struct {
+	seg               *segment
+	firstSeq          uint64
+	hasSeq            bool
+	dictHint, colHint uint32
+	flags             uint16
+	dictMismatch      bool
+	notes             OpenIndexDiag // only DamageStops is used
+	err               error
+}
+
+// mapSegmentFile maps one segment file for recovery and derives its write extent and ordering
+// key. id is the segment's provisional id. It runs in the open pool: it reads the file, the
+// dictionary registry (under its own lock), and the segment's sidecar, and writes only the
+// segment it creates, process-wide atomic counters, and the collection's atomic record-walk
+// count.
+func (c *Collection) mapSegmentFile(shardDir string, sf segFile, id uint32) (m mappedSeg) {
+	openSegIO(OpenMapSegments)
+	// Decode this segment with the codec it was written under (the dictionary named
+	// in its file). Loaded before this by Open via loadDicts.
+	codec, ok := c.dicts.codecFor(sf.dictID)
+	if !ok {
+		m.err = fmt.Errorf("segment %s references unknown dictionary %d", sf.name, sf.dictID)
+		return m
+	}
+	f, err := os.OpenFile(filepath.Join(shardDir, sf.name), os.O_RDWR, 0)
+	if err != nil {
+		m.err = err
+		return m
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		m.err = err
+		return m
+	}
+	// The trailer, if any, sits past the arena and is read before the mapping is made,
+	// because it decides how much of the file to map: the mapping must cover exactly
+	// the arena, as it did before trailers existed. A file with no trailer -- every
+	// segment written before this, and every non-carrier -- maps whole.
+	// A trailer that will not read leaves the arena's end unknowable, so the mapping
+	// stays at the file's size: the records are untouched either way, and anything
+	// that would write to the tail refuses such a segment outright (ErrDamagedTrailer)
+	// rather than guessing where it ends.
+	mapSize := st.Size()
+	trailer, trailerState := readSegTrailerAt(f, st.Size())
+	hasTrailer := trailerState == segTrailerOK
+	if hasTrailer {
+		mapSize -= int64(trailer.bytes)
+	}
+	seg, err := openMmapSegment(id, codec, f, int(mapSize))
+	if err != nil {
+		f.Close()
+		m.err = err
+		return m
+	}
+	m.seg = seg
+	if hasTrailer {
+		seg.carriedDicts = trailer.dictReplicaIDs()
+		_, _, _, seg.fingerprinted = trailer.dictFingerprint()
+		// The trailer is already read, so asking whether the dictionary this store
+		// just loaded is the one these records were written with costs a comparison.
+		// Open does not REFUSE on it -- one signal is not enough to keep a daemon
+		// down -- but it must not be silent either: the alternative is serving this
+		// segment as if it were empty.
+		c.dicts.mu.Lock()
+		pin := c.dicts.pins[sf.dictID]
+		c.dicts.mu.Unlock()
+		m.dictMismatch = checkSegFingerprint(trailer, sf.dictID, pin)
+	}
+	// Everything between here and the end of loadShard that touches this mapping --
+	// the extent walk below, rebuildDir, a zone recompute -- reads it front to back,
+	// so hint for that now and reset it once the open is done.
+	seg.adviseSequential()
+	// The write extent is the run of records from offset 0 until an unwritten
+	// (zero totalLen) or out-of-bounds record — the file is zero-initialized.
+	used := 0
+	// A sealed segment records its extent in its sidecar, so recovery can take it
+	// instead of walking and CRC-verifying every record to re-derive it. That walk is a
+	// full integrity scan of the entire archive on every start -- correct, but it makes
+	// startup scale with total records rather than with segment count. The recorded
+	// extent is still checked: it must fit the mapping and the record ending exactly
+	// there must verify, so a truncated file or a sidecar left over from a different
+	// segment falls back to the scan rather than being trusted.
+	// The same trailer read also yields the offset of the segment's dictionary record,
+	// used later so publishSegDictAt need not search for it.
+	// A v5 sidecar also names the segment's damaged records, which are skipped from here on
+	// (see damage.go); the set must fit the segment or the extent is not trusted either.
+	facts := readSidecarTrailer(seg.path + ".idx")
+	extent, dmg := facts.used, facts.damage
+	m.dictHint, m.colHint, m.flags = facts.dictRec, facts.colRec, facts.flags
+	if rec := extent; rec > 0 && rec <= len(seg.data) &&
+		recExtentEndsCleanly(seg.data, rec) && damageFits(seg.data, rec, dmg) {
+		used = rec
+		if dmg != nil {
+			seg.damage.Store(dmg)
+			damagedRecordsSkipped.Add(int64(dmg.len()))
+		}
+	} else {
+		used = c.recoverExtent(seg, &m.notes)
+	}
+	seg.used = used
+	seg.synced = used
+	// Read the ordering key now, while this segment's pages are the ones in hand.
+	m.firstSeq, m.hasSeq = segFirstSeq(seg)
+	return m
+}
+
+// loadShard mmaps the existing segment files under shardDir (in file-number order,
+// which is commit order), scans each for its written extent, and rebuilds the
+// shard's directory. Returns the highest segment file number seen.
 func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	// Complete any merge a crash interrupted, so the directory below is never a half-merged
 	// mixture of a merged segment and the sources it replaced.
@@ -800,11 +921,6 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	entries, err := os.ReadDir(shardDir)
 	if err != nil {
 		return 0, err
-	}
-	type segFile struct {
-		num    uint64
-		dictID uint32
-		name   string
 	}
 	var files []segFile
 	var maxNum uint64
@@ -837,110 +953,61 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	mapProg := newOpenProgress(shardDir, OpenMapSegments, len(files))
 
 	// Segments are collected first and ordered afterwards by CONTENT (see below), so the
-	// id assigned here is provisional.
+	// id assigned here (the file's index in name order) is provisional.
 	//
-	// firstSeq/hasSeq are that content key, read once here rather than in the comparator:
-	// a sort asks for a key O(n log n) times, and reading it from the mapping each time
-	// turns one pass over the segments into repeated scattered touches across all of them,
-	// which on a cold mmap is page faults rather than arithmetic.
+	// firstSeq/hasSeq are that content key, read once per segment as it is mapped rather than
+	// in the comparator: a sort asks for a key O(n log n) times, and reading it from the mapping
+	// each time turns one pass over the segments into repeated scattered touches across all of
+	// them, which on a cold mmap is page faults rather than arithmetic.
+	//
+	// Mapping is per file and independent across files, so it runs in the open pool (see
+	// openpool.go); what it reports into shared state is applied below, in file order.
+	mapped := make([]mappedSeg, len(files))
+	var failedAt atomic.Int64
+	failedAt.Store(int64(len(files)))
+	runOpenPool(len(files), openPoolWorkers(len(files)), mapProg, func() int { return int(failedAt.Load()) },
+		func(i int) {
+			mapped[i] = c.mapSegmentFile(shardDir, files[i], uint32(i))
+			if mapped[i].err != nil {
+				for {
+					cur := failedAt.Load()
+					if int64(i) >= cur || failedAt.CompareAndSwap(cur, int64(i)) {
+						break
+					}
+				}
+			}
+		})
 	type loadedSeg struct {
 		seg      *segment
 		num      uint64
 		firstSeq uint64
 		hasSeq   bool
 	}
-	var loaded []loadedSeg
-
-	for sfi, sf := range files {
-		mapProg.step(sfi)
-		// Decode this segment with the codec it was written under (the dictionary named
-		// in its file). Loaded before this by Open via loadDicts.
-		codec, ok := c.dicts.codecFor(sf.dictID)
-		if !ok {
-			return 0, fmt.Errorf("segment %s references unknown dictionary %d", sf.name, sf.dictID)
-		}
-		f, err := os.OpenFile(filepath.Join(shardDir, sf.name), os.O_RDWR, 0)
-		if err != nil {
-			return 0, err
-		}
-		st, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return 0, err
-		}
-		// The trailer, if any, sits past the arena and is read before the mapping is made,
-		// because it decides how much of the file to map: the mapping must cover exactly
-		// the arena, as it did before trailers existed. A file with no trailer -- every
-		// segment written before this, and every non-carrier -- maps whole.
-		// A trailer that will not read leaves the arena's end unknowable, so the mapping
-		// stays at the file's size: the records are untouched either way, and anything
-		// that would write to the tail refuses such a segment outright (ErrDamagedTrailer)
-		// rather than guessing where it ends.
-		mapSize := st.Size()
-		trailer, trailerState := readSegTrailerAt(f, st.Size())
-		hasTrailer := trailerState == segTrailerOK
-		if hasTrailer {
-			mapSize -= int64(trailer.bytes)
-		}
-		seg, err := openMmapSegment(uint32(len(loaded)), codec, f, int(mapSize))
-		if err != nil {
-			f.Close()
-			return 0, err
-		}
-		if hasTrailer {
-			seg.carriedDicts = trailer.dictReplicaIDs()
-			_, _, _, seg.fingerprinted = trailer.dictFingerprint()
-			// The trailer is already read, so asking whether the dictionary this store
-			// just loaded is the one these records were written with costs a comparison.
-			// Open does not REFUSE on it -- one signal is not enough to keep a daemon
-			// down -- but it must not be silent either: the alternative is serving this
-			// segment as if it were empty.
-			c.dicts.mu.Lock()
-			pin := c.dicts.pins[sf.dictID]
-			c.dicts.mu.Unlock()
-			if checkSegFingerprint(trailer, sf.dictID, pin) {
-				dictFingerprintMismatches.Add(1)
-				c.noteDictMismatch(sf.dictID, filepath.Join(shardDir, sf.name))
+	loaded := make([]loadedSeg, 0, len(files))
+	for i := range mapped {
+		m := &mapped[i]
+		if m.err != nil {
+			// The first failure in file order is the one reported, as when the files were
+			// mapped one at a time. Nothing mapped here has been installed in the shard, so
+			// Open's releaseLoadedSegments would not reach it: unmap it here.
+			for j := range mapped {
+				if mapped[j].seg != nil {
+					_ = mapped[j].seg.closeUnmap() //nolint:errcheck // the open is already failing with m.err
+				}
 			}
+			return 0, m.err
 		}
-		// Everything between here and the end of loadShard that touches this mapping --
-		// the extent walk below, rebuildDir, a zone recompute -- reads it front to back,
-		// so hint for that now and reset it once the open is done.
-		seg.adviseSequential()
-		// The write extent is the run of records from offset 0 until an unwritten
-		// (zero totalLen) or out-of-bounds record — the file is zero-initialized.
-		used := 0
-		// A sealed segment records its extent in its sidecar, so recovery can take it
-		// instead of walking and CRC-verifying every record to re-derive it. That walk is a
-		// full integrity scan of the entire archive on every start -- correct, but it makes
-		// startup scale with total records rather than with segment count. The recorded
-		// extent is still checked: it must fit the mapping and the record ending exactly
-		// there must verify, so a truncated file or a sidecar left over from a different
-		// segment falls back to the scan rather than being trusted.
-		// The same trailer read also yields the offset of the segment's dictionary record,
-		// used below so publishSegDictAt need not search for it.
-		// A v5 sidecar also names the segment's damaged records, which are skipped from here on
-		// (see damage.go); the set must fit the segment or the extent is not trusted either.
-		facts := readSidecarTrailer(seg.path + ".idx")
-		extent, dictRec, dmg := facts.used, facts.dictRec, facts.damage
-		segDictHint[seg] = dictRec
-		segColHint[seg] = facts.colRec
-		segFlags[seg] = facts.flags
-		if rec := extent; rec > 0 && rec <= len(seg.data) &&
-			recExtentEndsCleanly(seg.data, rec) && damageFits(seg.data, rec, dmg) {
-			used = rec
-			if dmg != nil {
-				seg.damage.Store(dmg)
-				damagedRecordsSkipped.Add(int64(dmg.len()))
-			}
-		} else {
-			used = c.recoverExtent(seg)
+		if m.dictMismatch {
+			dictFingerprintMismatches.Add(1)
+			c.noteDictMismatch(files[i].dictID, filepath.Join(shardDir, files[i].name))
 		}
-		seg.used = used
-		seg.synced = used
-		// Read the ordering key now, while this segment's pages are the ones in hand.
-		firstSeq, hasSeq := segFirstSeq(seg)
-		loaded = append(loaded, loadedSeg{seg: seg, num: sf.num, firstSeq: firstSeq, hasSeq: hasSeq})
+		for _, st := range m.notes.DamageStops {
+			c.openIdxDiag.notePastDamage(st)
+		}
+		segDictHint[m.seg] = m.dictHint
+		segColHint[m.seg] = m.colHint
+		segFlags[m.seg] = m.flags
+		loaded = append(loaded, loadedSeg{seg: m.seg, num: files[i].num, firstSeq: m.firstSeq, hasSeq: m.hasSeq})
 	}
 	// Order segments by their CONTENT -- the commit sequence of their first record -- rather
 	// than by the number in their file name.
@@ -1009,14 +1076,18 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	// ALL segments, including whichever one recovery picked as active. An interned segment is
 	// sealed and cannot take new inline writes, so if recovery made one the active target,
 	// demote it -- the next write then allocates a fresh inline active segment.
+	//
+	// Each segment's dictionary is its own: publishing it reads and writes only that segment
+	// (plus atomic counters), so the segments run in the open pool. The hint maps are only read.
 	dictStart := time.Now()
-	for _, seg := range sh.segs {
-		if seg != nil {
+	runOpenPool(len(sh.segs), openPoolWorkers(len(sh.segs)), nil, nil, func(i int) {
+		if seg := sh.segs[i]; seg != nil {
+			openSegIO(openPublishDict)
 			seg.ct.opened.Store(true) // its CurrentTime proof, if any, comes from its sidecar (ctproof.go)
 			c.recWalked.Add(int64(publishSegDictAt(seg, segDictHint[seg], segFlags[seg])))
 			markSegDictNeed(seg)
 		}
-	}
+	})
 	tm.PublishDict = time.Since(dictStart)
 	// Then each columnarized segment's columnar payload, which is DURABLE data rather than a cache:
 	// its records were written without the attributes it holds, so a segment whose payload is not
@@ -1043,32 +1114,37 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 		sh.act = nil
 	}
 	sidecarStart := time.Now()
-	// Counts sealed segments, not slots: sh.segs is sparse (rotation nils reclaimed slots), so
+	// The sealed segments, in shard order: sh.segs is sparse (rotation nils reclaimed slots), so
 	// len(sh.segs) would overstate the total and make a finished phase read as half done.
-	sidecarTotal := 0
+	var sealed []*segment
 	for _, seg := range sh.segs {
 		if seg != nil && seg != sh.act {
-			sidecarTotal++
+			sealed = append(sealed, seg)
 		}
 	}
-	sidecarProg := newOpenProgress(shardDir, OpenLoadSidecars, sidecarTotal)
-	sidecarDone := 0
-	for _, seg := range sh.segs {
-		if seg == nil || seg == sh.act {
-			continue
-		}
-		sidecarProg.step(sidecarDone)
-		sidecarDone++
+	// Reading each sidecar -- mapping it, parsing its container, and verifying the checksums of
+	// its key index, attribute index and columnar section, which touches every page of them --
+	// depends on nothing but that sidecar and its segment's extent, so it runs in the open pool.
+	// Publishing what was read stays below, in shard order: it interns attribute names (whose ids
+	// are assigned in call order), canonicalises columnar schemas (first one wins), seeds the
+	// schema, writes sidecar upgrades, and evicts keys from the shard directory.
+	sidecarProg := newOpenProgress(shardDir, OpenLoadSidecars, len(sealed))
+	reads := make([]sidecarRead, len(sealed))
+	runOpenPool(len(sealed), openPoolWorkers(len(sealed)), sidecarProg, nil, func(i int) {
+		openSegIO(OpenLoadSidecars)
+		reads[i] = readSidecarAt(sealed[i])
+	})
+	for i, seg := range sealed {
 		// Map the sidecar FIRST: a v3 container carries the segment's zone map, which
 		// loadSealedIndex adopts. Rebuilding one instead means decoding every record --
 		// measured at ~95% of reopen time, i.e. recovery scaling with the size of the
 		// archive rather than its segment count.
 		c.openIdxDiag.SealedSegments++
-		hasSidecar := sidecarFileExists(seg)
+		hasSidecar := reads[i].exists
 		if hasSidecar {
 			c.openIdxDiag.SidecarFiles++
 		}
-		loaded := c.loadSealedIndex(seg)
+		loaded := c.publishSidecarRead(seg, &reads[i].prep)
 		// Damage found by this open, in a segment whose existing sidecar was adopted, goes into
 		// that sidecar now: the next open may trust its extent, and must then know what to skip.
 		// A segment with no adopted sidecar gets one, with its damage, when it is sealed.
@@ -1354,7 +1430,7 @@ func (c *Collection) rebuildDir(sh *shard, shardDir string) {
 			if off != seg.used {
 				// A damaged totalLen stepped the walk off the records' framing.
 				reframed[seg]++
-				c.reframeSegment(seg, reframed[seg] > 1)
+				c.reframeSegment(seg, reframed[seg] > 1, &c.openIdxDiag)
 				changed = true
 			}
 		}
@@ -1664,8 +1740,10 @@ func (c *Collection) noteDamagedRecord(seg *segment, off uint32) {
 // index, which lists every record's offset, delimits each record; one that does not frame to the next
 // or does not verify is damaged. Without a key index that describes the segment, the extent is not
 // trusted after all, and the segment is recovered as if it had none. last cuts the segment back to
-// the records the recovery walk verifies, for a segment that misframed again after reframing.
-func (c *Collection) reframeSegment(seg *segment, last bool) {
+// the records the recovery walk verifies, for a segment that misframed again after reframing. The
+// damage found is noted in notes: the open's own diagnostic, or a per-segment one merged into it in
+// segment order when segments are walked in parallel.
+func (c *Collection) reframeSegment(seg *segment, last bool, notes *OpenIndexDiag) {
 	known := seg.damaged()
 	if last {
 		seg.damage.Store(nil)
@@ -1682,13 +1760,13 @@ func (c *Collection) reframeSegment(seg *segment, last bool) {
 			if n := dm.len() - known.len(); n > 0 {
 				damagedRecordsSkipped.Add(int64(n))
 			}
-			c.openIdxDiag.notePastDamage(OpenDamageStop{Path: seg.path, Offset: int(spans[0].start),
+			notes.notePastDamage(OpenDamageStop{Path: seg.path, Offset: int(spans[0].start),
 				Damaged: dm.len(), Recovered: true})
 			return
 		}
 	}
 	seg.damage.Store(nil)
-	seg.used = c.recoverExtent(seg)
+	seg.used = c.recoverExtent(seg, notes)
 	seg.synced = seg.used
 }
 
@@ -1698,61 +1776,89 @@ func (c *Collection) reframeSegment(seg *segment, last bool) {
 // here). It only recovers the commit sequence, the per-segment min sequence, the live count, and
 // the active (last) segment for continued appends. A segment whose walk is misframed is reframed
 // and walked again, as in rebuildDir.
+//
+// Each segment's walk reads and writes only that segment, so the walks run in the open pool, and
+// what they produce is folded together afterwards: the shard's high-water mark is the largest
+// segment's, the counts are sums, and the damage notes are merged in segment order. None of it
+// depends on the order the segments were walked in.
 func (c *Collection) rebuildAppendLog(sh *shard, shardDir string) {
-	var maxSeq uint64
-	count, sysCount := 0, 0
-	walked := 0
-	defer func() { c.recWalked.Add(int64(walked)) }()
 	prog := newOpenProgress(shardDir, OpenRebuildDir, len(sh.segs))
-	for segi, seg := range sh.segs {
-		prog.step(segi)
-		if seg == nil {
-			continue
+	walks := make([]appendSegWalk, len(sh.segs))
+	runOpenPool(len(sh.segs), openPoolWorkers(len(sh.segs)), prog, nil, func(i int) {
+		if seg := sh.segs[i]; seg != nil {
+			walks[i] = c.walkAppendSeg(seg)
 		}
-		for attempt := 1; ; attempt++ {
-			segMax, segCount, segSys := maxSeq, 0, 0
-			seg.minSeq, seg.maxSeq = 0, 0
-			dm := seg.damaged()
-			off := 0
-			for off < seg.used {
-				o := uint32(off)
-				if end, ok := dm.skip(o); ok {
-					off = int(end)
-					continue
-				}
-				total := recTotalLen(seg.data, o)
-				if total == 0 || total%8 != 0 || off+int(total) > seg.used {
-					break
-				}
-				seq := recSeq(seg.data, o)
-				if seq > segMax {
-					segMax = seq // the shard's high-water mark
-				}
-				seg.noteWalkedRec(o, total, true) // this segment's bounds, for resume-from-sequence pruning
-				if !recIsMarker(seg.data, o) {
-					segCount++ // append-only records are never superseded, so all are live
-					if isSystemKeyBytes(recKey(seg.data, o)) {
-						segSys++
-					}
-				}
-				walked++
-				off += int(total)
-			}
-			if off != seg.used {
-				c.reframeSegment(seg, attempt > 1)
-				continue
-			}
-			maxSeq = segMax
-			count += segCount
-			sysCount += segSys
-			break
+	})
+	var maxSeq uint64
+	count, sysCount, walked := 0, 0, 0
+	for i := range walks {
+		w := &walks[i]
+		maxSeq = max(maxSeq, w.maxSeq)
+		count += w.count
+		sysCount += w.sys
+		walked += w.walked
+		for _, st := range w.notes.DamageStops {
+			c.openIdxDiag.notePastDamage(st)
 		}
 	}
+	c.recWalked.Add(int64(walked))
 	sh.commitSeq = maxSeq
 	sh.count = count
 	sh.sysCount = sysCount
 	if len(sh.segs) > 0 {
 		sh.act = sh.segs[len(sh.segs)-1]
+	}
+}
+
+// appendSegWalk is one append-only segment's contribution to rebuildAppendLog.
+type appendSegWalk struct {
+	maxSeq     uint64 // the largest seq of any record in the segment
+	count, sys int    // its live records, and how many of those are system-keyed
+	walked     int    // records examined, counting every attempt
+	notes      OpenIndexDiag
+}
+
+// walkAppendSeg walks one append-only segment for rebuildAppendLog, deriving its scan-pruning bounds
+// and its live counts. A walk that does not land on the segment's extent was misframed by damage:
+// the segment is reframed and walked again.
+func (c *Collection) walkAppendSeg(seg *segment) (w appendSegWalk) {
+	openSegIO(OpenRebuildDir)
+	for attempt := 1; ; attempt++ {
+		var segMax uint64
+		segCount, segSys := 0, 0
+		seg.minSeq, seg.maxSeq = 0, 0
+		dm := seg.damaged()
+		off := 0
+		for off < seg.used {
+			o := uint32(off)
+			if end, ok := dm.skip(o); ok {
+				off = int(end)
+				continue
+			}
+			total := recTotalLen(seg.data, o)
+			if total == 0 || total%8 != 0 || off+int(total) > seg.used {
+				break
+			}
+			seq := recSeq(seg.data, o)
+			if seq > segMax {
+				segMax = seq // the shard's high-water mark
+			}
+			seg.noteWalkedRec(o, total, true) // this segment's bounds, for resume-from-sequence pruning
+			if !recIsMarker(seg.data, o) {
+				segCount++ // append-only records are never superseded, so all are live
+				if isSystemKeyBytes(recKey(seg.data, o)) {
+					segSys++
+				}
+			}
+			w.walked++
+			off += int(total)
+		}
+		if off != seg.used {
+			c.reframeSegment(seg, attempt > 1, &w.notes)
+			continue
+		}
+		w.maxSeq, w.count, w.sys = segMax, segCount, segSys
+		return w
 	}
 }
 
@@ -1914,8 +2020,8 @@ func shardFramingLost(sh *shard) bool {
 // walk, continued past damage in the middle of the segment where the framing can be proven (see
 // damage.go), with the damaged records stored as the segment's damage set. Where it cannot be proven
 // the walk stops at the damage, and what lies past it is counted (RecordsPastDamage) rather than
-// loaded.
-func (c *Collection) recoverExtent(seg *segment) int {
+// loaded. What it finds is noted in notes (see reframeSegment).
+func (c *Collection) recoverExtent(seg *segment, notes *OpenIndexDiag) int {
 	used, recs, crcStop := recoveryExtent(seg.data)
 	c.recWalked.Add(int64(recs))
 	// A torn tail has nothing after it. Records that verify past the stop are damage in the middle.
@@ -1936,12 +2042,12 @@ func (c *Collection) recoverExtent(seg *segment) int {
 		past.Loaded = past.Records
 		past.Records = 0
 		past.Damaged = len(spans)
-		c.openIdxDiag.notePastDamage(past)
+		notes.notePastDamage(past)
 		return end
 	}
 	// Not loaded: say so, rather than come back short in silence.
 	seg.stoppedAtDamage = true
-	c.openIdxDiag.notePastDamage(past)
+	notes.notePastDamage(past)
 	recordsPastDamage.Add(int64(past.Records + past.Damaged))
 	return used
 }

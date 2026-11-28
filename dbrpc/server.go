@@ -702,18 +702,8 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 	// drops mid-transaction (a transient reset, a crash, a cancelled context) does
 	// not leak the server-side txn and its buffered write-set.
 	defer sc.abortTxns()
-	var wmu sync.Mutex
-	sc.write = func(b []byte) {
-		wmu.Lock()
-		// Deferred so a panic in the transport cannot leave the lock held: containPanic writes
-		// the request's error through this same function, and every other request on the
-		// connection needs it too.
-		defer wmu.Unlock()
-		if h := writeHook.Load(); h != nil {
-			(*h)(b)
-		}
-		_ = conn.WriteMsg(b) //nolint:errcheck // a dead connection is noticed by the read loop, which is the one place that reports it
-	}
+	sc.conn = conn
+	sc.write = func(b []byte) { sc.send(b, nil) }
 	for {
 		frame, err := conn.ReadMsg()
 		if err != nil {
@@ -770,9 +760,15 @@ func isRestoreOp(o op) bool {
 // the connection closes, and the live watches (by their request id) so opWatchStop
 // and connection close can cancel them.
 type serverConn struct {
-	s     *Server
-	ctx   context.Context
-	opts  ServeOptions
+	s    *Server
+	ctx  context.Context
+	opts ServeOptions
+	// conn is the transport, written only by send, under outMu.
+	conn  MsgConn
+	outMu sync.Mutex
+	// write is the connection's own writer, for the frames written outside a dispatched
+	// request (the read loop's refusals, the inline restore ops). A dispatched request
+	// writes through its reqWriter instead; see send.
 	write func([]byte)
 
 	// qlog is the per-query observer for this connection: it feeds the server's shape
@@ -799,10 +795,17 @@ func (sc *serverConn) dispatch(frame []byte) {
 	if !ok {
 		return // unparseable header: cannot even address a response
 	}
-	// The request's writer and query observer: the connection's, unless the request is
-	// traced, when they also collect its TraceResult. Read through a pointer by
-	// containPanic, so its error frame reaches the trace too.
-	write, qlog := sc.write, sc.qlog
+	// The request's context and writer. The context is the connection's, cancelled as well
+	// when the request loses a frame (see send), so its loops stop at their next check
+	// rather than produce a reply nobody will see. The writer is the request's own, so a
+	// lost frame fails this request and nothing else.
+	ctx, cancel := context.WithCancel(sc.ctx)
+	defer cancel()
+	rw := &reqWriter{sc: sc, reqID: reqID, cancel: cancel}
+	// The request's writer and query observer: its own, unless the request is traced, when
+	// they also collect its TraceResult. Read through a pointer by containPanic, so its
+	// error frame reaches the trace too.
+	write, qlog := rw.write, sc.qlog
 	// Deferred before containPanic so it runs after it: a panicking request is reported
 	// once its error frame is written.
 	var rt *requestTrace
@@ -818,12 +821,11 @@ func (sc *serverConn) dispatch(frame []byte) {
 		write(respBad(reqID))
 		return
 	}
-	ctx := sc.ctx
 	if ext.hasTrace {
 		ctx = ContextWithTraceContext(ctx, ext.trace)
 		if h := sc.opts.TraceRequest; h != nil {
 			if finish := h(ctx, TracedRequest{Op: o.String(), Peer: sc.opts.Peer, Trace: ext.trace}); finish != nil {
-				rt = &requestTrace{write: write, qlog: qlog, finish: finish}
+				rt = &requestTrace{write: write, qlog: qlog, finish: finish, lost: rw.failed.Load}
 				write, qlog = rt.writeFrame, rt.logQuery
 			}
 		}
@@ -920,11 +922,11 @@ func (sc *serverConn) dispatch(frame []byte) {
 	case opMatchTables:
 		sc.s.streamMatchTables(ctx, reqID, body, priv, write)
 	case opWatch:
-		sc.streamWatch(reqID, body, false)
+		sc.streamWatch(ctx, reqID, body, false, write)
 	case opWatchWire:
-		sc.streamWatch(reqID, body, true)
+		sc.streamWatch(ctx, reqID, body, true, write)
 	case opSnapshot:
-		sc.streamSnapshot(reqID, body, write)
+		sc.streamSnapshot(ctx, reqID, body, write)
 	case opArchiveQuery:
 		sc.streamArchiveQuery(ctx, reqID, body, write, qlog)
 	case opArchiveAggregate:
@@ -983,10 +985,10 @@ func adString(ad *classad.ClassAd, includePrivate bool) string {
 // streamWatch runs a watch, streaming each event as a frame [kind u8][key][ad][cursor]
 // under reqID -- the ad as ClassAd text, or as wire bytes when wireForm is set (opWatchWire), until the client cancels it (opWatchStop) or the connection
 // closes. cursor empty starts from now.
-func (sc *serverConn) streamWatch(reqID uint64, r *reader, wireForm bool) {
+func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, wireForm bool, write func([]byte)) {
 	table := r.str()
 	cursor := append([]byte(nil), r.bytesRef()...)
-	ctx, cancel := context.WithCancel(sc.ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	sc.wmu.Lock()
 	sc.watches[reqID] = cancel
 	sc.wmu.Unlock()
@@ -1016,11 +1018,11 @@ func (sc *serverConn) streamWatch(reqID uint64, r *reader, wireForm bool) {
 			seq, err = ref.arch.WatchRedacted(ctx, cursor)
 		}
 	default:
-		sc.write(respErr(reqID, "no such table: "+table))
+		write(respErr(reqID, "no such table: "+table))
 		return
 	}
 	if err != nil {
-		sc.write(respErr(reqID, err.Error()))
+		write(respErr(reqID, err.Error()))
 		return
 	}
 	for ev := range seq {
@@ -1034,9 +1036,9 @@ func (sc *serverConn) streamWatch(reqID uint64, r *reader, wireForm bool) {
 			b = putStr(b, "")
 		}
 		b = putBytes(b, ev.Cursor)
-		sc.write(b)
+		write(b)
 	}
-	sc.write(respHead(reqID, stStreamEnd))
+	write(respHead(reqID, stStreamEnd))
 }
 
 func (sc *serverConn) stopWatch(watchReqID uint64) {

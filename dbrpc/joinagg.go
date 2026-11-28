@@ -310,11 +310,13 @@ func joinAggExprs(spec db.JoinAggSpec) []string {
 // reintroduce exactly the per-row framing cost opJoinWire was added to remove.
 //
 // A single over-budget row still gets its own frame, so a group whose list-valued aggregate
-// is long is never unshippable.
+// is long is not refused for the company it keeps; one too large for the transport on its own
+// fails the request (see send).
 func writeJoinAggRows(reqID uint64, rows []db.AggRow, write func([]byte)) {
 	head := respHead(reqID, stStream)
 	countAt := len(head)
-	frame := make([]byte, 0, WireBatchBudget+countAt+64)
+	budget := wireBatchBudget()
+	frame := make([]byte, 0, budget+countAt+64)
 	begin := func() {
 		frame = append(frame[:0], head...)
 		frame = putI32(frame, 0)
@@ -330,16 +332,23 @@ func writeJoinAggRows(reqID uint64, rows []db.AggRow, write func([]byte)) {
 		begin()
 		n = 0
 	}
+	var spill []byte
 	for _, row := range rows {
 		// The length of a rendered row is not known before it is written -- a list-valued
-		// cell is rendered here -- so the budget is checked AFTER appending rather than
-		// before, and a frame may exceed it by one row. opJoinWire, which is handed rows
-		// already encoded, checks before; the difference is where the bytes come from.
+		// cell is rendered here -- so it is measured by writing it, and a row that took the
+		// frame over the budget is moved to the next frame. opJoinWire, which is handed rows
+		// already encoded, checks before; the difference is where the bytes come from. The
+		// budget is a bound, not a target: a frame that overshot it by a row used to go out
+		// as it was, and with a long enough row that was a frame the transport refused.
+		mark := len(frame)
 		frame = appendJoinAggRow(frame, row)
-		n++
-		if len(frame)-countAt-4 >= WireBatchBudget {
+		if n > 0 && len(frame)-countAt-4 > budget {
+			spill = append(spill[:0], frame[mark:]...)
+			frame = frame[:mark]
 			flush()
+			frame = append(frame, spill...)
 		}
+		n++
 	}
 	flush()
 }

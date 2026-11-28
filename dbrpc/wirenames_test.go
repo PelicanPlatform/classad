@@ -13,6 +13,7 @@ import (
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/wire"
 	"github.com/PelicanPlatform/classad/db"
+	"github.com/PelicanPlatform/classad/parser"
 )
 
 // THE NAME-TABLE FORM AGAINST THE INLINE FORM.
@@ -788,4 +789,29 @@ func BenchmarkWireNamesServer(b *testing.B) {
 			enc.accept()
 		}
 	})
+}
+
+// TestWireNamesTopKGroupHeaderSpillCountsTheTrailer: a top-K group header that fits the frame's
+// rows but not the trailer those rows need moves to the next frame, as one that does not fit
+// the rows does.
+func TestWireNamesTopKGroupHeaderSpillCountsTheTrailer(t *testing.T) {
+	groups := make([]db.TopKRowsWireGroup, 6)
+	for i := range groups {
+		g := db.TopKRowsWireGroup{
+			Values: []classad.Value{classad.NewStringValue(strings.Repeat("g", 20<<10) + fmt.Sprint(i))},
+		}
+		for r := 0; r < 3; r++ {
+			ad, err := parser.ParseClassAd(fmt.Sprintf("[ N%d_%d_%s = 1 ]", i, r, strings.Repeat("x", 9000)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.Rows = append(g.Rows, wire.EncodeInline(nil, ad))
+		}
+		groups[i] = g
+	}
+	frames, write := captureFrames()
+	writeTopKRows(1, groups, write, newWireNameEnc(nil))
+	if got := batchedFrames(t, *frames, wireBatchBudget()); got != 4*len(groups) {
+		t.Fatalf("%d items in the frames, want %d", got, 4*len(groups))
+	}
 }
