@@ -1306,6 +1306,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 		}
 	}
 	sh.dir = newDir
+	sh.forgetEvictions()
 	sh.count = count
 	sh.sysCount = sysCount
 	// Reuse the last live destination as the new append target -- but NOT when interning: an

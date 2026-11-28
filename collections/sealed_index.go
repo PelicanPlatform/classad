@@ -504,7 +504,7 @@ func (c *Collection) sealAndEvictShard(sh *shard) {
 	// segment whose sidecar failed to build keeps its keys resident (still correct).
 	sh.mu.Lock()
 	for _, seg := range segs {
-		if seg.keyIdx.Load() != nil {
+		if ki := seg.keyIdx.Load(); ki != nil && seg.keysEvicted.Load() != ki {
 			sh.evictSegKeys(seg)
 		}
 	}

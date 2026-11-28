@@ -1450,6 +1450,7 @@ func (c *Collection) rebuildDir(sh *shard, shardDir string) {
 	}
 
 	sh.dir = make(map[uint64]loc, len(byKey)+len(collide))
+	sh.forgetEvictions()
 	// The last segment becomes the write target, and its records' links are not touched here:
 	// relinkActiveChains, which runs after either restore path, owns them. Relinking a current
 	// record in it to the other current records of its bucket, as is done for the sealed ones,
