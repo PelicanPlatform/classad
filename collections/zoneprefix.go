@@ -91,10 +91,9 @@ func (c *Collection) zoneScopeExcludes(w segWindow, zs *zoneScope) bool {
 type zonePrefix struct {
 	segs   []*segment // the slot pointers this was built from (nil slots included)
 	nattrs int        // len(sh.zoneAttrs) when built
-	// count[k] and bytes[k] are the number and the live bytes of the windowable slots (non-nil,
-	// holding records) in [0,k): what a walk starting at k leaves out.
+	// count[k] is the number of windowable slots (non-nil, holding records) in [0,k): what a walk
+	// starting at k leaves out.
 	count []int
-	bytes []int64
 	attrs map[uint32]*zonePrefixAttr
 	// poisoned are the non-nil slots that poisoned some attribute, ascending, with the size of
 	// their zone map then (-1 for none), so a later zone map is noticed (validFrom).
@@ -166,7 +165,6 @@ func buildZonePrefix(sh *shard, old *zonePrefix, from int) *zonePrefix {
 		segs:   append([]*segment(nil), sh.segs...),
 		nattrs: len(sh.zoneAttrs),
 		count:  make([]int, n+1),
-		bytes:  make([]int64, n+1),
 		attrs:  make(map[uint32]*zonePrefixAttr, len(sh.zoneAttrs)),
 	}
 	if old == nil {
@@ -175,7 +173,6 @@ func buildZonePrefix(sh *shard, old *zonePrefix, from int) *zonePrefix {
 	from = min(from, n)
 	if from > 0 {
 		copy(p.count, old.count[:from+1])
-		copy(p.bytes, old.bytes[:from+1])
 		for _, ps := range old.poisoned {
 			if ps.slot < from {
 				p.poisoned = append(p.poisoned, ps)
@@ -214,14 +211,13 @@ func buildZonePrefix(sh *shard, old *zonePrefix, from int) *zonePrefix {
 		p.attrs[za.id] = pa
 	}
 	for i := from; i < n; i++ {
-		p.count[i+1], p.bytes[i+1] = p.count[i], p.bytes[i]
+		p.count[i+1] = p.count[i]
 		seg := sh.segs[i]
 		if seg == nil {
 			continue
 		}
 		if seg.used > 0 {
 			p.count[i+1]++
-			p.bytes[i+1] += segLiveBytes(seg)
 		}
 		poisoned := seg.zones == nil || seg.used == 0
 		for _, za := range sh.zoneAttrs {
@@ -246,15 +242,6 @@ func (p *zonePrefix) attr(id uint32) *zonePrefixAttr {
 		return nil
 	}
 	return p.attrs[id]
-}
-
-// segLiveBytes is the share of seg's bytes no later write superseded, the quantity liveFractions
-// weights by. Caller holds the shard lock.
-func segLiveBytes(seg *segment) int64 {
-	if l := int64(seg.used) - seg.dead; l > 0 {
-		return l
-	}
-	return 0
 }
 
 // cut returns the number of leading slots zs rules out whole: every windowable slot below the

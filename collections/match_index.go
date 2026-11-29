@@ -859,11 +859,13 @@ func (c *Collection) planFrac(groups [][]usableProbe) (frac float64, estimable b
 }
 
 // planFracScoped is planFrac for a read scoped by zs: candidates are estimated over the segments
-// the read walks, and divided by the records those segments hold (scopedTotal) rather than by the
-// whole store's. The gate weighs an index walk against the sequential walk it would replace, and
-// after zone pruning that walk covers only the surviving segments: an index handing back most of
-// a recent window is no cheaper than reading the window, however small the window is beside the
-// archive. With nothing ruled out the denominator is exactly the store's count, as before.
+// the read walks -- a segment its zone maps rule out is never read, so its candidates are not the
+// read's -- and divided, as always, by the whole store's count. The denominator stays the store's
+// deliberately: once zone pruning has narrowed a read to a few segments, an index walk and a scan
+// of them read the same records, so the gate's verdict hardly moves the cost there, while a
+// denominator of the surviving records would flip such reads from indexed to scan and make a
+// probe's selectivity a share of a different set of segments for every query. With nothing ruled
+// out the estimate is exactly planFrac's.
 func (c *Collection) planFracScoped(groups [][]usableProbe, zs *zoneScope) (frac float64, estimable bool) {
 	if c.Len() <= 0 {
 		return 0, false
@@ -876,11 +878,8 @@ func (c *Collection) planFracScoped(groups [][]usableProbe, zs *zoneScope) (frac
 	}
 	cands := make([]float64, len(flat))
 	covs := make([]bool, len(flat))
-	kept, all := c.estimateCandidatesMany(flat, cands, covs, zs)
-	total := scopedTotal(float64(c.Len()), kept, all)
-	if total <= 0 {
-		return 0, false // nothing left to walk: no gate to apply
-	}
+	c.estimateCandidatesMany(flat, cands, covs, zs)
+	total := float64(c.Len())
 	prodComplement := 1.0
 	sel := make([]float64, 0, 8)
 	k := 0

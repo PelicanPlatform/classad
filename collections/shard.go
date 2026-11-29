@@ -1203,15 +1203,6 @@ func releaseWindows(wins []segWindow) {
 	}
 }
 
-// snapshotFor is snapshot timed as PhaseSnapshot into ph (nil: untimed). The read lock is taken
-// inside, so a scan that waits behind a writer shows the wait here.
-func (sh *shard) snapshotFor(ph *QueryPhases) (s0 uint64, wins []segWindow) {
-	m := ph.Mark()
-	s0, wins = sh.snapshot()
-	ph.Record(PhaseSnapshot, m)
-	return s0, wins
-}
-
 // releaseWindowsFor is releaseWindows timed as PhaseSnapshot into ph: dropping the last pin on a
 // segment a compaction retired is what unmaps and unlinks it, on the scan's own goroutine.
 func releaseWindowsFor(wins []segWindow, ph *QueryPhases) {

@@ -404,8 +404,8 @@ func TestZonePrefixRebuildsWhenAZoneMapArrives(t *testing.T) {
 }
 
 // TestScopedEstimateMatchesSurvivingSegments holds the zone-scoped estimate to a reference that
-// prices exactly the windows the per-segment test keeps, bit for bit, and the scoped total to their
-// share of the live bytes; and an unpruned read's gate to the unscoped one, exactly.
+// prices exactly the windows the per-segment test keeps, bit for bit; the scoped gate to planFrac's
+// arithmetic over those estimates; and an unpruned read's gate to the unscoped one, exactly.
 func TestScopedEstimateMatchesSurvivingSegments(t *testing.T) {
 	t.Parallel()
 	a, n := zpArchive(t)
@@ -423,20 +423,17 @@ func TestScopedEstimateMatchesSurvivingSegments(t *testing.T) {
 		}
 		cands := make([]float64, len(all))
 		covs := make([]bool, len(all))
-		kept, total := c.estimateCandidatesMany(all, cands, covs, zs)
+		c.estimateCandidatesMany(all, cands, covs, zs)
 		for j, up := range all {
 			var want float64
 			var wantCov bool
-			var wantKept, wantAll int64
 			for _, sh := range c.shards {
 				_, wins := sh.snapshot()
 				live := sh.liveFractions(wins)
 				for i, w := range wins {
-					wantAll += segLiveBytes(w.seg)
 					if c.zoneScopeExcludes(w, zs) {
 						continue
 					}
-					wantKept += segLiveBytes(w.seg)
 					if si := w.seg.readIdx(); si != nil && si.covers([]usableProbe{up}) {
 						want += si.estCandidates(up) * live[i]
 						wantCov = true
@@ -447,45 +444,35 @@ func TestScopedEstimateMatchesSurvivingSegments(t *testing.T) {
 			if math.Float64bits(cands[j]) != math.Float64bits(want) || covs[j] != wantCov {
 				t.Errorf("%s: probe %d scoped estimate (%v, %v), reference over surviving windows (%v, %v)", expr, j, cands[j], covs[j], want, wantCov)
 			}
-			if kept != wantKept || total != wantAll {
-				t.Errorf("%s: scoped bytes kept %d of %d, reference %d of %d", expr, kept, total, wantKept, wantAll)
-			}
 		}
-		if kept < total {
+		gs := [][]usableProbe{c.planIndex(q.Probes())}
+		if len(gs[0]) == 0 {
+			continue
+		}
+		f, ok := c.planFracScoped(gs, zs)
+		if excluded, _ := zpWindowsExcluded(c, q); excluded > 0 {
 			pruned++
-			// The gate divides by the surviving segments' share of the records.
-			gs := [][]usableProbe{c.planIndex(q.Probes())}
-			if len(gs[0]) > 0 {
-				f, ok := c.planFracScoped(gs, zs)
-				cs := make([]float64, len(gs[0]))
-				cv := make([]bool, len(gs[0]))
-				k, al := c.estimateCandidatesMany(gs[0], cs, cv, zs)
-				st := float64(c.Len()) * float64(k) / float64(al)
-				var sel []float64
-				wok := st > 0
-				for j := range cs {
-					if !cv[j] {
-						wok = false
-					}
-					sel = append(sel, math.Min(1, cs[j]/st))
-				}
-				var want float64
-				if wok {
-					want = conjunctSelectivity(sel)
-				}
-				if ok != wok || (ok && math.Float64bits(f) != math.Float64bits(1-(1-want))) {
-					t.Errorf("%s: scoped gate (%v, %v), want (%v, %v) over the surviving share of the records", expr, f, ok, want, wok)
-				}
+			cs := make([]float64, len(gs[0]))
+			cv := make([]bool, len(gs[0]))
+			c.estimateCandidatesMany(gs[0], cs, cv, zs)
+			total := float64(c.Len())
+			var sel []float64
+			wok := true
+			for j := range cs {
+				wok = wok && cv[j]
+				sel = append(sel, math.Min(1, cs[j]/total))
+			}
+			want := 0.0
+			if wok {
+				want = 1 - (1 - conjunctSelectivity(sel))
+			}
+			if ok != wok || (ok && math.Float64bits(f) != math.Float64bits(want)) {
+				t.Errorf("%s: scoped gate (%v, %v), want (%v, %v): surviving candidates over the store's count", expr, f, ok, want, wok)
 			}
 		} else {
-			// Nothing ruled out: the scoped gate is the unscoped one, to the bit.
-			gs := [][]usableProbe{c.planIndex(q.Probes())}
-			if len(gs[0]) > 0 {
-				f, ok := c.planFracScoped(gs, zs)
-				rf, rok := c.planFrac(gs)
-				if math.Float64bits(f) != math.Float64bits(rf) || ok != rok {
-					t.Errorf("%s: nothing pruned, yet the scoped gate (%v, %v) differs from the unscoped (%v, %v)", expr, f, ok, rf, rok)
-				}
+			rf, rok := c.planFrac(gs)
+			if math.Float64bits(f) != math.Float64bits(rf) || ok != rok {
+				t.Errorf("%s: nothing pruned, yet the scoped gate (%v, %v) differs from the unscoped (%v, %v)", expr, f, ok, rf, rok)
 			}
 		}
 	}
@@ -493,6 +480,49 @@ func TestScopedEstimateMatchesSurvivingSegments(t *testing.T) {
 		t.Fatal("no shape pruned any segment; the scoped estimate is not exercised")
 	}
 	checkNoPinsHeld(t, c)
+}
+
+// TestComplementaryRangesSumToOne: the selectivities of `X > c` and `X <= c` partition the store,
+// so they sum to about one whether or not zone maps prune either read -- a scoped estimate counts
+// the candidates of the segments a read keeps, and a pruned segment holds none of them. Checked on
+// EXPLAIN's selectivities and on the gate's fractions, over a zone-mapped table (each read prunes
+// the other side's segments) and the same data with no zone map.
+func TestComplementaryRangesSumToOne(t *testing.T) {
+	t.Parallel()
+	for _, zoned := range []bool{true, false} {
+		opts := Options{Dir: t.TempDir(), ValueAttrs: []string{"Memory"}, SegmentSize: 1 << 12}
+		c, err := Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putSkewedMemory(c, 4000, 3000, 8)
+		c.Reindex()
+		if !zoned {
+			c.hasZones.Store(false) // the same segments and indexes, priced with no zone scope
+		}
+		for _, cut := range []int{1000, 4096, 20000} {
+			hi, lo := fmt.Sprintf("Memory > %d", cut), fmt.Sprintf("Memory <= %d", cut)
+			qhi, qlo := mustQuery(t, hi), mustQuery(t, lo)
+			if zoned && cut == 4096 {
+				ehi, _ := zpWindowsExcluded(c, qhi)
+				elo, _ := zpWindowsExcluded(c, qlo)
+				if ehi == 0 || elo == 0 {
+					t.Fatalf("zone maps prune %d segments for %s and %d for %s; the pruned case is not exercised", ehi, hi, elo, lo)
+				}
+			}
+			if s := selForOp(t, c, hi) + selForOp(t, c, lo); math.Abs(s-1) > 0.1 {
+				t.Errorf("zoned=%v: EXPLAIN selectivity of %s and %s sums to %.3f, want ~1", zoned, hi, lo, s)
+			}
+			fhi, okhi := c.planFracScoped([][]usableProbe{c.planIndex(qhi.Probes())}, c.queryScope(qhi, qhi.Probes(), false))
+			flo, oklo := c.planFracScoped([][]usableProbe{c.planIndex(qlo.Probes())}, c.queryScope(qlo, qlo.Probes(), false))
+			if okhi && oklo && math.Abs(fhi+flo-1) > 0.1 {
+				t.Errorf("zoned=%v: gate fractions of %s and %s sum to %.3f, want ~1", zoned, hi, lo, fhi+flo)
+			}
+		}
+		if cerr := c.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+	}
 }
 
 // TestZonePrefixCutsAnInOrderArchive is the case the prefix is for: an archive written in time

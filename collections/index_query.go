@@ -798,8 +798,8 @@ func (c *Collection) ExplainQuery(q *vm.Query) QueryExplain {
 // range merges), and the attributes of the usable ones, as the query spells them.
 //
 // zs scopes the estimates to the segments the read walks (see estimateCandidatesMany): a probe's
-// candidates are counted over those segments and its selectivity is a share of the records they
-// hold.
+// candidates are counted over those segments, and its selectivity is that count's share of the
+// whole store, as the pushdown gate weighs it (planFracScoped).
 func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, total int, zs *zoneScope) ([]ProbeExplain, []string) {
 	merges := rangeMerges(usable)
 	var out []ProbeExplain
@@ -816,12 +816,12 @@ func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, tota
 		if isUsable {
 			var one [1]float64
 			var cov [1]bool
-			kept, all := c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:], zs)
+			c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:], zs)
 			if cand := one[0]; cov[0] {
 				pe.HasSelectivity = true
 				pe.EstCandidates = clampEst(cand, total)
-				if st := scopedTotal(float64(total), kept, all); st > 0 {
-					pe.Selectivity = math.Min(1, cand/st)
+				if total > 0 {
+					pe.Selectivity = math.Min(1, cand/float64(total))
 				}
 			}
 		}
@@ -866,7 +866,7 @@ func (c *Collection) explainGroups(q *vm.Query, plan []vm.ProbeGroup, ex *QueryE
 		return true // EstVisited stays 0: no shard is opened
 	}
 	ex.Plan = "indexed-union"
-	c.explainIndexSegmentsGroups(q, plan, groups, ex)
+	c.explainIndexSegmentsGroups(q, groups, ex)
 	ex.Reason = fmt.Sprintf("index union over %d disjuncts (%s): %d of %d segments answer from postings, ~%d candidate records",
 		len(plan), strings.Join(attrs, " | "), ex.IndexSegments,
 		ex.IndexSegments+ex.IndexSkippedSegments+ex.UnindexedSegments+ex.ZonePrunedSegments, ex.EstCandidates)
@@ -902,7 +902,7 @@ func (c *Collection) compositeLabel(key string) string {
 // (groupsWindowIndex), proven empty by its index (skipsPrefixGroups), or answered from postings --
 // and the estimated candidates, per segment the sum over disjuncts of each one's smallest probe
 // estimate.
-func (c *Collection) explainIndexSegmentsGroups(q *vm.Query, plan []vm.ProbeGroup, groups [][]usableProbe, ex *QueryExplain) {
+func (c *Collection) explainIndexSegmentsGroups(q *vm.Query, groups [][]usableProbe, ex *QueryExplain) {
 	ct := q.ReadsCurrentTime()
 	zs := c.queryScope(q, q.Probes(), ct)
 	var cand float64
@@ -1134,22 +1134,17 @@ func (c *Collection) estimateCandidates(up usableProbe) (cand float64, covered b
 // will actually visit. cand[j] and covered[j] are what estimateCandidates(ups[j]) returns over
 // those segments, the per-segment terms added in the same order.
 //
-// It returns the live bytes of the segments it priced (kept) and of every visible segment (all),
-// so a caller can scale a record count to the part of the store the read walks (scopedTotal). With
-// a nil zs, kept == all.
-//
 // It exists because the estimate is a walk over every segment, and a planner prices several
 // probes: one walk per probe made planning a read of a 1000-segment archive cost a pinned
 // snapshot, a live-fraction pass and an unpin pass per probe -- milliseconds a query, whatever it
 // returned. One walk serves them all, and on a zone-mapped archive it starts at the zone prefix's
 // cut, so it costs what the read keeps rather than what the archive holds.
-func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, covered []bool, zs *zoneScope) (kept, all int64) {
+func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, covered []bool, zs *zoneScope) {
 	for j := range ups {
 		cand[j], covered[j] = 0, false
 	}
 	for _, sh := range c.shards {
-		ews, k, a := sh.estWindows(c, zs)
-		kept, all = kept+k, all+a
+		ews := sh.estWindows(c, zs)
 		for _, ew := range *ews {
 			if ew.si == nil {
 				continue
@@ -1163,17 +1158,6 @@ func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, c
 		}
 		releaseEstWindows(ews)
 	}
-	return kept, all
-}
-
-// scopedTotal scales total, a record count over the whole store, to the share of its live bytes a
-// read walks (kept of all, from estimateCandidatesMany). Exactly total when nothing is ruled out,
-// so an unpruned read divides by what it always did.
-func scopedTotal(total float64, kept, all int64) float64 {
-	if kept >= all || all <= 0 {
-		return total
-	}
-	return total * float64(kept) / float64(all)
 }
 
 // estWindow is one segment as the candidate estimate reads it: its index, pinned, and the share
@@ -1193,11 +1177,9 @@ var estWindowPool = sync.Pool{New: func() any { return new([]estWindow) }}
 // out, with its index and live fraction (liveFractions' arithmetic). It is snapshot, zone pruning
 // and liveFractions in one pass, without the scan state an estimate never reads. A ruled-out
 // segment is never pinned; the zone prefix's cut (snapshotZoned) is not even visited.
-//
-// kept and all are the live bytes of the returned segments and of every visible one. The caller
-// must releaseEstWindows the result.
-func (sh *shard) estWindows(c *Collection, zs *zoneScope) (ews *[]estWindow, kept, all int64) {
-	ews = estWindowPool.Get().(*[]estWindow) //nolint:errcheck // the pool's New returns exactly this type
+// The caller must releaseEstWindows the result.
+func (sh *shard) estWindows(c *Collection, zs *zoneScope) *[]estWindow {
+	ews := estWindowPool.Get().(*[]estWindow) //nolint:errcheck // the pool's New returns exactly this type
 	out := (*ews)[:0]
 	sh.mu.RLock()
 	s0 := sh.commitSeq
@@ -1205,9 +1187,7 @@ func (sh *shard) estWindows(c *Collection, zs *zoneScope) (ews *[]estWindow, kep
 	shardFree := false
 	if zs != nil {
 		if sh.appendOnly {
-			p := sh.zonePrefixLocked()
-			from = p.cut(c, zs)
-			all = p.bytes[from]
+			from = sh.zonePrefixLocked().cut(c, zs)
 		}
 		if zs.ct {
 			shardFree = sh.ctPerSegment() || sh.ctShardProvenLocked() // as buildWindowsLocked
@@ -1217,8 +1197,6 @@ func (sh *shard) estWindows(c *Collection, zs *zoneScope) (ews *[]estWindow, kep
 		if seg == nil || seg.used == 0 || !seg.visibleAt(s0) {
 			continue
 		}
-		lb := segLiveBytes(seg)
-		all += lb
 		if zs != nil {
 			w := segWindow{zones: seg.zones}
 			if zs.ct {
@@ -1228,7 +1206,6 @@ func (sh *shard) estWindows(c *Collection, zs *zoneScope) (ews *[]estWindow, kep
 				continue
 			}
 		}
-		kept += lb
 		seg.pin() // no-op for RAM segments
 		var live float64
 		used := int64(seg.used)
@@ -1238,11 +1215,8 @@ func (sh *shard) estWindows(c *Collection, zs *zoneScope) (ews *[]estWindow, kep
 		out = append(out, estWindow{seg: seg, si: seg.readIdx(), live: live})
 	}
 	sh.mu.RUnlock()
-	if zs == nil {
-		kept = all
-	}
 	*ews = out
-	return ews, kept, all
+	return ews
 }
 
 // releaseEstWindows drops estWindows' pins and recycles the slice.
