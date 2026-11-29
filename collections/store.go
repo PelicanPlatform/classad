@@ -1688,6 +1688,36 @@ type scanVisitState struct {
 	// gate in the parallel wire scan, and reset by any record that does stay on the fast path.
 	closureMiss int
 	built       bool // prefilters/projection scope built; they depend only on the plan
+	// sideCS / sideCN are the sidecar block the prefilter last asked and its view (sidecarCols), so a
+	// scan walking a segment's records builds the view once per segment rather than per record.
+	sideCS *colSegment
+	sideCN *colNative
+}
+
+// sidecarCols returns a view of seg's sidecar columnar block for the prefilter, or nil when it has
+// none. For a sealed segment that is not columnarized.
+//
+// The native rewrite is bounded per maintenance pass (ColumnarSegmentBudget) and walks segments
+// oldest first, while a sidecar block is built for every sealed segment on the same pass. So a table
+// with a backlog -- every archive for some passes after the accelerator is enabled, and after each
+// schema change -- has sidecar blocks over exactly the recent segments a time-bounded query reads, and
+// without this the scan asked the columns about none of their records: each was decompressed and
+// matched, including the large majority the columns would have rejected.
+//
+// A sidecar block is a complete columnar copy of its segment's records (its cold tail holds every
+// attribute outside the schema), which is what ColumnarEvalCount evaluates a native query against
+// for every segment. The prefilter's answer from it is as exact, and as willing to be unsure, as from
+// a columnarized segment: an expression, an unreadable cell or a missing row is undecided, and the
+// record takes the ordinary path.
+func (st *scanVisitState) sidecarCols(seg *segment) *colNative {
+	cs := seg.colblk.Load()
+	if cs == nil {
+		return nil
+	}
+	if cs != st.sideCS {
+		st.sideCS, st.sideCN = cs, &colNative{seg: cs}
+	}
+	return st.sideCN
 }
 
 // narrowMatchOff and conjunctRejectOff turn off the narrowed match and the conjunct rejection, so a
@@ -1767,19 +1797,35 @@ func (c *Collection) refVisitorState(st *scanVisitState, s0 uint64, qp queryPlan
 				inCols = false
 			}
 		}
+		// The columns the prefilter asks. In a columnarized segment they are the segment's own. A
+		// sealed segment the native rewrite has not reached yet still has a sidecar block holding the
+		// same values, which the prefilter can ask just as well -- see sidecarCols. Only the
+		// prefilter: the narrowed match and the columnar projection read the columnarized layout.
+		pcn, pk, preCols := cn, k, inCols
+		if cn == nil && prefilter != nil {
+			if sc := st.sidecarCols(r.w.seg); sc != nil {
+				pcn = sc
+				pk, preCols = sc.indexOf(r.off)
+				if preCols && c.deltaRead && recIsDelta(r.w.data, r.off) {
+					preCols = false // as for a columnarized segment above
+				}
+			}
+		}
 		colDecided, matched := false, false
 		// The integrity gate wireAt applies before reassembling (checksum, damage, segment
 		// dictionary), for the paths below that read the record's own bytes without reassembling
 		// it. Asked at most once per record: gated records that it ran, refused its answer.
 		gated, refused := false, error(nil)
-		if prefilter != nil && prefilter.m != nil && inCols {
-			matches, decided := prefilter.test(cn, k)
+		if prefilter != nil && prefilter.m != nil && preCols {
+			matches, decided := prefilter.test(pcn, pk)
 			if decided {
 				qp.stats.columnDecided()
 				if !matches {
 					return true // decided from columns alone: never reassembled
 				}
-				colDecided = true
+				// Matched, as exactly as a rejection is not-matched: a record that is reassembled
+				// below (no columnar projection for it) is not matched a second time.
+				colDecided, matched = true, true
 			}
 		}
 		// The column conjuncts are normally asked after the narrowed match (see below). A narrowed
@@ -1826,7 +1872,7 @@ func (c *Collection) refVisitorState(st *scanVisitState, s0 uint64, qp queryPlan
 		// for little more than these conjuncts cost, so asking them first only pays twice for the
 		// records they pass. Where it did not run -- a query it cannot serve, a record it could not
 		// use -- a rejection here still saves the reassembly.
-		if !colDecided && !conjAsked && prefilter != nil && prefilter.m == nil && inCols && prefilter.rejects(cn, k) {
+		if !colDecided && !conjAsked && prefilter != nil && prefilter.m == nil && preCols && prefilter.rejects(pcn, pk) {
 			qp.stats.columnDecided()
 			qp.stats.conjunctRejected()
 			return true
