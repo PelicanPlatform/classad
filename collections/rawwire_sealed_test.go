@@ -62,6 +62,7 @@ func TestWireRowSealedValueNeedsEntitlement(t *testing.T) {
 				// deny-list; declining the key is not, and only the second survives
 				// someone adding an attribute the name filter does not know about.
 				// So assert the key is never USED on a redacted read.
+				quiesceColSeal(c)
 				ctr := &countingSealer{inner: c.sealer}
 				c.sealer = ctr
 				if _, _ = scanWireCounting(c, proj, true, secret); ctr.opens.Load() != 0 {

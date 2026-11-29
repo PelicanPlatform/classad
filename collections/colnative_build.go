@@ -7,6 +7,7 @@ import (
 
 	"sync/atomic"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/wire"
 )
 
@@ -105,6 +106,39 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 	// (measured: 0 of 9). Their attributes are not base schema fields, so without them the group
 	// columns simply do not exist and every group attribute stays in the record.
 	groups := c.groupsFor(s)
+
+	// An attribute the sealing policy names never moves into a column, on either side of the split.
+	//
+	// The two halves read different forms of the same record: the block builder reads the record
+	// canonicalized (recordToInternedDict), which RE-SEALS every value the policy names, while the
+	// remnant pass below reads the stored bytes. For a record written before the policy was widened
+	// (SetEncryptedAttrs) the stored value is a literal in the clear and the canonical one is sealed,
+	// so asking storableInColumn of each form gave opposite answers: the block left the sealed form
+	// out, the remnant pass stripped the clear literal as "in the column", and the attribute was in
+	// neither -- every record of such a segment lost it, from every read path. Deciding by NAME, the
+	// same way on both sides, keeps the value in the record exactly as written. It also keeps a
+	// widened attribute's clear values out of a freshly written column.
+	//
+	// The policy is read once, so a widen landing mid-build cannot split the two halves either.
+	policy := c.encryptedAttrs()
+	sealedName := func(name string) bool {
+		return classad.IsPrivateAttribute(name) || (policy != nil && foldedHas(policy, name))
+	}
+	// keyName resolves a record attribute key to its name: inline records carry it, an interned
+	// record keys it by its segment dictionary's id, and a canonicalized one by the global intern id.
+	keyName := func(id uint32, name string, global bool) string {
+		if name != "" {
+			return name
+		}
+		if !global && d != nil {
+			if nm := d.name(id); nm != nil {
+				return string(nm)
+			}
+			return ""
+		}
+		nm, _ := c.intern.Name(id)
+		return nm
+	}
 	// A record's group-owned attributes, captured while the block builder walks the records so the
 	// remnant pass strips exactly what the columns took. groupSkipSet admits only WHOLE membership --
 	// a record holding part of a group is not in that group's column, so its values must stay in the
@@ -150,7 +184,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		// Group-owned attributes come along too, so the builder can put them in their group's column;
 		// it leaves those out of the base cold tail itself (groupSkipSet), so nothing is stored twice.
 		only, ok := keepAttrs(iw, func(id uint32, name string, node []byte) bool {
-			return storableInColumn(node)
+			return storableInColumn(node) && !sealedName(keyName(id, name, true))
 		})
 		return only, ok
 	}
@@ -294,7 +328,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		// `RequestMemory = ProcId * 512 + 7` came back as `Slack * 512 + 7`. So a record is now usually
 		// just a header and a key.
 		body, ok := stripSchemaAttrs(raw, func(id uint32, name string, node []byte) bool {
-			return storableInColumn(node)
+			return storableInColumn(node) && !sealedName(keyName(id, name, false))
 		})
 		if !ok {
 			return nil, nil, nil

@@ -13,6 +13,15 @@ import (
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
 
+// quiesceColSeal turns the seal-time columnarizing worker off for c and waits until it is idle. For a
+// test that then swaps c.sealer for a counting one, or reads segments without pins: the worker
+// rewrites sealed segments in the background, opening sealed values with the key as every rewrite
+// does, and would race the swap and add its opens to a count that is about the reads under test.
+func quiesceColSeal(c *Collection) {
+	c.colSealMode.Store(int32(colSealOff))
+	c.waitColSeal()
+}
+
 // colsealAdText is a job-shaped ad: schema'd numerics and strings, an attribute only some ads carry
 // (so the schema escapes it), one no schema will cover, and -- rarely -- an EXPRESSION in a field the
 // schema carries, which must stay in the record (storableInColumn).
@@ -1369,5 +1378,141 @@ func TestSealColumnarizeCloseDuringMaintenance(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		c.maintMu.Unlock()
 		t.Fatal("Close waited on the maintenance pass the worker was queued behind")
+	}
+}
+
+// TestColumnarizeAfterPolicyWidenKeepsValues: a segment holding values in the clear for an attribute the
+// sealing policy has since been widened to cover is columnarized -- at seal, and by the backlog pass --
+// without losing that attribute. The canonical form the columns are built from re-seals the value, the
+// stored form holds it as a literal, and deciding "is this in a column" from each form separately had
+// the column leave it out and the remnant strip it: every record of the segment lost it.
+func TestColumnarizeAfterPolicyWidenKeepsValues(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	for _, path := range []string{"seal-time", "backlog"} {
+		t.Run(path, func(t *testing.T) {
+			_, dataKey := deriveDataKey(t)
+			c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1, DataKey: dataKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if path == "backlog" {
+				c.colSealMode.Store(int32(colSealOff))
+			}
+			const n = 1500
+			for i := range 400 {
+				if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			installFixtureSchema(t, c)
+			if _, ok := c.schemaScan.Load().schema.byID[c.intern.Intern("Owner")]; !ok {
+				t.Fatal("fixture: Owner is not a schema field")
+			}
+			for i := 400; i < 900; i++ {
+				if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.waitColSeal()
+			// Widen: Owner is sealed from here on, and the segments still to be columnarized hold it in
+			// the clear.
+			if err = c.SetEncryptedAttrs([]string{"Owner"}); err != nil {
+				t.Fatal(err)
+			}
+			for i := 900; i < n; i++ {
+				if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if path == "backlog" {
+				if c.ColumnarizeSealed() == 0 {
+					t.Fatal("the backlog pass converted nothing")
+				}
+			} else {
+				c.waitColSeal()
+			}
+			if _, col := colsealCensus(c); col == 0 {
+				t.Fatal("nothing columnarized")
+			}
+			for i := range n {
+				ad, ok := c.Get([]byte(fmt.Sprintf("%d.0", i)))
+				if !ok {
+					t.Fatalf("%d.0 missing", i)
+				}
+				if got, _ := ad.EvaluateAttrString("Owner"); got != fmt.Sprintf("user%d", i%7) {
+					t.Fatalf("%d.0: Owner = %q, want user%d", i, got, i%7)
+				}
+			}
+			q := mustQuery(t, `Owner == "user3"`)
+			want := 0
+			for i := range n {
+				if i%7 == 3 {
+					want++
+				}
+			}
+			got := 0
+			for range c.Query(q) {
+				got++
+			}
+			if got != want {
+				t.Errorf(`Owner == "user3": %d records, want %d`, got, want)
+			}
+		})
+	}
+}
+
+// TestSealColumnarizeRefusedRewriteGetsSidecar: when the worker's rewrite is refused, the segment keeps
+// its row form, is no longer marked as queued, and gets the sidecar columnar block its seal skipped.
+func TestSealColumnarizeRefusedRewriteGetsSidecar(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := range 600 {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFixtureSchema(t, c)
+	var refused *segment
+	colSealConvertHook = func(seg *segment) {
+		if refused == nil {
+			refused = seg
+			seg.stoppedAtDamage = true // verifyForRewrite refuses it
+		}
+	}
+	defer func() { colSealConvertHook = nil }()
+	_, failed0, _ := ColumnarizedAtSeal()
+	s0, _ := colsealCensus(c)
+	for i := 600; ; i++ {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := colsealCensus(c); s > s0 {
+			break
+		}
+	}
+	c.waitColSeal()
+	if refused == nil {
+		t.Fatal("the worker never reached the segment")
+	}
+	if _, failed, _ := ColumnarizedAtSeal(); failed == failed0 {
+		t.Error("the refusal was not counted")
+	}
+	if refused.columnarized() {
+		t.Fatal("the refused segment is columnarized")
+	}
+	if refused.colPending.Load() {
+		t.Error("the refused segment is still marked queued")
+	}
+	if refused.colblk.Load() == nil {
+		t.Error("the refused segment has no sidecar columnar block")
 	}
 }

@@ -177,6 +177,9 @@ func archEncFixture(t *testing.T, s archEncShape) (*Archive, string) {
 // there, and a value stored in the clear is its plain bytes.
 func archEncDiskSecrets(t *testing.T, a *Archive, dir string) map[int]bool {
 	t.Helper()
+	// The walk below reads every segment's bytes without a pin, so nothing may be rewriting one: the
+	// seal-time columnarizing worker is brought to rest first.
+	a.c.waitColSeal()
 	var all []byte
 	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -299,6 +302,7 @@ func TestArchiveSealsAtRest(t *testing.T) {
 // archEncCountKey wraps the archive's sealer to count opens, so a redacted read can be checked for
 // never using the key.
 func archEncCountKey(a *Archive) *countingSealer {
+	quiesceColSeal(a.c)
 	cs := &countingSealer{inner: a.c.sealer}
 	a.c.sealer = cs
 	return cs

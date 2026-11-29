@@ -379,6 +379,7 @@ func TestKeylessEvalNeverUsesKey(t *testing.T) {
 	for _, lay := range sealedLayouts {
 		t.Run(lay.name, func(t *testing.T) {
 			c := openSealedLayout(t, lay)
+			quiesceColSeal(c)
 			ctr := &countingSealer{inner: c.sealer}
 			c.sealer = ctr
 			// The parity filters each read a sealed attribute; the column-only ones are the shape the

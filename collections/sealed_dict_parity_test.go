@@ -114,10 +114,16 @@ func sealedPut(t testing.TB, c *Collection, lo, hi int) {
 
 // internAll rewrites every shard into interned segments, the form a compaction leaves.
 func internAll(c *Collection) {
+	// Under maintMu, as Compact holds it: compactShard copies live records off the shard lock, and a
+	// segment rewritten under it by the seal-time columnarizing worker would leave both the worker's
+	// replacement and the compaction's copy live -- the duplicate an unlocked caller produces, which no
+	// production caller is.
+	c.maintMu.Lock()
 	for _, sh := range c.shards {
 		c.compactShard(sh, c.currentCodec())
 	}
 	c.reindexAfterCompaction()
+	c.maintMu.Unlock()
 }
 
 type sealedLayout struct {
