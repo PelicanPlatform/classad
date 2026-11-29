@@ -400,21 +400,22 @@ func (c *Collection) computedFieldIDs() map[uint32]struct{} {
 				continue
 			}
 			for _, b := range cs.blocks {
-				idxs := make([]int, 0, len(b.computed)+len(b.ccols))
-				for _, e := range b.computed {
-					idxs = append(idxs, e.idx)
-				}
-				for i := range b.ccols {
-					idxs = append(idxs, b.ccols[i].idx)
-				}
-				for _, idx := range idxs {
+				// Each block's computed field indexes, added in place: this walks every block of
+				// every segment for each keyless query that asks, so it allocates nothing per block.
+				add := func(idx int) {
 					if b.schema == nil || idx >= len(b.schema.fields) {
-						continue
+						return
 					}
 					if out == nil {
 						out = map[uint32]struct{}{}
 					}
 					out[b.schema.fields[idx].id] = struct{}{}
+				}
+				for _, e := range b.computed {
+					add(e.idx)
+				}
+				for i := range b.ccols {
+					add(b.ccols[i].idx)
 				}
 			}
 		}

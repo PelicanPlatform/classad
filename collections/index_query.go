@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -1110,19 +1111,91 @@ func (c *Collection) probeIndexKind(p vm.Probe) (indexed bool, kind string, up u
 // share of the segment that is still live (liveFractions) -- by bytes, which the
 // segment keeps exact, standing in for records, which it does not count.
 func (c *Collection) estimateCandidates(up usableProbe) (cand float64, covered bool) {
-	single := []usableProbe{up}
+	var one [1]float64
+	var cov [1]bool
+	c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:])
+	return one[0], cov[0]
+}
+
+// estimateCandidatesMany is estimateCandidates for every probe of ups at once, into cand and
+// covered (each len(ups)): cand[j] and covered[j] are exactly what estimateCandidates(ups[j])
+// returns over the same segments, the per-segment terms added in the same order.
+//
+// It exists because the estimate is a walk over every segment, and a planner prices several
+// probes: one walk per probe made planning a read of a 1000-segment archive cost a pinned
+// snapshot, a live-fraction pass and an unpin pass per probe -- milliseconds a query, whatever it
+// returned. One walk serves them all.
+func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, covered []bool) {
+	for j := range ups {
+		cand[j], covered[j] = 0, false
+	}
+	if len(ups) == 0 {
+		return
+	}
 	for _, sh := range c.shards {
-		_, wins := sh.snapshot()
-		live := sh.liveFractions(wins)
-		for i, w := range wins {
-			if si := w.seg.readIdx(); si != nil && si.covers(single) {
-				cand += si.estCandidates(up) * live[i]
-				covered = true
+		ews := sh.estWindows()
+		for _, ew := range *ews {
+			if ew.si == nil {
+				continue
+			}
+			for j := range ups {
+				if ew.si.covers(ups[j : j+1]) {
+					cand[j] += ew.si.estCandidates(ups[j]) * ew.live
+					covered[j] = true
+				}
 			}
 		}
-		releaseWindows(wins)
+		releaseEstWindows(ews)
 	}
-	return cand, covered
+}
+
+// estWindow is one segment as the candidate estimate reads it: its index, pinned, and the share
+// of it still live (see liveFractions).
+type estWindow struct {
+	seg  *segment
+	si   readIndex
+	live float64
+}
+
+// estWindowPool recycles estWindows' slices: a planner estimate runs per filtered query, and on a
+// large archive the slice is a thousand entries.
+var estWindowPool = sync.Pool{New: func() any { return new([]estWindow) }}
+
+// estWindows pins and returns, under one read lock, every segment snapshot would window -- the
+// same visibility test (buildWindowsLocked) at the current commit sequence -- with its index and
+// live fraction (liveFractions' arithmetic). It is snapshot and liveFractions in one pass, without
+// the scan state (data, codec, zones, CurrentTime proofs) an estimate never reads. The caller must
+// releaseEstWindows the result.
+func (sh *shard) estWindows() *[]estWindow {
+	ews := estWindowPool.Get().(*[]estWindow) //nolint:errcheck // the pool's New returns exactly this type
+	out := (*ews)[:0]
+	sh.mu.RLock()
+	s0 := sh.commitSeq
+	for _, seg := range sh.segs {
+		if seg == nil || seg.used == 0 || !seg.visibleAt(s0) {
+			continue
+		}
+		seg.pin() // no-op for RAM segments
+		var live float64
+		used := int64(seg.used)
+		if l := used - seg.dead; used > 0 && l > 0 {
+			live = float64(l) / float64(used)
+		}
+		out = append(out, estWindow{seg: seg, si: seg.readIdx(), live: live})
+	}
+	sh.mu.RUnlock()
+	*ews = out
+	return ews
+}
+
+// releaseEstWindows drops estWindows' pins and recycles the slice.
+func releaseEstWindows(ews *[]estWindow) {
+	for i := range *ews {
+		(*ews)[i].seg.unpin()
+		(*ews)[i] = estWindow{} // hold no segment past its pin
+	}
+	*ews = (*ews)[:0]
+	estWindowPool.Put(ews)
 }
 
 // liveFractions returns, for each window, the share of its segment's bytes that

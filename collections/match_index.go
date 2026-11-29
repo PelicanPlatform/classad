@@ -859,12 +859,23 @@ func (c *Collection) planFrac(groups [][]usableProbe) (frac float64, estimable b
 	if total <= 0 {
 		return 0, false
 	}
+	// Every probe of every group is estimated in one walk over the segments (estimateCandidatesMany),
+	// not one walk per probe; the arithmetic below is unchanged.
+	var flat []usableProbe
+	for _, g := range groups {
+		flat = append(flat, g...)
+	}
+	cands := make([]float64, len(flat))
+	covs := make([]bool, len(flat))
+	c.estimateCandidatesMany(flat, cands, covs)
 	prodComplement := 1.0
 	sel := make([]float64, 0, 8)
+	k := 0
 	for _, g := range groups {
 		sel = sel[:0]
-		for _, up := range g {
-			cand, covered := c.estimateCandidates(up)
+		for range g {
+			cand, covered := cands[k], covs[k]
+			k++
 			if !covered {
 				return 0, false // no stats: don't gate (default to pushing down)
 			}
