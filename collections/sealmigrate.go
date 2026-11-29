@@ -204,6 +204,7 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 			if int(r.src.id) < len(sh.segs) && sh.segs[r.src.id] == r.src && sh.act != r.src {
 				carrySupersedes(r.src, r.dst)
 				sh.segs[r.src.id] = r.dst
+				sh.segsChanged()
 				migrated++
 				if r.src.retire() {
 					toReap = append(toReap, r.src)

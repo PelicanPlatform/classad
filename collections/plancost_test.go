@@ -167,6 +167,9 @@ func TestPlanEstimatesMatchPerProbeReferenceArchive(t *testing.T) {
 		o.IndexBackfillBytes = 1 // an index added later reaches only segments sealed after it
 	})
 	defer a.Close()
+	// The estimates are compared against a reference computed after them, so the index state
+	// must not move in between: background catch-up is held, and run by hand below.
+	a.c.holdCatchUp()
 	// An index added now covers only what is indexed from here on -- the unsealed tail -- so the
 	// sealed segments' sidecars do not cover its probes and the tail does.
 	if !a.c.AddIndex(nil, []string{"MemoryUsage"}) {
@@ -179,7 +182,7 @@ func TestPlanEstimatesMatchPerProbeReferenceArchive(t *testing.T) {
 		}
 	}
 	records += 400
-	a.c.catchUpIndexes()
+	runCatchUpPass(a.c) // bring the unsealed tail's index up to date, as background catch-up would
 	memQ, err := vm.Parse(`MemoryUsage == 950`)
 	if err != nil {
 		t.Fatal(err)

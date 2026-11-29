@@ -171,10 +171,11 @@ func TestExtendSegIndexMatchesBuild(t *testing.T) {
 	}
 }
 
-// TestIndexedReadCatchesUpWritableSegments: an indexed read over a mutable delta store whose
-// writes have run on past its last Reindex visits only the index candidates, not every record
-// written since -- and answers exactly what the plain scan does. With small segments the writes
-// also fill and rotate the write target, so the shard holds segments no Reindex ever saw.
+// TestIndexedReadCatchesUpWritableSegments: once background catch-up has run, an indexed read over
+// a mutable delta store whose writes have run on past its last Reindex visits only the index
+// candidates, not every record written since -- and before it has run, the read answers exactly
+// what the plain scan does. With small segments the writes also fill and rotate the write target,
+// so the shard holds segments no Reindex ever saw.
 func TestIndexedReadCatchesUpWritableSegments(t *testing.T) {
 	t.Parallel()
 	for _, segSize := range []int{0, 8 << 10} {
@@ -192,6 +193,7 @@ func testIndexedReadCatchesUp(t *testing.T, segSize int) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	c.holdCatchUp() // the tails stay uncovered until the pass below
 	const n = 400
 	key := func(i int) []byte { return []byte(fmt.Sprintf("%d.0", 1000+i)) }
 	for i := 0; i < n; i++ {
@@ -235,6 +237,16 @@ func testIndexedReadCatchesUp(t *testing.T, segSize int) {
 			t.Fatal("no segment was opened after the Reindex; the rotation case is not exercised")
 		}
 	}
+	exprs := []string{`ClusterId == -5`, `ClusterId == 1007`, `EnteredCurrentStatus >= 2002 && JobStatus == 2`,
+		`JobStatus == 2`, `EnteredCurrentStatus < 1500 && ClusterId > 1390`}
+	for _, e := range exprs { // before catch-up: the tails are walked, and the answers are the same
+		q, err := vm.Parse(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigsEqual(t, e, collectQuery(t, c, e), scanMatches(t, c, q))
+	}
+	runCatchUpPass(c)
 	for _, tc := range []struct {
 		expr       string
 		maxVisited int

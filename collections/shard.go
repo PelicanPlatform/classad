@@ -20,6 +20,13 @@ type shard struct {
 	segs []*segment     // indexed by segment id (id == index)
 	act  *segment       // current append target
 
+	// cuCands is index catch-up's list of candidate segments, so finding them is not a walk of
+	// every segment on every read (catchUpCandidates). Every store into segs -- appending,
+	// replacing or clearing a slot -- is followed by segsChanged, which drops it; the next
+	// catch-up rebuilds it. Dropped under the write lock (or by Open, before the shard is shared),
+	// rebuilt under the read lock.
+	cuCands atomic.Pointer[catchUpCands]
+
 	// keyEvictWalks counts evictSegKeys walks over a segment's keys, under the write lock. A
 	// sealed segment is walked once per eviction it needs, not once per seal (see
 	// segment.keysEvicted); tests read it to hold that.
@@ -628,6 +635,7 @@ func (sh *shard) writeRecord(seq uint64, next loc, key, ad []byte, codec Codec, 
 			return noLoc, false // allocation failed (sticky writeErr set)
 		}
 		sh.segs = append(sh.segs, seg)
+		sh.segsChanged()
 		sh.act = seg
 		sh.lastAct = seg
 	}

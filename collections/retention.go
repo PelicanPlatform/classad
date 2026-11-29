@@ -356,6 +356,7 @@ func (sh *shard) dropSegmentLocked(idx int, toReap *[]*segment) {
 		*toReap = append(*toReap, seg)
 	}
 	sh.segs[idx] = nil
+	sh.segsChanged()
 }
 
 // sealedBytesLocked is the stored size of every live segment, which is what MaxBytes bounds.

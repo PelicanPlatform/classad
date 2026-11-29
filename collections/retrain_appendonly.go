@@ -49,6 +49,7 @@ func (c *Collection) resealAppendOnly(targetCodec Codec) {
 			// not otherwise mutated, but stay defensive against a concurrent reseal).
 			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src {
 				sh.segs[src.id] = newseg
+				sh.segsChanged()
 				if src.retire() {
 					toReap = append(toReap, src)
 				}
@@ -142,6 +143,7 @@ func (c *Collection) internSealedLocked() {
 			// target -- defensive against a concurrent reseal/rotate.
 			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
 				sh.segs[src.id] = newseg
+				sh.segsChanged()
 				swapped = true
 				if src.retire() {
 					toReap = append(toReap, src)

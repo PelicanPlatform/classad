@@ -296,11 +296,13 @@ func BenchmarkExtendSegIndex(b *testing.B) {
 	}
 }
 
-// BenchmarkCatchUpAfterUpdates is one catchUpIndexes pass -- the time it holds reindexMu, and what
-// it allocates -- after a burst of job updates spread over the 16 shards of a 55k-job store: 300
-// updates is one second of a busy queue's writes, 3000 ten seconds with no indexed read between.
+// BenchmarkCatchUpAfterUpdates is one catch-up pass -- the time it holds reindexMu, and what it
+// allocates -- after a burst of job updates spread over the 16 shards of a 55k-job store: 300
+// updates is one second of a busy queue's writes, 3000 ten seconds of them. The schedule is held
+// so the pass measured is the only one.
 func BenchmarkCatchUpAfterUpdates(b *testing.B) {
 	c, now := openBenchQueue(b, 55000, 2)
+	c.holdCatchUp()
 	c.Reindex()
 	r := rand.New(rand.NewSource(3))
 	for _, burst := range []int{300, 3000} {
@@ -317,7 +319,7 @@ func BenchmarkCatchUpAfterUpdates(b *testing.B) {
 				}
 				n0 := IndexCatchUps()
 				b.StartTimer()
-				c.catchUpIndexes()
+				c.catchUpIndexesOver(indexCatchUpBytes, true)
 				segs += IndexCatchUps() - n0
 			}
 			b.ReportMetric(float64(segs)/float64(b.N), "segments/op")

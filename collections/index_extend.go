@@ -2,6 +2,7 @@ package collections
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -28,27 +29,92 @@ import (
 // sealed segment's zone map rules out still pays the open segment in full, and what that costs
 // depends only on how long ago the last seal happened.
 //
-// So an indexed read first brings the indexes of the segments it is about to walk up to their
-// current end (catchUpIndexes). That costs one decode of each new record -- less than the walk it
-// replaces costs for each one -- and is paid once, by the first read after the writes, rather
-// than by every read until the next Reindex or seal.
+// So the indexes of the segments a read walks are brought up to their current end. That costs one
+// decode of each new record -- less than the walk it replaces costs for each one -- plus a
+// re-summary of the segment's postings, and is paid once rather than by every read until the next
+// Reindex or seal.
+//
+// WHO PAYS IT. It used to be the first indexed read after the writes, inside the request: on a
+// production job-queue mirror that schedd-sync updates continuously, the catch-up was 29ms of a
+// 59ms read. Now it is background work scheduled by the writes themselves (index_catchup_bg.go),
+// run once the collection has been quiet for a short interval, or after a bounded delay on a
+// table that is never quiet. A read extends synchronously only a tail too long to be worth
+// walking (readCatchUpTail): one left by a burst the background has not reached yet, or by a
+// collection whose background work has stopped for shutdown.
 //
 // Only the covered prefix moves. An index covers [0, upto) and the tail is walked (index.go), so
-// a longer prefix is more selective and never a different answer.
+// a longer prefix is more selective and never a different answer -- which is why a read that
+// arrives before the background work, and walks a tail it would have extended, is still correct.
 
-// indexCatchUpBytes is the uncovered tail a segment may carry before an indexed read extends its
-// index. Extending re-summarizes every posting of the segment, a cost that does not shrink with
-// the tail, so a read leaves a short tail to be walked rather than paying it for a few records.
+// indexCatchUpBytes is the uncovered tail a segment may carry before its index is extended at all.
+// Extending re-summarizes every posting of the segment, a cost that does not shrink with the tail,
+// so a short tail is left to be walked rather than paying that for a few records.
 const indexCatchUpBytes = 4 << 10
 
-// indexCatchUps counts segment indexes an indexed read extended (or built) before walking.
-var indexCatchUps atomic.Int64
+// readCatchUpBytes is the uncovered tail above which a read of a MUTABLE table extends a segment's
+// index itself rather than walking the tail and leaving the extension to the background: below it,
+// walking costs the read less than extending would. BenchmarkTailWalkVsExtend measured the
+// break-even on a production-sized queue segment (3,500 jobs, delta records) between 16 KiB and
+// 64 KiB: walking a 16 KiB tail added 0.5ms to a read against a 0.8ms extension, a 64 KiB one
+// 1.6-2.1ms against 1.1ms (Apple M2 Pro, load average 13). Each delta in the tail is rebuilt from its key's version chain, which is what makes the
+// walk dear. The threshold sits at the top of that range because the read's extension also
+// serves every later read, but so would the background's, a few tens of milliseconds later.
+//
+// An append log has no such threshold (readCatchUpTail): its records are whole and its open
+// segment is its only target, and the walk stayed far cheaper than the extension all the way to
+// 4 MiB (0.9-1.1ms against 13ms), so a read never extends one.
+const readCatchUpBytes = 64 << 10
 
-// IndexCatchUps reports how many segment indexes reads have brought up to their segment's end.
+// readCatchUpTail is the uncovered tail above which a read of c extends an index itself.
+func (c *Collection) readCatchUpTail() int {
+	switch {
+	case c.catchUp.readTail > 0:
+		return c.catchUp.readTail
+	case c.appendOnly():
+		return math.MaxInt
+	}
+	return readCatchUpBytes
+}
+
+// indexCatchUps counts segment indexes extended (or built) by any catch-up, read or background;
+// readIndexCatchUps and bgIndexCatchUps split it by who paid.
+var indexCatchUps, readIndexCatchUps, bgIndexCatchUps atomic.Int64
+
+// IndexCatchUps reports how many segment indexes have been brought up to their segment's end,
+// by a read or by background catch-up.
 func IndexCatchUps() int64 { return indexCatchUps.Load() }
 
-// catchUpIndexes extends the index of every segment that is not sealed to an immutable sidecar
-// and has more than indexCatchUpBytes past its index.
+// ReadIndexCatchUps reports how many of IndexCatchUps a read paid for synchronously: a tail longer
+// than the read threshold that the background had not reached. Steadily rising, it says background
+// catch-up is not keeping up with the writes (or has stopped); the read's PhaseIndexCatchUp says
+// what each one cost.
+func ReadIndexCatchUps() int64 { return readIndexCatchUps.Load() }
+
+// BackgroundIndexCatchUps reports how many of IndexCatchUps background catch-up did, off any
+// request's path.
+func BackgroundIndexCatchUps() int64 { return bgIndexCatchUps.Load() }
+
+// catchUpIndexes is the read path's catch-up: it extends, synchronously, the index of every
+// segment whose uncovered tail exceeds readCatchUpTail, and leaves a shorter tail to be walked.
+// A tail between indexCatchUpBytes and that is handed to the background (it was
+// normally scheduled already, by the write that grew it; this covers the cases where it was not,
+// or where the background found reindexMu busy).
+func (c *Collection) catchUpIndexes() {
+	n, left := c.catchUpIndexesOver(c.readCatchUpTail(), false)
+	if n > 0 {
+		readIndexCatchUps.Add(n)
+		c.catchUp.readExtended.Add(n)
+	}
+	if left {
+		c.kickCatchUp()
+	}
+}
+
+// catchUpIndexesOver extends the index of every segment that is not sealed to an immutable
+// sidecar and has more than minTail past its index (minTail is never below indexCatchUpBytes).
+// It returns how many it extended, and whether it left any segment more than indexCatchUpBytes
+// behind: one under minTail, one it found reindexMu busy for, or one a background pass abandoned
+// for shutdown.
 //
 // It keeps current what a Reindex built; it does not stand in for one. A segment indexed under an
 // older configuration is left alone (adding an index is followed by the caller's Reindex, on the
@@ -66,12 +132,17 @@ func IndexCatchUps() int64 { return indexCatchUps.Load() }
 // an immutable sidecar, which is skipped below, and an append log never supersedes a record, so
 // the bytes below the snapshotted write cursor are immutable while the build reads them off-lock.
 //
-// It runs only when no other index build holds reindexMu, so a read never waits behind a Reindex;
-// one that finds it busy walks the tails, exactly as it did before this existed.
-func (c *Collection) catchUpIndexes() {
+// reindexMu is taken per segment, and only with TryLock, so neither a read nor the background
+// ever waits behind a Reindex, and a Reindex (an archive's eager one at a seal runs on the
+// appending goroutine) waits at most for one segment's extension. A segment that finds it busy
+// is walked by reads exactly as it was before this existed.
+//
+// background makes it check, between segments, for StopMaintenance and Close, so a pass in flight
+// does not hold up a shutdown for more than the one extension it is in.
+func (c *Collection) catchUpIndexesOver(minTail int, background bool) (extended int64, left bool) {
 	spec := c.spec.Load()
 	if !spec.any() {
-		return
+		return 0, false
 	}
 	appendOnly := c.appendOnly()
 	type target struct {
@@ -80,72 +151,146 @@ func (c *Collection) catchUpIndexes() {
 		indexed bool // the shard holds an index under spec
 	}
 	var tgts []target
+	var visits int64
+	defer func() { c.catchUp.segVisits.Add(visits) }()
 	for _, sh := range c.shards {
 		sh.mu.RLock()
-		indexed := appendOnly
-		for _, seg := range sh.segs {
-			if seg == nil {
+		// indexed is worked out only for a candidate with no index at all, which is rare (a
+		// write target a rotation opened after the last Reindex): the walk it needs stops at the
+		// first indexed segment, but is still a walk.
+		indexed, known := appendOnly, appendOnly
+		for _, seg := range sh.catchUpCandidates(&visits) {
+			if seg.used == 0 || seg.msidx.Load() != nil || int(seg.id) >= len(sh.segs) || sh.segs[seg.id] != seg {
+				continue // sealed to its sidecar, or no longer in the shard, since the list was built
+			}
+			cur := seg.idx.Load()
+			if cur == nil && !known {
+				indexed, known = sh.indexedUnder(spec), true
+			}
+			if !catchUpDue(cur, seg.used, spec, indexed, indexCatchUpBytes) {
 				continue
 			}
-			if mm := seg.msidx.Load(); mm != nil && mm.specGen == spec.gen {
-				indexed = true
-			} else if si := seg.idx.Load(); si != nil && si.specGen == spec.gen {
-				indexed = true
-			}
-		}
-		for _, seg := range sh.segs {
-			if seg == nil || seg.used == 0 || seg.msidx.Load() != nil {
+			if !catchUpDue(cur, seg.used, spec, indexed, minTail) {
+				left = true // due, but short enough for this caller to walk
 				continue
 			}
-			if catchUpDue(seg.idx.Load(), seg.used, spec, indexed) {
-				seg.pin()
-				tgts = append(tgts, target{seg: seg, used: seg.used, indexed: indexed})
-			}
+			seg.pin()
+			tgts = append(tgts, target{seg: seg, used: seg.used, indexed: indexed})
 		}
 		sh.mu.RUnlock()
 	}
 	if len(tgts) == 0 {
-		return
+		return 0, left
 	}
 	defer func() {
 		for _, t := range tgts {
 			t.seg.unpin()
 		}
 	}()
-	if !c.reindexMu.TryLock() {
-		return
-	}
-	defer c.reindexMu.Unlock()
-	// Re-read under reindexMu: a Reindex that finished while the targets were gathered may have
-	// built these already, and the configuration may have moved under them.
-	spec = c.spec.Load()
-	if !spec.any() {
-		return
-	}
 	for _, t := range tgts {
-		if t.seg.msidx.Load() != nil {
-			continue // sealed to its sidecar meanwhile; that index is final
+		if background && (c.maintStopping() || c.gate.isClosed()) {
+			return extended, true
 		}
-		cur := t.seg.idx.Load()
-		if !catchUpDue(cur, t.used, spec, t.indexed) {
-			continue
+		if !c.reindexMu.TryLock() {
+			return extended, true
 		}
-		t.seg.idx.Store(extendSegIndex(c, t.seg, cur, t.used, spec))
-		indexCatchUps.Add(1)
+		// Re-read under reindexMu: a Reindex that finished while the targets were gathered may
+		// have built this already, and the configuration may have moved under it.
+		spec = c.spec.Load()
+		if spec.any() && t.seg.msidx.Load() == nil { // sealed to its sidecar meanwhile: that index is final
+			if cur := t.seg.idx.Load(); catchUpDue(cur, t.used, spec, t.indexed, indexCatchUpBytes) {
+				t.seg.idx.Store(extendSegIndex(c, t.seg, cur, t.used, spec))
+				indexCatchUps.Add(1)
+				extended++
+			}
+		}
+		c.reindexMu.Unlock()
 	}
+	return extended, left
 }
 
-// catchUpDue reports whether a segment with used bytes and index cur (nil: none) is far enough
-// past cur to be indexed before a read. A segment with no index qualifies only in a shard that is
-// indexed under spec (indexed); one indexed under another configuration never does.
-func catchUpDue(cur *segIndex, used int, spec *indexSpec, indexed bool) bool {
+// catchUpCands is a shard's list of index catch-up candidates: every segment of segs that had no
+// sealed sidecar (msidx) when the list was built, which is all catch-up ever extends.
+type catchUpCands struct {
+	segs []*segment
+}
+
+// catchUpCandidates returns the segments of the shard that may lack a sealed sidecar, so catch-up
+// examines those and not every segment. Caller holds the shard lock (read is enough).
+//
+// It is a superset, never a subset, of what catch-up needs, which is what makes a cache of it
+// safe. A segment gains a sealed sidecar but never loses one (msidx is only ever stored non-nil),
+// so the list's members can only drop out of the set it stands for, and the caller re-checks
+// msidx on each. Anything that ADDS to the set -- a segment appended or put in a slot -- is a
+// store into segs, and every such store is followed by segsChanged, which drops the list so the
+// next call rebuilds it; segs is only stored to under the write lock, so no rebuild under the read
+// lock can straddle one. So do removals: a segment taken out of segs may be retired and unmapped, and
+// must not be pinned from a stale list (the caller also checks it still holds its slot).
+//
+// On an append log the list is the active segment, plus a just-sealed one until its sidecar is
+// written; on a mutable table, the write target plus any rotated segment awaiting Reindex. The
+// rebuild walks every segment, but only once per change to segs -- a rotation, compaction, merge
+// or rewrite -- not once per read.
+//
+// visits, when not nil, is credited with every segment the call examines: the list's length, plus
+// every segment of the shard when it rebuilds.
+func (sh *shard) catchUpCandidates(visits *int64) []*segment {
+	if cc := sh.cuCands.Load(); cc != nil {
+		if visits != nil {
+			*visits += int64(len(cc.segs))
+		}
+		return cc.segs
+	}
+	if visits != nil {
+		*visits += int64(len(sh.segs))
+	}
+	var segs []*segment
+	for _, seg := range sh.segs {
+		if seg != nil && seg.msidx.Load() == nil {
+			segs = append(segs, seg)
+		}
+	}
+	// Two readers may both rebuild under the read lock; both lists are right, since segs cannot
+	// change while either holds it.
+	sh.cuCands.Store(&catchUpCands{segs: segs})
+	return segs
+}
+
+// segsChanged records a store into segs, dropping the catch-up candidate list. Every store must
+// call it: see catchUpCandidates. Caller holds the write lock, or owns the shard (Open, before it
+// is shared). Dropping it at once, rather than at the next read, also keeps a stale list from
+// holding retired segments reachable.
+func (sh *shard) segsChanged() { sh.cuCands.Store(nil) }
+
+// indexedUnder reports whether any segment of the shard carries an index (sealed or not) under
+// spec. Caller holds the shard lock. It stops at the first one, which in an indexed shard is
+// almost always the first segment.
+func (sh *shard) indexedUnder(spec *indexSpec) bool {
+	for _, seg := range sh.segs {
+		if seg == nil {
+			continue
+		}
+		if mm := seg.msidx.Load(); mm != nil && mm.specGen == spec.gen {
+			return true
+		}
+		if si := seg.idx.Load(); si != nil && si.specGen == spec.gen {
+			return true
+		}
+	}
+	return false
+}
+
+// catchUpDue reports whether a segment with used bytes and index cur (nil: none) is more than
+// minTail past cur. A segment with no index qualifies only in a shard that is indexed under spec
+// (indexed); one indexed under another configuration never does.
+func catchUpDue(cur *segIndex, used int, spec *indexSpec, indexed bool, minTail int) bool {
 	switch {
 	case cur == nil:
-		return indexed && used > indexCatchUpBytes
+		return indexed && used > minTail
 	case cur.specGen != spec.gen:
 		return false
 	}
-	return used-int(cur.upto) > indexCatchUpBytes
+	return used-int(cur.upto) > minTail
 }
 
 // extendSegIndex returns seg's index over [0, upto), built from base -- its index over a prefix --

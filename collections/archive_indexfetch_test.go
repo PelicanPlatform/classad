@@ -308,6 +308,10 @@ func TestArchiveIndexedFetchExplain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { a.Close() }()
+	// The plan and its estimates are read off the index state the appends leave: the open
+	// segment indexed over its first record only. Background catch-up would extend it while the
+	// assertions below run, so it is held.
+	a.c.holdCatchUp()
 	fillHistory(t, a, 0, 12000)
 	explain := func(c string) QueryExplain {
 		q, err := vm.Parse(c)
