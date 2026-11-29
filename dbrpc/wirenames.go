@@ -1,8 +1,10 @@
 package dbrpc
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/collections/wire"
 )
@@ -92,6 +94,9 @@ type wireNameEnc struct {
 	// most lookups with one string compare instead of a hash of the name.
 	pred []uint32
 	pos  int
+	// full is set the first time a name is refused for the bound. From then on no new name is
+	// interned, so a row that needs one goes inline at its first new name.
+	full bool
 }
 
 func newWireNameEnc(seed []string) *wireNameEnc {
@@ -133,7 +138,13 @@ func (e *wireNameEnc) lookup(name []byte) (uint32, bool) {
 	if id, ok := e.ids[string(name)]; ok {
 		return id, true
 	}
+	if e.full {
+		return 0, false
+	}
 	if len(e.names)-e.seed >= maxStreamNames || e.nameBytes+len(name) > maxStreamNameBytes {
+		// Sticky: a table this close to its bound would otherwise let every later row intern up
+		// to the gap, be refused, and be rolled back -- paying for names it never keeps.
+		e.full = true
 		return 0, false
 	}
 	s := string(name)
@@ -157,6 +168,13 @@ func (e *wireNameEnc) rollback() {
 // wireTrailerEmpty is the trailer of a frame that introduces no name: its count.
 const wireTrailerEmpty = 4
 
+// What a batch frame spends on one row besides the row's bytes: its length, and on opTopKRows
+// its item kind as well.
+const (
+	wireRowFraming = 4
+	topKRowFraming = 1 + wireRowFraming
+)
+
 // encode rewrites row into the interned form and returns it with the trailer bytes the current
 // frame needs if the row joins it. The returned row aliases scratch and is valid until the next
 // call.
@@ -164,8 +182,10 @@ const wireTrailerEmpty = 4
 // The row is returned as it came, inline, when the transcode declines it, when its names would
 // take the table past its bound, and when it is too big to share a frame of budget and its
 // interned form with its new names is no smaller than inline -- the case in which the interned
-// frame could be refused as too large where the inline one was not.
-func (e *wireNameEnc) encode(row []byte, budget int) ([]byte, int) {
+// frame could be refused as too large where the inline one was not. framing is what the caller's
+// frame spends on a row besides its bytes (wireRowFraming, or topKRowFraming), so "too big to
+// share a frame" is decided against the frame the row will actually be in.
+func (e *wireNameEnc) encode(row []byte, budget, framing int) ([]byte, int) {
 	if e == nil {
 		return row, 0
 	}
@@ -177,7 +197,7 @@ func (e *wireNameEnc) encode(row []byte, budget int) ([]byte, int) {
 	}
 	e.scratch = out
 	added := e.newBytes()
-	if 4+len(out)+wireTrailerEmpty+added > budget && len(out)+added >= len(row) {
+	if framing+len(out)+wireTrailerEmpty+added > budget && len(out)+added >= len(row) {
 		e.rollback()
 		return row, e.trailerBytes()
 	}
@@ -304,4 +324,49 @@ func (d *wireNameDec) row(row []byte) ([]byte, error) {
 	}
 	d.buf = out
 	return out, nil
+}
+
+// RecvStats counts what one request read off the connection: its response frames and their
+// bytes, excluding the transport's own framing. Attach one to a call's context with
+// WithRecvStats; the client fills it as frames arrive, so it is read after the call returns.
+//
+// It is the figure to report as a call's bytes moved. Rows handed to a wire-row stream's caller
+// are re-inlined from the name-table form, so summing their lengths counts the names the wire did
+// not carry. Many streams share one connection, so the count is per request, not per connection.
+//
+// A stream the caller stopped early keeps counting the frames the server had already sent until
+// its terminator arrives, so read it after that if the exact figure matters.
+type RecvStats struct {
+	frames, bytes atomic.Int64
+}
+
+// Frames is the number of response frames counted.
+func (s *RecvStats) Frames() int64 { return s.frames.Load() }
+
+// Bytes is the number of response bytes counted.
+func (s *RecvStats) Bytes() int64 { return s.bytes.Load() }
+
+func (s *RecvStats) add(n int) {
+	if s != nil {
+		s.frames.Add(1)
+		s.bytes.Add(int64(n))
+	}
+}
+
+type recvStatsKey struct{}
+
+// WithRecvStats returns a context under which a dbrpc call counts its response into s. One s per
+// call: two calls sharing it sum into it.
+func WithRecvStats(ctx context.Context, s *RecvStats) context.Context {
+	return context.WithValue(ctx, recvStatsKey{}, s)
+}
+
+func recvStatsFrom(ctx context.Context) *RecvStats {
+	if ctx == nil {
+		return nil
+	}
+	if s, ok := ctx.Value(recvStatsKey{}).(*RecvStats); ok {
+		return s
+	}
+	return nil
 }

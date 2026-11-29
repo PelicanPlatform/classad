@@ -699,7 +699,7 @@ func TestWireNamesNoPerRowAllocations(t *testing.T) {
 	pass := func() {
 		frame = frame[:0]
 		for _, r := range rows {
-			out, _ := enc.encode(r, wireBatchBudget())
+			out, _ := enc.encode(r, wireBatchBudget(), wireRowFraming)
 			frame = putBytes(frame, out)
 			enc.accept()
 		}
@@ -712,7 +712,7 @@ func TestWireNamesNoPerRowAllocations(t *testing.T) {
 
 	interned := make([][]byte, len(rows))
 	for i, r := range rows {
-		out, _ := enc.encode(r, wireBatchBudget())
+		out, _ := enc.encode(r, wireBatchBudget(), wireRowFraming)
 		interned[i] = append([]byte(nil), out...)
 	}
 	dec.names = append(dec.names[:0], enc.names...)
@@ -736,7 +736,7 @@ func BenchmarkWireNamesClient(b *testing.B) {
 	enc := newWireNameEnc(wnProjection)
 	interned := make([][]byte, len(rows))
 	for i, r := range rows {
-		out, _ := enc.encode(r, wireBatchBudget())
+		out, _ := enc.encode(r, wireBatchBudget(), wireRowFraming)
 		enc.accept()
 		interned[i] = append([]byte(nil), out...)
 	}
@@ -785,7 +785,7 @@ func BenchmarkWireNamesServer(b *testing.B) {
 			if len(frame) > 1<<16 {
 				frame = enc.appendTrailer(frame)[:0]
 			}
-			out, _ := enc.encode(rows[i%len(rows)], wireBatchBudget())
+			out, _ := enc.encode(rows[i%len(rows)], wireBatchBudget(), wireRowFraming)
 			frame = putBytes(frame, out)
 			enc.accept()
 		}
@@ -1005,23 +1005,151 @@ func TestWireNamesClientBound(t *testing.T) {
 	}
 }
 
-// BytesReceived is the wire's count, not the re-inlined rows'.
-func TestWireNamesBytesReceived(t *testing.T) {
+// RecvStats counts one call's response, not the connection's: two streams running at once on one
+// client each see their own frames, the two sum to what the connection carried, and the figure is
+// the wire's -- below the bytes of the re-inlined rows the caller is handed.
+func TestWireNamesRecvStatsPerCall(t *testing.T) {
 	f := newWNFixture(t, 1000)
-	before := f.names.BytesReceived()
+	stream := func(st *RecvStats, attrs []string) int {
+		rowBytes := 0
+		ctx := WithRecvStats(context.Background(), st)
+		if err := f.names.QueryRawWireStream(ctx, "history", "true", attrs, 0, false, func(r []byte) bool {
+			rowBytes += len(r)
+			return true
+		}); err != nil {
+			t.Error(err)
+		}
+		return rowBytes
+	}
+	narrow := []string{"ClusterId", "Owner"}
+	var soloWide, soloNarrow RecvStats
+	wideRows := stream(&soloWide, wnProjection)
+	stream(&soloNarrow, narrow)
+	if soloWide.Bytes() >= int64(wideRows) || soloWide.Frames() < 2 {
+		t.Fatalf("one stream: %d bytes in %d frames for %d bytes of rows", soloWide.Bytes(), soloWide.Frames(), wideRows)
+	}
+
 	f.namesRec.reset()
-	rowBytes := 0
-	if err := f.names.QueryRawWireStream(context.Background(), "history", "true", wnProjection, 0, false, func(r []byte) bool {
-		rowBytes += len(r)
-		return true
-	}); err != nil {
+	var wide, nar RecvStats
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); stream(&wide, wnProjection) }()
+	go func() { defer wg.Done(); stream(&nar, narrow) }()
+	wg.Wait()
+	if wide.Bytes() != soloWide.Bytes() || nar.Bytes() != soloNarrow.Bytes() {
+		t.Errorf("concurrent streams counted %d and %d bytes; alone they were %d and %d",
+			wide.Bytes(), nar.Bytes(), soloWide.Bytes(), soloNarrow.Bytes())
+	}
+	if got := wide.Bytes() + nar.Bytes(); got != int64(f.namesRec.inBytes) {
+		t.Errorf("the two calls counted %d bytes, the connection carried %d", got, f.namesRec.inBytes)
+	}
+}
+
+// After the first name refused for the bound the table is full, and a later row that needs a new
+// name goes inline at that name: nothing interned, nothing rolled back, nothing allocated.
+func TestWireNamesFullTableInternsNothing(t *testing.T) {
+	enc := newWireNameEnc(nil)
+	for i := 0; i < maxStreamNames-1; i++ {
+		if _, ok := enc.InternName([]byte(fmt.Sprintf("Fill%d", i))); !ok {
+			t.Fatal("refused under the bound")
+		}
+	}
+	enc.accept()
+	row := func(i int) []byte {
+		ad, err := parser.ParseClassAd(fmt.Sprintf("[ Known = 1; New%d_a = 1; New%d_b = 2 ]", i, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire.EncodeInline(nil, ad)
+	}
+	rows := make([][]byte, 64)
+	for i := range rows {
+		rows[i] = row(i)
+	}
+	// The row that meets the bound: interns one name, is refused at the next, rolls back.
+	if out, _ := enc.encode(rows[0], 1<<16, wireRowFraming); wire.Ad(out).Interned() {
+		t.Fatal("a row past the bound was interned")
+	}
+	enc.accept()
+	if !enc.full || len(enc.names) != maxStreamNames-1 {
+		t.Fatalf("after the refusal: full=%v, %d names", enc.full, len(enc.names))
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		for _, r := range rows[1:] {
+			if out, _ := enc.encode(r, 1<<16, wireRowFraming); wire.Ad(out).Interned() {
+				t.Fatal("a row needing a new name was interned in a full table")
+			}
+			enc.accept()
+		}
+	})
+	if allocs != 0 || len(enc.names) != maxStreamNames-1 {
+		t.Errorf("a full table: %.0f allocations per pass of %d rows, %d names", allocs, len(rows)-1, len(enc.names))
+	}
+}
+
+// The "too big to share a frame" test uses the frame's own per-row cost. A top-K row costs a byte
+// more than a plain batch row, so a row whose interned form fits a plain frame's budget exactly is
+// one byte over in a top-K frame -- and there, being no smaller than inline, it must go inline.
+func TestWireNamesTopKBigRowBoundary(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("[ ")
+	for k := 0; k < 200; k++ {
+		fmt.Fprintf(&b, "LongAttributeNameNumber%04d = %d; ", k, k)
+	}
+	b.WriteString("Z = 1 ]")
+	ad, err := parser.ParseClassAd(b.String())
+	if err != nil {
 		t.Fatal(err)
 	}
-	got := int(f.names.BytesReceived() - before)
-	if got != f.namesRec.inBytes {
-		t.Errorf("BytesReceived moved %d, the connection carried %d", got, f.namesRec.inBytes)
+	row := wire.EncodeInline(nil, ad)
+	probe := newWireNameEnc(nil)
+	out, trailer := probe.encode(row, 1<<30, wireRowFraming)
+	added := trailer - wireTrailerEmpty
+	if len(out)+added < len(row) {
+		t.Fatalf("the fixture's interned row is smaller than inline (%d+%d < %d)", len(out), added, len(row))
 	}
-	if got >= rowBytes {
-		t.Errorf("BytesReceived %d is not below the %d bytes of re-inlined rows", got, rowBytes)
+	budget := wireRowFraming + len(out) + wireTrailerEmpty + added // fits a plain frame exactly
+
+	if got, _ := newWireNameEnc(nil).encode(row, budget, wireRowFraming); !wire.Ad(got).Interned() {
+		t.Error("at exactly the plain budget the row should still be interned")
+	}
+
+	old := WireBatchBudget
+	WireBatchBudget = budget
+	defer func() { WireBatchBudget = old }()
+	if wireBatchBudget() != budget {
+		t.Fatalf("budget %d was clamped to %d", budget, wireBatchBudget())
+	}
+	frames, write := captureFrames()
+	writeTopKRows(1, []db.TopKRowsWireGroup{{Values: []classad.Value{classad.NewIntValue(1)}, Rows: [][]byte{row}}},
+		write, newWireNameEnc(nil))
+	found := false
+	for _, fr := range *frames {
+		_, status, body, ok := respHeader(fr)
+		if !ok || status != stStream {
+			continue
+		}
+		n := int(body.i32())
+		for it := 0; it < n; it++ {
+			switch body.u8() {
+			case topKItemGroup:
+				for nv := int(body.i32()); nv > 0; nv-- {
+					if _, _, vok := readExcValue(body); !vok {
+						t.Fatal("group value did not parse")
+					}
+				}
+			case topKItemRow:
+				found = true
+				if wire.Ad(body.bytesRef()).Interned() {
+					t.Errorf("the top-K row was sent interned, in a %d-byte frame over the %d budget and larger than inline",
+						len(fr)-wireFrameHead, budget)
+				}
+			default:
+				t.Fatal("unknown item")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no frame carried the row")
 	}
 }

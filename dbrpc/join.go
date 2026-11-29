@@ -417,8 +417,8 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		if cancelled(ctx) {
 			return
 		}
-		out, trailer := names.encode(row, budget)
-		if rows > 0 && payloadLen()+4+len(out)+trailer > budget {
+		out, trailer := names.encode(row, budget, wireRowFraming)
+		if rows > 0 && payloadLen()+wireRowFraming+len(out)+trailer > budget {
 			flush()
 		}
 		frame = putBytes(frame, out)
