@@ -20,6 +20,11 @@ type shard struct {
 	segs []*segment     // indexed by segment id (id == index)
 	act  *segment       // current append target
 
+	// keyEvictWalks counts evictSegKeys walks over a segment's keys, under the write lock. A
+	// sealed segment is walked once per eviction it needs, not once per seal (see
+	// segment.keysEvicted); tests read it to hold that.
+	keyEvictWalks int
+
 	// sealSeq counts append-only segment seals (a rollover to a new active segment). An
 	// archive watches it to build the just-sealed segment's sidecar index eagerly, off the
 	// write lock, instead of waiting for the next periodic reindex. Bumped under the write
@@ -963,6 +968,11 @@ func (sh *shard) spliceDeadFromChain(h uint64, deadSet map[uint32]struct{}, hash
 	if head != sh.dir[h] {
 		if head.valid() {
 			sh.dir[h] = head
+			// The head may now be a record in a sealed segment whose keys were evicted; walk
+			// that segment again at the next eviction pass.
+			if s := record(head); s != nil {
+				s.keysEvicted.Store(nil)
+			}
 		} else {
 			delete(sh.dir, h)
 		}
@@ -1012,15 +1022,29 @@ func (sh *shard) dropDirtySegs(deadSet map[uint32]struct{}) {
 // seg (a just-indexed sealed segment): those keys are now reachable through the
 // sealed probe, so dropping them from the directory is the RAM win. Caller holds the
 // write lock. Safe only once seg carries a key index (the probe can find the keys).
+// It records the key index it evicted under in seg.keysEvicted.
 func (sh *shard) evictSegKeys(seg *segment) {
 	ki := seg.keyIdx.Load()
 	if ki == nil {
 		return
 	}
+	sh.keyEvictWalks++
 	for i := uint32(0); i < ki.count; i++ {
 		h := ki.hashAt(i)
 		if l, ok := sh.dir[h]; ok && l.seg == seg.id {
 			delete(sh.dir, h)
+		}
+	}
+	seg.keysEvicted.Store(ki)
+}
+
+// forgetEvictions clears every segment's keysEvicted after the directory was replaced
+// wholesale: the new directory may hold entries in any of them, so the next
+// sealAndEvictShard walks each once. Caller holds the write lock or owns the shard.
+func (sh *shard) forgetEvictions() {
+	for _, seg := range sh.segs {
+		if seg != nil {
+			seg.keysEvicted.Store(nil)
 		}
 	}
 }

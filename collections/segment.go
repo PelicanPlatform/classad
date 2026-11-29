@@ -292,6 +292,14 @@ type segment struct {
 	keyIdx    atomic.Pointer[mmapKeyIndex]
 	onReapKey func() // key-sidecar unmap; run with onReap at reap/close
 
+	// keysEvicted is the key index under which this segment's keys were last evicted from the
+	// shard directory (evictSegKeys), or nil. sealAndEvictShard runs on every seal and skips a
+	// segment already evicted under its current keyIdx: walking every sealed segment's keys each
+	// time made each seal cost O(all sealed keys) under the shard's write lock. Cleared wherever
+	// the directory can regain entries in this segment (shard.forgetEvictions,
+	// spliceDeadFromChain), so the next pass walks it again.
+	keysEvicted atomic.Pointer[mmapKeyIndex]
+
 	// keyIdxMem is a PROVISIONAL key index, built on the Go heap when the segment seals and
 	// consulted only while keyIdx is nil. The durable index is written by a reindex pass, not at
 	// seal time, which left a window after every seal in which the sealed-segment probe had
