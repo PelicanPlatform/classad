@@ -133,6 +133,11 @@ type ColumnScanStats struct {
 	// could not then be materialized. The predicate tiers already treat such a record as not
 	// matching; counting it here keeps that from being a row that quietly went missing.
 	Unreadable int
+
+	// Phases, when non-nil, receives where the scan's wall time went, as ScanStats.Phases does.
+	// Not on any wire. ScanColumns returns its counts by value and never sets this; a caller that
+	// times a column scan carries it beside the counts it gets back.
+	Phases *QueryPhases `json:"-"`
 }
 
 // maxProduceRows caps a batch. A columnar block is already a natural batch and smaller than this;

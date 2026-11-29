@@ -73,6 +73,9 @@ type queryPlan struct {
 // chained scan, the disjunctive index path, the point-in-time scan), and those scans
 // read the constraint's attributes out of every record just the same.
 func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats, redact bool) queryPlan {
+	ph := stats.phases()
+	m := ph.Mark()
+	defer ph.Record(PhasePlan, m)
 	if redact {
 		q = c.keylessQuery(q) // before anything is planned from it: see vm.Query.Hiding
 	}
@@ -104,6 +107,18 @@ func (c *Collection) newQueryPlan(q *vm.Query, proj *projPlan, stats *ScanStats,
 	}
 	return qp
 }
+
+// phases is the plan's phase sink: its stats block's (ScanStats.Phases), nil when the scan is not
+// timed. Read through stats rather than held in a field of its own: the plan is captured by value
+// in the parallel workers' closures, and a field more would push it over the size the compiler
+// captures by value, moving it to the heap on every fan-out, timed or not. The phases belong to the
+// query goroutine alone, and they follow from that too: a worker's plan carries the worker's own
+// stats block (or none), which has no phases.
+//
+// A value receiver, though the plan is large: it inlines to a field load, and a pointer receiver
+// would take the plan's address at every call, which is itself enough to move a plan the workers'
+// closures capture to the heap.
+func (qp queryPlan) phases() *QueryPhases { return qp.stats.phases() }
 
 // prunesCT reports whether qp's probes were computed with CurrentTime folded to the pinned time
 // (vm.Query.ReadsCurrentTime), so they may prune only a window proven free of CurrentTime.
@@ -183,10 +198,18 @@ func (rp readPlan) disjunctive() bool { return rp.groups != nil }
 //
 // A read that will walk index candidates first brings the segment indexes up to date
 // (catchUpIndexes), so it does not walk every record written since the last Reindex.
+//
+// Planning is PhasePlan and the catch-up PhaseIndexCatchUp, recorded as separate intervals so a
+// trace can draw both: the catch-up builds index entries for records written since the last
+// seal, which is work of a different kind and can dwarf the planning itself.
 func (c *Collection) planReadQuery(qp queryPlan) readPlan {
+	m := qp.phases().Mark()
 	rp := c.planReadShape(qp)
+	qp.phases().Record(PhasePlan, m)
 	if rp.disjunctive() || (len(rp.usable) > 0 && !unsatisfiable(rp.usable)) {
+		m = qp.phases().Mark()
 		c.catchUpIndexes()
+		qp.phases().Record(PhaseIndexCatchUp, m)
 	}
 	return rp
 }

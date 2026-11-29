@@ -42,7 +42,7 @@ func TestAggLadderFallsThrough(t *testing.T) {
 		&fakeRung{name: "c", log: &log, rows: ladderRow("42"), ok: true},
 		&fakeRung{name: "d", log: &log, rows: ladderRow("99"), ok: true},
 	}
-	rows, err := runAggLadder(ladder, AggRequest{})
+	rows, err := runAggLadder(ladder, AggRequest{}, nil)
 	if err != nil {
 		t.Fatalf("runAggLadder: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestAggLadderDiscardsDeclinedRows(t *testing.T) {
 		&fakeRung{name: "partial", log: &log, rows: ladderRow("half"), ok: false},
 		&fakeRung{name: "scan", log: &log, rows: ladderRow("whole"), ok: true},
 	}
-	rows, err := runAggLadder(ladder, AggRequest{})
+	rows, err := runAggLadder(ladder, AggRequest{}, nil)
 	if err != nil {
 		t.Fatalf("runAggLadder: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestAggLadderLastMustAnswer(t *testing.T) {
 		&fakeRung{name: "fast", log: &log},
 		&fakeRung{name: "reference", log: &log},
 	}
-	rows, err := runAggLadder(ladder, AggRequest{})
+	rows, err := runAggLadder(ladder, AggRequest{}, nil)
 	if err == nil {
 		t.Fatalf("runAggLadder = %+v, nil; want an error when the last rung declines", rows)
 	}
@@ -110,7 +110,7 @@ func TestAggLadderErrorStopsLadder(t *testing.T) {
 		&fakeRung{name: "broken", log: &log, err: boom},
 		&fakeRung{name: "scan", log: &log, rows: ladderRow("x"), ok: true},
 	}
-	rows, err := runAggLadder(ladder, AggRequest{})
+	rows, err := runAggLadder(ladder, AggRequest{}, nil)
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the rung's own error", err)
 	}

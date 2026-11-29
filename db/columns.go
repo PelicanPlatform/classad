@@ -59,7 +59,7 @@ func (db *DB) QueryColumns(constraint string, attrs []string, redact bool) (iter
 // the slow way, and nothing else in the result says so.
 func (db *DB) QueryColumnsStats(constraint string, attrs []string, redact bool,
 	stats *collections.ColumnScanStats) (iter.Seq[*collections.Batch], error) {
-	q, err := columnConstraint(constraint)
+	q, err := columnConstraintTimed(constraint, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ func (t *ArchiveTable) QueryColumns(constraint string, attrs []string, redact bo
 // QueryColumnsStats is QueryColumns that also fills stats (may be nil). See DB.QueryColumnsStats.
 func (t *ArchiveTable) QueryColumnsStats(constraint string, attrs []string, redact bool,
 	stats *collections.ColumnScanStats) (iter.Seq[*collections.Batch], error) {
-	q, err := columnConstraint(constraint)
+	q, err := columnConstraintTimed(constraint, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -117,9 +117,29 @@ func columnSeq(scan, redacted func(*vm.Query, []string, func(*collections.Batch)
 		if redact {
 			run = redacted
 		}
+		// The producer's own work, net of the consumer it feeds batch by batch (whose encoding and
+		// writes are recorded inside this interval by whoever does them).
+		var ph *collections.QueryPhases
+		if stats != nil {
+			ph = stats.Phases
+		}
+		m := ph.Mark()
 		got, _ := run(q, attrs, yield)
+		ph.Record(collections.PhaseColumnar, m)
 		if stats != nil {
 			*stats = got
+			stats.Phases = ph
 		}
 	}
+}
+
+// columnConstraintTimed is columnConstraint timed as collections.PhaseParse into stats.Phases.
+func columnConstraintTimed(constraint string, stats *collections.ColumnScanStats) (*vm.Query, error) {
+	if stats == nil || stats.Phases == nil {
+		return columnConstraint(constraint)
+	}
+	m := stats.Phases.Mark()
+	q, err := columnConstraint(constraint)
+	stats.Phases.Record(collections.PhaseParse, m)
+	return q, err
 }

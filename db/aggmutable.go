@@ -35,7 +35,7 @@ import (
 // callback rather than a context because every other query entry point here takes none, and the
 // one caller that cares already holds the connection's context.
 func (db *DB) AggregateColsStats(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats, stop func() bool) ([]AggRow, error) {
-	return runAggLadder(db.aggLadder(stats, stop, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs})
+	return runAggLadder(db.aggLadder(stats, stop, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // AggregateColsStatsRedacted is AggregateColsStats for a caller NOT entitled to sealed values: every
@@ -43,7 +43,7 @@ func (db *DB) AggregateColsStats(constraint string, groupCols []GroupCol, aggs [
 // group key, the aggregate and its FILTER alike. A count that a sealed value decided is as much an
 // answer about it as the value itself.
 func (db *DB) AggregateColsStatsRedacted(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats, stop func() bool) ([]AggRow, error) {
-	return runAggLadder(db.aggLadder(stats, stop, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs})
+	return runAggLadder(db.aggLadder(stats, stop, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // aggLadder is the mutable table's ordered list of aggregate strategies, the counterpart of

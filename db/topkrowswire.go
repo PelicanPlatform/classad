@@ -174,6 +174,11 @@ func (t *ArchiveTable) TopKRowsPerGroupWireRedactedStats(constraint string, spec
 }
 
 func topKRowsPerGroupWire(src TopKRowsSource, constraint string, spec TopKRowsSpec, redact bool, stats *collections.ScanStats) ([]TopKRowsWireGroup, error) {
+	// The ranking outside the scan -- setup, and ordering the kept rows at the end -- is
+	// PhaseAggregate; the scan inside records its own phases, and the per-row keep is in its walk.
+	ph := phasesOf(stats)
+	m := ph.Mark()
+	defer ph.Record(collections.PhaseAggregate, m)
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}

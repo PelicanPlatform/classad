@@ -612,6 +612,12 @@ func (a *Archive) ScanRawWire(projection []string, redact bool) iter.Seq[[]byte]
 	return a.c.ScanRawWire(projection, redact)
 }
 
+// ScanRawWireStats is ScanRawWire that also fills stats (may be nil); see
+// Collection.ScanRawWireStats.
+func (a *Archive) ScanRawWireStats(projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
+	return a.c.ScanRawWireStats(projection, redact, stats)
+}
+
 // QueryRawWire yields each record matching q as a self-contained wire-form row, newest first
 // (Collection.QueryRawWire).
 func (a *Archive) QueryRawWire(q *vm.Query, projection []string, redact bool) iter.Seq[[]byte] {
@@ -629,6 +635,12 @@ func (a *Archive) QueryRawWireStats(q *vm.Query, projection []string, redact boo
 // EVALUATES what it receives needs.
 func (a *Archive) ScanRawWireRefs(projection []string, redact bool) iter.Seq[[]byte] {
 	return a.c.ScanRawWireRefs(projection, redact)
+}
+
+// ScanRawWireRefsStats is ScanRawWireRefs that also fills stats (may be nil); see
+// Collection.ScanRawWireRefsStats.
+func (a *Archive) ScanRawWireRefsStats(projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
+	return a.c.ScanRawWireRefsStats(projection, redact, stats)
 }
 
 // QueryRawWireRefs is QueryRawWire with the reference closure of ScanRawWireRefs.

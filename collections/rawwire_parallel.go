@@ -2,6 +2,7 @@ package collections
 
 import (
 	"sync/atomic"
+	"time"
 
 	"github.com/PelicanPlatform/classad/collections/wire"
 )
@@ -44,7 +45,18 @@ const wirePrefixBytes = 3 << 10
 // cipher, with a crypto/rand nonce). Excluding encrypted stores cost them parallel wire scans for a
 // constraint that was never true.
 func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yield func([]byte) bool) bool {
-	tasks, totalBytes, release := c.gatherTasks()
+	return c.runParallelWireScanAs(sel, needed, nil, yield)
+}
+
+// runParallelWireScanAs is runParallelWireScan timed into ph (nil: untimed), as
+// runParallelWireQuery times itself: the snapshot, the waits for workers and the rows handed on,
+// with the workers' own time summed apart.
+func (c *Collection) runParallelWireScanAs(sel *wireSubsetSelector, needed int, ph *QueryPhases, yield func([]byte) bool) bool {
+	var gq queryPlan
+	if ph != nil {
+		gq.stats = &ScanStats{Phases: ph} // timed: its counts are discarded, as the unconstrained scan's always were
+	}
+	tasks, totalBytes, release := c.gatherTasksPruned(gq)
 	W := 0
 	if c.qsem != nil && len(tasks) >= 2 && totalBytes >= c.parallelMinBytes {
 		want := c.queryPar
@@ -74,6 +86,7 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 	// silently and only on the parallel path.
 	seal := c.renderKey(sel.redact)
 
+	workerBusy := workerBusySlots(ph, W)
 	results := make(chan wireRowBatch, W)
 	// Arena free-list: the consumer recycles drained batches back to the workers,
 	// so a steady scan reuses ~2W arenas total instead of allocating one per 64KB
@@ -96,6 +109,7 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 	wg := workerGroup{stop: &stopped}
 	for i := 0; i < W; i++ {
 		wg.Go(func() {
+			wi := i
 			var dbuf []byte
 			// Per-worker, like dbuf and sc: it holds reusable buffers and a resolved-projection
 			// cache, so one shared between workers would both race and corrupt rows.
@@ -123,6 +137,10 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 				if idx >= len(tasks) {
 					flush()
 					return
+				}
+				var t0 time.Time
+				if workerBusy != nil {
+					t0 = phaseClock()
 				}
 				dict := tasks[idx].win.dict()
 				c.forEachVisibleWindowKeyed(tasks[idx].s0, tasks[idx].win, sealedUseFor(sel.redact), func(key, ad []byte, codec Codec) bool {
@@ -199,6 +217,9 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 					}
 					return true
 				})
+				if workerBusy != nil {
+					workerBusy[wi] += phaseClock().Sub(t0) // includes a send blocked on a full results channel
+				}
 			}
 		})
 	}
@@ -211,7 +232,20 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 	// unpins what they read.
 	defer wg.rethrow()
 	defer stopAndDrain(&stopped, results)
-	for b := range results {
+	// Runs after stopAndDrain, so every worker has returned and its busy time is final.
+	defer func() {
+		for _, b := range workerBusy {
+			ph.addWorker(b)
+		}
+	}()
+	for {
+		m := ph.Mark()
+		b, ok := <-results
+		ph.Record(PhaseWorkerWait, m)
+		if !ok {
+			break
+		}
+		m = ph.Mark()
 		stop := false
 		for i := 0; i+1 < len(b.offs); i++ {
 			if !yield(b.buf[b.offs[i]:b.offs[i+1]]) {
@@ -223,6 +257,7 @@ func (c *Collection) runParallelWireScan(sel *wireSubsetSelector, needed int, yi
 		case recycle <- b:
 		default: // free-list full; let the arena be collected
 		}
+		ph.Record(PhaseEmit, m)
 		if stop {
 			stopped.Store(true)
 			for range results {

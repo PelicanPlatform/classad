@@ -92,6 +92,25 @@ type ScanStats struct {
 	// (see AggTier). It is reported, not inferred: TierUnreported means nothing said, which is
 	// what a plain scan path that never tags itself and an older server's response both leave.
 	Tier AggTier
+
+	// Phases, when non-nil, receives where the scan's wall time went (see QueryPhases). It is a
+	// pointer the CALLER sets, apart from the counts above, for three reasons. Whether to time a
+	// scan is a different question from whether to count it: a server counts every query it
+	// aggregates, and times only the ones a trace asked about, so a non-nil *ScanStats cannot be
+	// the switch. The counts are a value type that is copied into logs, exemplars and the dbrpc
+	// trailer, and durations have no place in any of those: they are not on the wire, and they
+	// would make two scans of the same data compare unequal. And a pointer is shared by every
+	// sub-scan handed a copy of the counts -- a view's sealed half, an aggregate's strategies --
+	// so they all time into the one query's phases. Add and mergeWorker leave it alone.
+	Phases *QueryPhases `json:"-"`
+}
+
+// phases is the scan's phase sink, nil when the caller did not ask to be timed. Nil-safe.
+func (s *ScanStats) phases() *QueryPhases {
+	if s == nil {
+		return nil
+	}
+	return s.Phases
 }
 
 // SetTier records which strategy answered. Nil-safe like the counters, so a path can tag itself

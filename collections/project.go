@@ -71,6 +71,8 @@ func (c *Collection) queryProjectAs(q *vm.Query, attrs []string, stats *ScanStat
 			return
 		}
 
+		ph := stats.phases()
+		m := ph.Mark()
 		scratch := make([]classad.Value, len(attrs))
 		rs := &wireScope{ctx: c.evalCtx(redact)} // projection resolver, distinct from the match ws
 		// A CLOSURE PLAN, not a plain one, and the difference is the whole correctness story here.
@@ -140,6 +142,7 @@ func (c *Collection) queryProjectAs(q *vm.Query, attrs []string, stats *ScanStat
 				}
 			}
 		}
+		ph.Record(PhasePlan, m)
 		c.scanQuery(c.newQueryPlan(q, proj, stats, redact), func(w []byte, dict *segDictHandle) bool {
 			rs.dict = dict
 			c.projectInto(rs, w, attrs, scratch)
