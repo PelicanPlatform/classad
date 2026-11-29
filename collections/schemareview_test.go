@@ -730,7 +730,7 @@ func TestBaseSchemaCrashMidRewrite(t *testing.T) {
 	var img string
 	colCommitStallHook = func() {
 		if img == "" {
-			img = liveImage(t, f.c, f.dir)
+			img = liveImageInPass(t, f.c, f.dir) // the rewrite calling this holds maintMu
 		}
 	}
 	f.c.BuildAndEnableSchemaScan(4096, 8)

@@ -91,6 +91,14 @@ func liveImage(t *testing.T, c *Collection, dir string) string {
 	t.Helper()
 	c.maintMu.Lock()
 	defer c.maintMu.Unlock()
+	return liveImageInPass(t, c, dir)
+}
+
+// liveImageInPass is liveImage for a caller already inside a maintenance pass -- a hook a rewrite calls
+// -- which holds maintMu, and so already excludes the seal-time worker. Taking maintMu again there is
+// a self-deadlock.
+func liveImageInPass(t *testing.T, c *Collection, dir string) string {
+	t.Helper()
 	for _, sh := range c.shards {
 		sh.mu.RLock()
 	}
