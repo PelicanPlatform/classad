@@ -49,6 +49,8 @@ type Client struct {
 	// noWireNames keeps wire-row streams in the inline-names form even against a server that
 	// offers the name table (see wirenames.go). Set only by tests, to compare the two forms.
 	noWireNames bool
+	// rxBytes counts the response bytes read off conn; see BytesReceived.
+	rxBytes atomic.Uint64
 
 	// Observer, if set before use, receives a timing breakdown for each completed unary
 	// call. It lets an embedder (e.g. a collector's Prometheus metrics) localize where a
@@ -120,6 +122,15 @@ func OpName(op uint8) string {
 	}
 }
 
+// BytesReceived is the number of response bytes this client has read off its connection: every
+// frame's length, summed, excluding the transport's own framing. It is cumulative and shared by
+// every call on the client, so a caller measuring one call reads it before and after.
+//
+// It is the figure to report as bytes moved. Rows handed to a wire-row stream's caller are
+// re-inlined from the name-table form (see wirenames.go), so summing their lengths counts the
+// names the wire did not carry.
+func (c *Client) BytesReceived() uint64 { return c.rxBytes.Load() }
+
 func (c *Client) readLoop() {
 	for {
 		frame, err := c.conn.ReadMsg()
@@ -127,6 +138,7 @@ func (c *Client) readLoop() {
 			c.failAll(err)
 			return
 		}
+		c.rxBytes.Add(uint64(len(frame)))
 		id, ok := frameReqID(frame)
 		if !ok {
 			continue

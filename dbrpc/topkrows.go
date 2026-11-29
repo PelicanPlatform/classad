@@ -377,7 +377,7 @@ func writeTopKRows(reqID uint64, groups []db.TopKRowsWireGroup, write func([]byt
 		for _, row := range g.Rows {
 			// A group HEADER is never split from its own frame's start, but its rows
 			// may land in later frames -- the client carries the open group across.
-			out, trailer := names.encode(row)
+			out, trailer := names.encode(row, budget)
 			if items > 0 && payloadLen()+5+len(out)+trailer > budget {
 				flush()
 			}

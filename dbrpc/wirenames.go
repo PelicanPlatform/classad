@@ -31,12 +31,23 @@ import (
 //	[nRows i32]{[len u32][row]}[nNames i32]{[len u32][name]}
 //
 // The trailer's names take the next ids in order, and the client reads it before the rows. A
-// row may still arrive in the inline form -- the transcode declines a row it cannot rewrite --
-// and the row's own header says which form it is in, so nothing else marks it.
+// row may still arrive in the inline form, and the row's own header says which form it is in, so
+// nothing else marks it. The server sends a row inline when the transcode declines it, when it
+// would take the table past its bound, and when it travels alone in a frame and its interned form
+// with its new names would be no smaller than inline.
 //
 // The table bytes count against WireBatchBudget: a frame is the same size as before and carries
 // more rows. Names are matched EXACTLY, not case-folded, so a row re-inlined at the client is
 // spelled as the stored ad was.
+//
+// THE TABLE IS BOUNDED ON BOTH ENDS, and the bounds are related. The names a stream adds beyond
+// its projection come from the data -- a job attribute named per process, a projected expression
+// referencing a different attribute in every record -- so the server stops adding names at
+// maxStreamNames or maxStreamNameBytes and sends the rows that would need more inline. The client
+// refuses a stream past maxClientStreamNames or maxClientStreamNameBytes, which are 16 times the
+// server's: a server of this build never comes near them, and they exist only so a broken or
+// hostile peer cannot grow a client's table without limit. A server built with a larger bound
+// must not exceed the client's.
 
 // wireFlagNames asks for the interned row form with the stream's name table. A request flag on
 // every wire-row stream op, and sent only to a server advertising FeatWireNames.
@@ -47,28 +58,100 @@ func (c *Client) wireNamesWanted() bool {
 	return !c.noWireNames && c.SupportsNewer(FeatWireNames)
 }
 
-// maxWireNames bounds a client's per-stream table, so a server cannot make it grow without
-// limit. A real stream names a few hundred attributes.
-const maxWireNames = 1 << 20
+// The server's bound on the names one stream adds beyond its projection.
+const (
+	maxStreamNames     = 1 << 16
+	maxStreamNameBytes = 4 << 20
+)
+
+// The client's bound on the same, 16 times the server's (see above).
+const (
+	maxClientStreamNames     = 16 * maxStreamNames
+	maxClientStreamNameBytes = 16 * maxStreamNameBytes
+)
 
 // wireNameEnc is the server's per-stream state. A nil encoder is the plain stream: rows pass
 // through and no trailer is written, so the batching loops carry one code path.
+//
+// The table is a plain map and slice. It is used by one goroutine for one stream, so it needs no
+// lock, and nothing holds a snapshot of it, so it grows by ordinary append -- and a row's new names
+// are undone by truncation when the row goes out inline after all.
 type wireNameEnc struct {
-	t *wire.InternTable
+	ids   map[string]uint32
+	names []string
+	// names[:seed] are the projection; nameBytes is the size of names[seed:].
+	seed, nameBytes int
 	// Ids below sent are known to the client. Ids in [sent, accepted) belong to rows already in
 	// the current frame and go out in its trailer, which costs pending bytes. Ids at or past
-	// accepted were interned by a row not yet placed in a frame.
+	// accepted were interned by the row being encoded.
 	sent, accepted, pending int
 	scratch                 []byte
+	// pred is the ids of the previous row's names in the order the transcode asked for them, and
+	// pos is how far into the current row it has got. Rows of one stream mostly carry the same
+	// names in the same order, so checking the name at the same position of the last row answers
+	// most lookups with one string compare instead of a hash of the name.
+	pred []uint32
+	pos  int
 }
 
 func newWireNameEnc(seed []string) *wireNameEnc {
-	t := wire.NewInternTableExact()
+	e := &wireNameEnc{ids: make(map[string]uint32, len(seed)+64), scratch: make([]byte, 0, 4096)}
 	for _, a := range seed {
-		t.Intern(a)
+		if _, dup := e.ids[a]; !dup {
+			e.ids[a] = uint32(len(e.names))
+			e.names = append(e.names, a)
+		}
 	}
-	n := t.Len()
-	return &wireNameEnc{t: t, sent: n, accepted: n, scratch: make([]byte, 0, 4096)}
+	e.seed = len(e.names)
+	e.sent, e.accepted = e.seed, e.seed
+	return e
+}
+
+// InternName is the transcode's id source (wire.NameInterner). It refuses a new name that would
+// take the stream past its bound, which refuses the row.
+func (e *wireNameEnc) InternName(name []byte) (uint32, bool) {
+	if e.pos < len(e.pred) {
+		if id := e.pred[e.pos]; int(id) < len(e.names) && e.names[id] == string(name) {
+			e.pos++
+			return id, true
+		}
+	}
+	id, ok := e.lookup(name)
+	if ok {
+		if e.pos < len(e.pred) {
+			e.pred[e.pos] = id
+		} else {
+			e.pred = append(e.pred, id)
+		}
+		e.pos++
+	}
+	return id, ok
+}
+
+// lookup is InternName without the prediction.
+func (e *wireNameEnc) lookup(name []byte) (uint32, bool) {
+	if id, ok := e.ids[string(name)]; ok {
+		return id, true
+	}
+	if len(e.names)-e.seed >= maxStreamNames || e.nameBytes+len(name) > maxStreamNameBytes {
+		return 0, false
+	}
+	s := string(name)
+	id := uint32(len(e.names))
+	e.ids[s] = id
+	e.names = append(e.names, s)
+	e.nameBytes += len(s)
+	return id, true
+}
+
+// rollback forgets the names the row being encoded added.
+func (e *wireNameEnc) rollback() {
+	for i := e.accepted; i < len(e.names); i++ {
+		delete(e.ids, e.names[i])
+		e.nameBytes -= len(e.names[i])
+		e.names[i] = ""
+	}
+	e.names = e.names[:e.accepted]
 }
 
 // wireTrailerEmpty is the trailer of a frame that introduces no name: its count.
@@ -76,27 +159,35 @@ const wireTrailerEmpty = 4
 
 // encode rewrites row into the interned form and returns it with the trailer bytes the current
 // frame needs if the row joins it. The returned row aliases scratch and is valid until the next
-// call. A row the transcode declines is returned as it came, inline.
-func (e *wireNameEnc) encode(row []byte) ([]byte, int) {
+// call.
+//
+// The row is returned as it came, inline, when the transcode declines it, when its names would
+// take the table past its bound, and when it is too big to share a frame of budget and its
+// interned form with its new names is no smaller than inline -- the case in which the interned
+// frame could be refused as too large where the inline one was not.
+func (e *wireNameEnc) encode(row []byte, budget int) ([]byte, int) {
 	if e == nil {
 		return row, 0
 	}
-	out, ok := wire.AppendInternedFromInline(e.scratch[:0], row, e.t, nil)
-	if ok {
-		e.scratch = out
-	} else {
-		// Names the transcode interned before it declined still hold ids, and the client's
-		// table has to stay in step: they go out with this row's frame like any other.
-		out = row
+	e.pos = 0
+	out, ok := wire.AppendInternedFromInlineWith(e.scratch[:0], row, e)
+	if !ok {
+		e.rollback()
+		return row, e.trailerBytes()
 	}
-	return out, wireTrailerEmpty + e.pending + e.newBytes()
+	e.scratch = out
+	added := e.newBytes()
+	if 4+len(out)+wireTrailerEmpty+added > budget && len(out)+added >= len(row) {
+		e.rollback()
+		return row, e.trailerBytes()
+	}
+	return out, e.trailerBytes() + added
 }
 
-// newBytes is the trailer cost of the ids the last encoded row interned.
+// newBytes is the trailer cost of the names the row being encoded added.
 func (e *wireNameEnc) newBytes() int {
 	n := 0
-	for id := e.accepted; id < e.t.Len(); id++ {
-		name, _ := e.t.Name(uint32(id))
+	for _, name := range e.names[e.accepted:] {
 		n += 4 + len(name)
 	}
 	return n
@@ -117,7 +208,7 @@ func (e *wireNameEnc) accept() {
 		return
 	}
 	e.pending += e.newBytes()
-	e.accepted = e.t.Len()
+	e.accepted = len(e.names)
 }
 
 // appendTrailer writes the current frame's names and marks them sent.
@@ -126,24 +217,25 @@ func (e *wireNameEnc) appendTrailer(frame []byte) []byte {
 		return frame
 	}
 	frame = putI32(frame, int32(e.accepted-e.sent))
-	for id := e.sent; id < e.accepted; id++ {
-		name, _ := e.t.Name(uint32(id))
+	for _, name := range e.names[e.sent:e.accepted] {
 		frame = putStr(frame, name)
 	}
 	e.sent, e.pending = e.accepted, 0
 	return frame
 }
 
-// errWireNames reports a names stream the client cannot read: a trailer that does not parse, or
-// a row naming an id the stream never sent.
+// errWireNames reports a names stream the client cannot read: a trailer that does not parse, a
+// table past the client's bound, or a row naming an id the stream never sent.
 var errWireNames = errors.New("dbrpc: malformed wire-row name table")
 
 // wireNameDec is the client's per-stream state: the table, and a buffer the re-inlined row is
 // built in. A nil decoder is the plain stream.
 type wireNameDec struct {
-	names   []string
-	buf     []byte
-	resolve func(uint32) (string, bool)
+	names []string
+	// names[:seed] are the projection; nameBytes is the size of names[seed:].
+	seed, nameBytes int
+	buf             []byte
+	resolve         func(uint32) (string, bool)
 }
 
 // newWireNameDec seeds the table as the server's encoder does: the projection in order, exact
@@ -158,6 +250,7 @@ func newWireNameDec(seed []string) *wireNameDec {
 		seen[a] = struct{}{}
 		d.names = append(d.names, a)
 	}
+	d.seed = len(d.names)
 	d.resolve = func(id uint32) (string, bool) {
 		if int(id) >= len(d.names) {
 			return "", false
@@ -184,13 +277,15 @@ func (d *wireNameDec) frameRows(body *reader, n int) (*reader, error) {
 // readNames appends a trailer's names to the table.
 func (d *wireNameDec) readNames(body *reader) error {
 	k := int(body.i32())
-	if body.err != nil || k < 0 || k > len(body.b)/4 || len(d.names)+k > maxWireNames {
+	if body.err != nil || k < 0 || k > len(body.b)/4 || len(d.names)-d.seed+k > maxClientStreamNames {
 		return errWireNames
 	}
 	for i := 0; i < k; i++ {
-		d.names = append(d.names, body.str())
+		name := body.str()
+		d.nameBytes += len(name)
+		d.names = append(d.names, name)
 	}
-	if body.err != nil {
+	if body.err != nil || d.nameBytes > maxClientStreamNameBytes {
 		return errWireNames
 	}
 	return nil

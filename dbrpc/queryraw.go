@@ -826,7 +826,7 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 		if cancelled(ctx) {
 			return
 		}
-		out, trailer := names.encode(row)
+		out, trailer := names.encode(row, budget)
 		if rows > 0 && payloadLen()+4+len(out)+trailer > budget {
 			flush()
 		}

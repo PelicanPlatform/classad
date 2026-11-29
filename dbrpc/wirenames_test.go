@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -698,7 +699,7 @@ func TestWireNamesNoPerRowAllocations(t *testing.T) {
 	pass := func() {
 		frame = frame[:0]
 		for _, r := range rows {
-			out, _ := enc.encode(r)
+			out, _ := enc.encode(r, wireBatchBudget())
 			frame = putBytes(frame, out)
 			enc.accept()
 		}
@@ -711,10 +712,10 @@ func TestWireNamesNoPerRowAllocations(t *testing.T) {
 
 	interned := make([][]byte, len(rows))
 	for i, r := range rows {
-		out, _ := enc.encode(r)
+		out, _ := enc.encode(r, wireBatchBudget())
 		interned[i] = append([]byte(nil), out...)
 	}
-	dec.names = append(dec.names[:0], enc.t.Names()...)
+	dec.names = append(dec.names[:0], enc.names...)
 	if a := testing.AllocsPerRun(5, func() {
 		for _, r := range interned {
 			if _, err := dec.row(r); err != nil {
@@ -735,12 +736,12 @@ func BenchmarkWireNamesClient(b *testing.B) {
 	enc := newWireNameEnc(wnProjection)
 	interned := make([][]byte, len(rows))
 	for i, r := range rows {
-		out, _ := enc.encode(r)
+		out, _ := enc.encode(r, wireBatchBudget())
 		enc.accept()
 		interned[i] = append([]byte(nil), out...)
 	}
 	dec := newWireNameDec(wnProjection)
-	dec.names = append(dec.names[:0], enc.t.Names()...)
+	dec.names = append(dec.names[:0], enc.names...)
 	run := func(name string, fn func(i int) error) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -784,7 +785,7 @@ func BenchmarkWireNamesServer(b *testing.B) {
 			if len(frame) > 1<<16 {
 				frame = enc.appendTrailer(frame)[:0]
 			}
-			out, _ := enc.encode(rows[i%len(rows)])
+			out, _ := enc.encode(rows[i%len(rows)], wireBatchBudget())
 			frame = putBytes(frame, out)
 			enc.accept()
 		}
@@ -813,5 +814,214 @@ func TestWireNamesTopKGroupHeaderSpillCountsTheTrailer(t *testing.T) {
 	writeTopKRows(1, groups, write, newWireNameEnc(nil))
 	if got := batchedFrames(t, *frames, wireBatchBudget()); got != 4*len(groups) {
 		t.Fatalf("%d items in the frames, want %d", got, 4*len(groups))
+	}
+}
+
+// wnTableFixture is a server over one table, with a names client and a plain one.
+func wnTableFixture(tb testing.TB, fill func(tx *db.Txn)) *wnFixture {
+	tb.Helper()
+	cat, err := db.OpenCatalog(tb.TempDir())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	d, err := cat.CreateTable("t")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tx := d.Begin()
+	fill(tx)
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	f := &wnFixture{cat: cat, s: NewServerCatalog(cat)}
+	f.names, f.namesRec = f.client(tb, f.s.SessionAttrs())
+	f.plain, f.plainR = f.client(tb, f.s.SessionAttrs())
+	f.plain.noWireNames = true
+	tb.Cleanup(func() { f.names.Close(); f.plain.Close(); f.s.Close(); cat.Close() })
+	return f
+}
+
+// wnWholeStream reads table t whole through c, rendering every row, and reports what it allocated.
+func wnWholeStream(tb testing.TB, c *Client) ([]string, uint64) {
+	tb.Helper()
+	var out []string
+	runtime.GC()
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	err := c.QueryRawWireStream(context.Background(), "t", "true", nil, 0, false, func(row []byte) bool {
+		out = append(out, renderRow(tb, row))
+		return true
+	})
+	runtime.ReadMemStats(&m1)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sort.Strings(out)
+	return out, m1.TotalAlloc - m0.TotalAlloc
+}
+
+// TestWireNamesTableIsBounded: names the DATA chooses -- an attribute named per row -- must not
+// grow the server's table without limit. Past the bound the rows that need a new name go out
+// inline, the names they interned before the refusal are undone, and the decoded stream is the
+// inline stream's. Both the count bound and the byte bound
+// are reached, by short names and by long ones.
+func TestWireNamesTableIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rows, pad int
+		capped    func(names, bytes int) bool
+	}{
+		// Three names a row, so the bound falls part way through a row, whose first names
+		// were interned before its last was refused.
+		{"count", maxStreamNames/3 + 4000, 0, func(n, _ int) bool { return n > maxStreamNames-3 }},
+		{"bytes", maxStreamNameBytes/(3*390) + 2000, 380, func(_, b int) bool { return b > maxStreamNameBytes-4096 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pad := strings.Repeat("p", tc.pad)
+			f := wnTableFixture(t, func(tx *db.Txn) {
+				for i := 0; i < tc.rows; i++ {
+					tx.NewClassAdOld(fmt.Sprint(i), fmt.Sprintf("Seq = %d\nCommon = \"x\"\nU%[2]s_%[1]d_a = 1\nU%[2]s_%[1]d_b = 2\nU%[2]s_%[1]d_c = 3", i, pad))
+				}
+			})
+			want, plainAlloc := wnWholeStream(t, f.plain)
+			f.namesRec.keep = true
+			got, namesAlloc := wnWholeStream(t, f.names)
+			if !slices.Equal(got, want) {
+				t.Fatal("past the bound the names stream decodes differently from the inline one")
+			}
+			sent, sentBytes, inline := 0, 0, 0
+			sentNames, inlineNames := map[string]bool{}, map[string]bool{}
+			for _, fr := range f.namesRec.in {
+				_, status, body, ok := respHeader(fr)
+				if !ok || status != stStream {
+					continue
+				}
+				n := int(body.i32())
+				for i := 0; i < n; i++ {
+					row := body.bytesRef()
+					if wire.Ad(row).Interned() {
+						continue
+					}
+					inline++
+					ad, err := wire.DecodeInline(row)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, a := range ad.Attributes {
+						inlineNames[a.Name] = true
+					}
+				}
+				k := int(body.i32())
+				for i := 0; i < k; i++ {
+					name := body.str()
+					sent++
+					sentBytes += len(name)
+					sentNames[name] = true
+				}
+			}
+			// Each row's U names are its own, so one sent for a row that went inline was interned
+			// for a row that did not use it, and should have been undone.
+			for name := range sentNames {
+				if strings.HasPrefix(name, "U") && inlineNames[name] {
+					t.Fatalf("%s was sent, but the only row carrying it went inline", name)
+				}
+			}
+			if sent > maxStreamNames || sentBytes > maxStreamNameBytes {
+				t.Errorf("the stream sent %d names, %d bytes; the bound is %d, %d", sent, sentBytes, maxStreamNames, maxStreamNameBytes)
+			}
+			if !tc.capped(sent, sentBytes) || inline == 0 {
+				t.Errorf("the fixture did not reach the bound: %d names, %d bytes, %d inline rows", sent, sentBytes, inline)
+			}
+			// Memory follows the data, not its square: 23 GB for 20k rows before the bound.
+			if namesAlloc > 4*plainAlloc+(64<<20) {
+				t.Errorf("names stream allocated %d MB, inline %d MB", namesAlloc>>20, plainAlloc>>20)
+			}
+			t.Logf("%d rows: %d names (%d B) sent, %d rows inline; allocated names %d MB, inline %d MB",
+				tc.rows, sent, sentBytes, inline, namesAlloc>>20, plainAlloc>>20)
+		})
+	}
+}
+
+// TestWireNamesBigRowGoesInline: a row too big to share a frame, whose names are all new, would be
+// LARGER interned -- each first-seen name costs more in a trailer than inline -- and so could be
+// refused as too large where the inline row was not. It goes inline, and its names are not kept.
+func TestWireNamesBigRowGoesInline(t *testing.T) {
+	val := strings.Repeat("v", 440)
+	f := wnTableFixture(t, func(tx *db.Txn) {
+		var b strings.Builder
+		for k := 0; k < 2200; k++ {
+			fmt.Fprintf(&b, "A%05d = \"%s\"\n", k, val)
+		}
+		tx.NewClassAdOld("big", b.String())
+		for i := 0; i < 50; i++ {
+			tx.NewClassAdOld(fmt.Sprint(i), fmt.Sprintf("Seq = %d\nA00001 = 1", i))
+		}
+	})
+	want, _ := wnWholeStream(t, f.plain)
+	f.namesRec.keep = true
+	got, _ := wnWholeStream(t, f.names)
+	if !slices.Equal(got, want) {
+		t.Fatal("rows differ")
+	}
+	if f.namesRec.maxInFrame > f.plainR.maxInFrame+wireTrailerEmpty {
+		t.Errorf("largest names frame %d bytes, largest inline frame %d", f.namesRec.maxInFrame, f.plainR.maxInFrame)
+	}
+	for _, fr := range wnStreamFrames(t, f.namesRec, true) {
+		if len(fr.names) > 10 {
+			t.Errorf("a frame sent %d names: the big row's names were kept after it went inline", len(fr.names))
+		}
+	}
+}
+
+// The client's bound is the server's times 16: a server of this build never meets it, and a
+// stream past it is refused rather than grown.
+func TestWireNamesClientBound(t *testing.T) {
+	if maxClientStreamNames <= maxStreamNames || maxClientStreamNameBytes <= maxStreamNameBytes {
+		t.Fatal("the client's bound must exceed the server's")
+	}
+	trailer := func(k int, name string) *reader {
+		b := putI32(nil, int32(k))
+		for i := 0; i < k; i++ {
+			b = putStr(b, name)
+		}
+		return &reader{b: b}
+	}
+	d := newWireNameDec([]string{"A", "B"})
+	if err := d.readNames(trailer(maxStreamNames, "n")); err != nil {
+		t.Fatalf("a trailer the server may send was refused: %v", err)
+	}
+	if err := d.readNames(trailer(maxClientStreamNames, "n")); err == nil {
+		t.Error("a table past the client's name bound was accepted")
+	}
+	d = newWireNameDec(nil)
+	long := strings.Repeat("x", 1<<20)
+	for i := 0; i < 16*4; i++ {
+		if err := d.readNames(trailer(1, long)); err != nil {
+			t.Fatalf("refused at %d MB, under the client's byte bound: %v", i, err)
+		}
+	}
+	if err := d.readNames(trailer(1, long)); err == nil {
+		t.Error("a table past the client's byte bound was accepted")
+	}
+}
+
+// BytesReceived is the wire's count, not the re-inlined rows'.
+func TestWireNamesBytesReceived(t *testing.T) {
+	f := newWNFixture(t, 1000)
+	before := f.names.BytesReceived()
+	f.namesRec.reset()
+	rowBytes := 0
+	if err := f.names.QueryRawWireStream(context.Background(), "history", "true", wnProjection, 0, false, func(r []byte) bool {
+		rowBytes += len(r)
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := int(f.names.BytesReceived() - before)
+	if got != f.namesRec.inBytes {
+		t.Errorf("BytesReceived moved %d, the connection carried %d", got, f.namesRec.inBytes)
+	}
+	if got >= rowBytes {
+		t.Errorf("BytesReceived %d is not below the %d bytes of re-inlined rows", got, rowBytes)
 	}
 }
