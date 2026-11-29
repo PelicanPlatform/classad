@@ -183,6 +183,7 @@ func TestWidenedSealPolicyEmittingReads(t *testing.T) {
 			t.Run(lay.name+"/"+mode.name, func(t *testing.T) {
 				t.Parallel()
 				c := openWidenedLayout(t, lay, mode.early)
+				quiesceColSeal(c)
 				ctr := &countingSealer{inner: c.sealer}
 				c.sealer = ctr
 				noPlain := func(read string, b []byte) {

@@ -27,6 +27,7 @@ func TestSealedUseDifferential(t *testing.T) {
 	for _, lay := range sealedLayouts {
 		t.Run(lay.name, func(t *testing.T) {
 			c := openSealedLayout(t, lay)
+			quiesceColSeal(c)
 			ctr := &countingSealer{inner: c.sealer}
 			c.sealer = ctr
 			deltas, records := 0, 0

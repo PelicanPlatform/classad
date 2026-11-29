@@ -122,6 +122,18 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		return abort()
 	}
 
+	// A source that has already left the shard is not ours to replace. Under maintMu, which every
+	// caller holds, only a Truncate (which takes no maintMu) or a teardown removes one, and either
+	// way the output must not be published. Checked here, before the marker exists, so the common
+	// case leaves nothing on disk; checked again under the swap lock below for a removal that lands
+	// in between.
+	sh.mu.RLock()
+	moved := int(srcs[0].id) >= len(sh.segs) || sh.segs[srcs[0].id] != srcs[0]
+	sh.mu.RUnlock()
+	if moved {
+		return abort()
+	}
+
 	// Record the intent before removing anything, so a crash from here on is finishable.
 	//
 	// An in-memory shard skips this whole protocol, and not as a shortcut: the marker, the staged
@@ -154,7 +166,17 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	// through the pin/reap path, so retiring the sources here is safe even mid-scan.
 	sh.mu.Lock()
 	if int(srcs[0].id) >= len(sh.segs) || sh.segs[srcs[0].id] != srcs[0] {
-		sh.mu.Unlock() // slot moved under us; leave the marker for recovery to finish
+		// The source left the shard while the output was being staged (see the check above).
+		// This used to leave the marker "for recovery to finish" -- and recovery did: it kept the
+		// renamed output, under a file name of its own, so a Truncate that landed mid-rewrite had
+		// the rewritten segment's records come back at the next open. Discard instead: the file
+		// first, then the marker, so a crash between the two finds a marker with neither target
+		// nor staged file and drops it without touching anything (finishPendingMerges).
+		sh.mu.Unlock()
+		abort() // unlinks out.path, which is the renamed output now
+		if marker != "" {
+			_ = os.Remove(marker)
+		}
 		return false
 	}
 	if reconcile != nil {

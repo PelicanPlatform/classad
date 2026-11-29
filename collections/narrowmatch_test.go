@@ -138,6 +138,12 @@ func buildNarrowFixture(t *testing.T, f nmFixture) *Collection {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
+	// The fixture is the state between maintenance passes: segments columnarized under one schema,
+	// segments under a second, and segments sealed since that carry only a sidecar block. Seal-time
+	// columnarization would convert every segment the moment it seals, under whichever schema was
+	// committed then, and leave no sidecar-only segment; that state still arises (a legacy backlog, a
+	// refused rewrite), so the worker is off here to build it.
+	c.colSealMode.Store(int32(colSealOff))
 	put := func(i, phase int) {
 		if err := c.Put([]byte(fmt.Sprintf("%05d.0", i)), narrowTestAd(t, i, phase)); err != nil {
 			t.Fatal(err)

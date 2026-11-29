@@ -325,6 +325,7 @@ func TestWatchKeylessHoldsNoKey(t *testing.T) {
 			for _, redact := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/coalesce=%v/redact=%v", lay.name, coalesce, redact), func(t *testing.T) {
 					c := kwOpen(t, kwSealed, coalesce)
+					quiesceColSeal(c)
 					ctr := &countingSealer{inner: c.sealer}
 					c.sealer = ctr
 					layout := func(c *Collection) {

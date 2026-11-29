@@ -424,6 +424,7 @@ func TestQueryParallelEncrypted(t *testing.T) {
 	}
 	// Not leaking is not the same as never holding: assert the key is never USED, so the
 	// protection is a withheld key rather than a filter on the way out.
+	quiesceColSeal(c)
 	ctr := &countingSealer{inner: c.sealer}
 	c.sealer = ctr
 	for range c.QueryRedacted(mustParseQ(t, q)) {

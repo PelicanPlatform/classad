@@ -389,7 +389,9 @@ func (c *Collection) coverSealedSegments(s *adSchema, hot []int) {
 	for _, sh := range c.shards {
 		// PINNED: transcoding reads the segment's bytes off the shard lock, and a concurrent
 		// Compact/merge/rotation would otherwise munmap them mid-read. The pin defers the reap.
-		segs := sh.pinSealed(func(seg *segment) bool { return seg.colblk.Load() == nil })
+		// A segment queued for the seal-time rewrite is skipped for the same reason a columnarized
+		// one is: its columns are about to live inside it (colseal.go).
+		segs := sh.pinSealed(func(seg *segment) bool { return seg.colblk.Load() == nil && !seg.colPending.Load() })
 		// Unpin each segment as soon as its block is built, rather than holding every pin until this
 		// returns: a pin DEFERS a concurrent compaction's reap, and a whole-archive transcode takes
 		// long enough that holding them all would keep every replaced segment's file on disk for the
@@ -582,6 +584,12 @@ func (c *Collection) colBlobForSeg(seg *segment) []byte {
 	if colNativeBlobRedundant(seg) {
 		// The segment carries the authoritative copy; a sidecar copy would be the duplication
 		// this format exists to remove.
+		return nil
+	}
+	if seg.colPending.Load() {
+		// About to carry it: the seal-time worker is rewriting this segment into columnar form
+		// (colseal.go). Building the block here would compress and write it only for the rewrite
+		// to strand it. If the rewrite is refused, the worker builds the block itself.
 		return nil
 	}
 	st := c.schemaScan.Load()

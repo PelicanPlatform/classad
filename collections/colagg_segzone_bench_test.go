@@ -79,6 +79,10 @@ func newSchemaLagArchive(tb testing.TB, nOld, nNew int, poison bool) (*schemaLag
 	if err != nil {
 		tb.Fatal(err)
 	}
+	// The segments sealed between the two schemas are to be columnarized under the SECOND, as the
+	// maintenance pass after an adoption does; the seal-time worker would convert them under the first
+	// as they seal. Off, so the fixture holds the lagging shape it describes below.
+	a.c.colSealMode.Store(int32(colSealOff))
 	f.append(tb, a, 0, f.old)
 	if !a.BuildAndEnableSchemaScan(1<<16, 8) {
 		tb.Fatal("schema scan did not enable")

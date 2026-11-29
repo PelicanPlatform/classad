@@ -144,6 +144,7 @@ func (c *Collection) internSealedLocked() {
 			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
 				sh.segs[src.id] = newseg
 				sh.segsChanged()
+				sh.replaceQueuedSealLocked(src, newseg) // columnarize the interned copy at seal (colseal.go)
 				swapped = true
 				if src.retire() {
 					toReap = append(toReap, src)

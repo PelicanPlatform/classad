@@ -1906,6 +1906,14 @@ func (c *Collection) Discard() error {
 // persistence step (see Discard). It runs at most once per collection, either from
 // Close/Discard directly or, for a deferred Discard, from the last reader on its way out.
 func (c *Collection) teardown(discard bool) error {
+	// The seal-time columnarizing worker reads sealed segments off the shard lock and commits its
+	// rewrite into them, so it stops (finishing the segment in hand) before anything is flushed or
+	// unmapped. What it had queued keeps its row form; the backlog pass converts it after reopen.
+	//
+	// Unlike the catch-up job (stopCatchUp, which Close and Discard call BEFORE the teardown), it is
+	// safe to wait for here: a deferred Discard's teardown runs on the last reader's goroutine, and
+	// the worker never enters the close gate, so it is never that goroutine.
+	c.stopColSeal()
 	var firstErr error
 	// watchSeqs is each shard's commitSeq for the watch-epoch marker; watchClean is cleared by
 	// anything that leaves doubt about what reached disk (see watchepoch.go).
@@ -1987,6 +1995,7 @@ func (c *Collection) teardown(discard bool) error {
 		sh.segsChanged()
 		sh.act = nil
 		sh.pendingSeal = nil
+		sh.colSealQ = nil
 		sh.count = 0
 		sh.sysCount = 0
 		sh.mu.Unlock()

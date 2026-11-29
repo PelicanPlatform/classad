@@ -369,6 +369,10 @@ func (a *Archive) afterAppend() {
 			sealed = true
 			if a.c.internAtSeal {
 				a.c.InternSealed()
+				// Columnarized after interning, not before: InternSealed reseals any segment
+				// without a dictionary, and would turn a columnarized inline segment back into
+				// row form. The commit's own hook defers to this one (columnarizeAtSeal).
+				a.c.columnarizeAtSealNow()
 			}
 			if a.c.hasSegmentIndexes() {
 				a.c.Reindex()

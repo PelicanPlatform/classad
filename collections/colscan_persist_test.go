@@ -129,6 +129,12 @@ func TestSchemaScanReloadCorruptSection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The test corrupts a SIDECAR columnar section, which only a segment that is not
+		// columnarized carries. Seal-time columnarization would convert every segment sealed after
+		// the enable, and whether any is left with a sidecar block at Close depended on how far the
+		// worker had got; off, the post-enable segments seal row-form with sidecar blocks, as the
+		// segments of a legacy backlog or a refused rewrite still do.
+		c.colSealMode.Store(int32(colSealOff))
 		return c
 	}
 	c := open()

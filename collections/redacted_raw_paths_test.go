@@ -242,6 +242,7 @@ func TestRedactedRawReadsNeverEmitPlaintext(t *testing.T) {
 		t.Run(shape.name, func(t *testing.T) {
 			t.Parallel()
 			c := redactRawFixture(t, shape)
+			quiesceColSeal(c)
 			ctr := &countingSealer{inner: c.sealer}
 			c.sealer = ctr
 			for _, rd := range redactRawReads(t) {
