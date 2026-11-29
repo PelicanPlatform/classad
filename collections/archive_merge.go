@@ -162,6 +162,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	}
 	out.id = srcs[0].id
 	sh.segs[srcs[0].id] = out
+	sh.segsChanged()
 	if postSwap != nil {
 		postSwap()
 	}
@@ -169,6 +170,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	for i, s := range srcs {
 		if i > 0 {
 			sh.segs[s.id] = nil
+			sh.segsChanged()
 		}
 		if s.retire() {
 			toReap = append(toReap, s)

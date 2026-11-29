@@ -295,6 +295,7 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 				toReap = append(toReap, seg)
 			}
 			sh.segs[i] = nil
+			sh.segsChanged()
 		}
 	}
 	sh.dropDirtySegs(deadSet)
@@ -1264,6 +1265,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 	}
 
 	sh.segs = append(sh.segs, allDst...)
+	sh.segsChanged()
 	// Retire only the source (working-set) segments; pure-history segments left in
 	// place above are kept. RAM segments are dropped (GC frees them once scans release
 	// their windows); mmap segments munmap+unlink once unpinned.
@@ -1282,6 +1284,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			toReap = append(toReap, seg)
 		}
 		sh.segs[i] = nil
+		sh.segsChanged()
 	}
 	// Drop retired segments from the pending-sync lists: their live records were copied
 	// forward and the segments are being unlinked, so a later sync must not msync one (a

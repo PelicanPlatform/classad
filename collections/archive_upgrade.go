@@ -210,6 +210,7 @@ func (c *Collection) recodeSegment(sh *shard, src *segment, target Codec) bool {
 		return false
 	}
 	sh.segs[src.id] = newseg
+	sh.segsChanged()
 	retire := src.retire()
 	sh.mu.Unlock()
 	if retire {

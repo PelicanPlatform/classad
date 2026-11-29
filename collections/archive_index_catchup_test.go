@@ -3,6 +3,7 @@ package collections
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/vm"
@@ -41,7 +42,8 @@ func archiveSealedCount(c *Collection) (sealed int) {
 }
 
 // catchUpArchive builds an archive whose open segment carries a long uncovered tail: enough
-// records to seal several segments and then to fill most of another.
+// records to seal several segments and then to fill most of another. Background catch-up is held,
+// so the tail stays uncovered until a test extends it.
 func catchUpArchive(tb testing.TB, opts ArchiveOptions, n int) (*Archive, []int64) {
 	tb.Helper()
 	if opts.Dir == "" {
@@ -52,6 +54,7 @@ func catchUpArchive(tb testing.TB, opts ArchiveOptions, n int) (*Archive, []int6
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { a.Close() })
+	a.c.holdCatchUp()
 	ids := make([]int64, 0, n)
 	for i := 0; i < n; i++ {
 		ad := classad.New()
@@ -64,6 +67,22 @@ func catchUpArchive(tb testing.TB, opts ArchiveOptions, n int) (*Archive, []int6
 		ids = append(ids, int64(i))
 	}
 	return a, ids
+}
+
+// catchUpCount is how many segment indexes c's catch-ups have extended, by reads and in the
+// background. Per collection: the process-wide IndexCatchUps moves under every collection a
+// parallel test has open.
+func catchUpCount(c *Collection) int64 {
+	return c.catchUp.bgExtended.Load() + c.catchUp.readExtended.Load()
+}
+
+// runCatchUpPass runs one background catch-up pass over c by hand, as the schedule would.
+func runCatchUpPass(c *Collection) {
+	c.catchUp.mu.Lock()
+	c.catchUp.wg.Add(1)
+	c.catchUp.mu.Unlock()
+	defer c.catchUp.wg.Done()
+	c.runCatchUp()
 }
 
 // clusterIDs runs q and returns the ClusterId of every row, in the order the read produced them.
@@ -92,11 +111,11 @@ func mustProbeQuery(tb testing.TB, s string) *vm.Query {
 }
 
 // TestArchiveCatchUpIdenticalResults is the correctness bar for extending an archive's active
-// segment index on a read: the rows a read returns, and their order, do not depend on how much of
-// the open segment the index happens to cover.
+// segment index: the rows a read returns, and their order, do not depend on how much of the open
+// segment the index happens to cover.
 //
-// The uncaught-up arm is produced by holding reindexMu, which is exactly what a read concurrent
-// with a Reindex meets: catchUpIndexes declines the lock and the tail is walked.
+// The uncaught-up arm holds reindexMu, so nothing can extend the index while it reads; the
+// caught-up arm reads after a background pass.
 func TestArchiveCatchUpIdenticalResults(t *testing.T) {
 	const n = 6000
 	a, _ := catchUpArchive(t, ArchiveOptions{
@@ -131,14 +150,14 @@ func TestArchiveCatchUpIdenticalResults(t *testing.T) {
 
 	// Arm 1: no catch-up. reindexMu is held, so every read walks the tail.
 	a.c.reindexMu.Lock()
-	before := IndexCatchUps()
+	before := catchUpCount(a.c)
 	walked := make([][]int64, len(queries))
 	for i, s := range queries {
 		walked[i] = clusterIDs(t, a, mustProbeQuery(t, s))
 	}
-	if got := IndexCatchUps(); got != before {
+	if got := catchUpCount(a.c); got != before {
 		a.c.reindexMu.Unlock()
-		t.Fatalf("a read that found reindexMu busy extended %d indexes; it must walk the tail", got-before)
+		t.Fatalf("a read extended %d indexes with reindexMu held; it must walk the tail", got-before)
 	}
 	_, _, uptoBusy := activeSegState(t, a.c)
 	if uptoBusy != upto0 {
@@ -147,13 +166,14 @@ func TestArchiveCatchUpIdenticalResults(t *testing.T) {
 	}
 	a.c.reindexMu.Unlock()
 
-	// Arm 2: the same reads, now free to extend the index.
+	// Arm 2: the same reads after a background pass has extended the index.
+	runCatchUpPass(a.c)
+	if got := catchUpCount(a.c); got <= before {
+		t.Fatal("the background pass extended no index of the archive's open segment")
+	}
 	indexed := make([][]int64, len(queries))
 	for i, s := range queries {
 		indexed[i] = clusterIDs(t, a, mustProbeQuery(t, s))
-	}
-	if got := IndexCatchUps(); got <= before {
-		t.Fatalf("no index was extended across %d indexed reads of an archive", len(queries))
 	}
 	_, used1, upto1 := activeSegState(t, a.c)
 	if upto1 <= upto0 {
@@ -191,8 +211,8 @@ func TestArchiveCatchUpIdenticalResults(t *testing.T) {
 }
 
 // TestArchiveCatchUpThresholdHonored checks that a short uncovered tail is walked rather than
-// indexed: extending re-summarizes the whole segment, so a read must not pay that for a handful
-// of records.
+// indexed: extending re-summarizes the whole segment, so neither a read nor a background pass pays
+// that for a handful of records.
 func TestArchiveCatchUpThresholdHonored(t *testing.T) {
 	a, _ := catchUpArchive(t, ArchiveOptions{
 		SegmentSize: 1 << 16,
@@ -201,18 +221,17 @@ func TestArchiveCatchUpThresholdHonored(t *testing.T) {
 
 	// Bring the open segment's index up to date, so the tail below starts at zero.
 	q := mustProbeQuery(t, `ClusterId >= 0`)
-	for range a.Query(q) { //nolint:revive // the read is what extends the index
-	}
+	runCatchUpPass(a.c)
 	_, used0, upto0 := activeSegState(t, a.c)
 	if upto0 < 0 {
-		t.Fatal("open segment has no index after an indexed read")
+		t.Fatal("open segment has no index after a catch-up pass")
 	}
 	if used0-upto0 > indexCatchUpBytes {
-		t.Fatalf("the open segment still has a %d-byte tail after a catch-up read", used0-upto0)
+		t.Fatalf("the open segment still has a %d-byte tail after a catch-up pass", used0-upto0)
 	}
 
 	// Append a tail strictly shorter than the threshold.
-	before := IndexCatchUps()
+	before := catchUpCount(a.c)
 	for {
 		_, used, _ := activeSegState(t, a.c)
 		if used-upto0 > indexCatchUpBytes/2 {
@@ -241,7 +260,8 @@ func TestArchiveCatchUpThresholdHonored(t *testing.T) {
 	if n == 0 {
 		t.Fatal("the read matched nothing")
 	}
-	if got := IndexCatchUps(); got != before {
+	runCatchUpPass(a.c)
+	if got := catchUpCount(a.c); got != before {
 		t.Errorf("a %d-byte tail (threshold %d) was indexed: %d catch-ups",
 			tail, indexCatchUpBytes, got-before)
 	}
@@ -252,9 +272,9 @@ func TestArchiveCatchUpThresholdHonored(t *testing.T) {
 }
 
 // TestArchiveCatchUpBeforeFirstSeal covers a young archive: its one segment has sealed nothing,
-// so nothing has reindexed it, and before this it was walked in full by every read for its whole
-// first segment. An append log indexes every segment as it seals, so its active segment is a
-// catch-up target from the first record.
+// so nothing has reindexed it, and before catch-up it was walked in full by every read for its
+// whole first segment. An append log indexes every segment as it seals, so its active segment is a
+// catch-up target from the first record -- here through the real background schedule.
 func TestArchiveCatchUpBeforeFirstSeal(t *testing.T) {
 	a, _ := catchUpArchive(t, ArchiveOptions{
 		SegmentSize: 1 << 20,
@@ -268,21 +288,35 @@ func TestArchiveCatchUpBeforeFirstSeal(t *testing.T) {
 		t.Fatalf("the one segment's uncovered tail is %d bytes; nothing to catch up", used0-upto0)
 	}
 
-	before := IndexCatchUps()
+	before := catchUpCount(a.c)
 	q := mustProbeQuery(t, `ClusterId == 1999`)
 	got := clusterIDs(t, a, q)
 	if len(got) != 1 || got[0] != 1999 {
 		t.Fatalf("ClusterId == 1999 returned %v", got)
 	}
-	if IndexCatchUps() <= before {
-		t.Error("an archive that has sealed nothing did not index its only segment on a read")
+	if catchUpCount(a.c) != before {
+		t.Error("a read of an archive extended its open segment's index; that is the background's job")
+	}
+	a.c.catchUp.quiet, a.c.catchUp.maxDelay = time.Millisecond, 5*time.Millisecond
+	a.c.releaseCatchUp()
+	ad := classad.New()
+	ad.InsertAttr("ClusterId", int64(2000))
+	if err := a.Append(ad); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for catchUpCount(a.c) <= before {
+		if time.Now().After(deadline) {
+			t.Fatal("an archive that has sealed nothing did not get its only segment indexed in the background")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	_, _, upto1 := activeSegState(t, a.c)
 	if upto1 <= upto0 {
 		t.Errorf("covered prefix did not grow: %d -> %d", upto0, upto1)
 	}
-	if n := len(clusterIDs(t, a, mustProbeQuery(t, `ClusterId >= 0`))); n != 2000 {
-		t.Errorf("the match-everything query returned %d of 2000 rows", n)
+	if n := len(clusterIDs(t, a, mustProbeQuery(t, `ClusterId >= 0`))); n != 2001 {
+		t.Errorf("the match-everything query returned %d of 2001 rows", n)
 	}
 }
 
@@ -350,6 +384,8 @@ func TestArchiveCatchUpNoDeltaRecords(t *testing.T) {
 	}
 
 	// And the reads agree with a full scan once the index is caught up.
+	c.holdCatchUp()
+	runCatchUpPass(c)
 	for i := 0; i < n; i += 97 {
 		q := mustProbeQuery(t, fmt.Sprintf("ClusterId == %d", i))
 		got := 0
@@ -362,7 +398,7 @@ func TestArchiveCatchUpNoDeltaRecords(t *testing.T) {
 	}
 	_, used, upto := activeSegState(t, c)
 	if upto <= 0 || used-upto > indexCatchUpBytes {
-		t.Errorf("open segment ended at used=%d upto=%d; the reads did not catch it up", used, upto)
+		t.Errorf("open segment ended at used=%d upto=%d; the catch-up pass did not cover it", used, upto)
 	}
 }
 
@@ -385,9 +421,10 @@ func TestArchiveCatchUpSkipsAnUnindexedStore(t *testing.T) {
 		t.Fatalf("an unindexed store's active segment already carries an index covering %d bytes", upto)
 	}
 
-	before := IndexCatchUps()
+	before := catchUpCount(a.c)
 	a.c.catchUpIndexes()
-	if got := IndexCatchUps(); got != before {
+	runCatchUpPass(a.c)
+	if got := catchUpCount(a.c); got != before {
 		t.Errorf("catch-up indexed %d segments of a store with no index configured", got-before)
 	}
 	if _, _, after := activeSegState(t, a.c); after != -1 {

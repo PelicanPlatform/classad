@@ -608,6 +608,9 @@ type Collection struct {
 	// maintMu, which retrain/rotate/rewrite hold across their whole pass (and which those
 	// ops' internal reindexAfterCompaction must not re-take).
 	reindexMu sync.Mutex
+	// catchUp schedules the background extension of the unsealed segments' indexes after writes
+	// (index_catchup_bg.go).
+	catchUp catchUpSched
 
 	demand     *demandTracker // per-attribute query demand, for SuggestIndexes
 	demandHalf time.Duration  // Options.DemandHalfLife, verbatim (0 = default, <0 = no decay)
@@ -1237,6 +1240,7 @@ func (c *Collection) Update(batch []AdUpdate) error {
 	}
 	c.indexSealedSegments()  // see Put
 	c.collapseSealedChains() // see Put: a seal here must schedule its own drain
+	c.noteWritten()          // see Put
 	err := c.writeError()
 	if err == nil && len(c.ordered) > 0 {
 		for i := range batch {
@@ -1304,6 +1308,9 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	// until some later transaction happened along -- and a restart in between stranded every
 	// fragment in the sealed segment.
 	c.collapseSealedChains()
+	// And it grows the write target's uncovered tail: schedule the index catch-up that keeps it
+	// short, so the next indexed read does not pay for it (index_catchup_bg.go).
+	c.noteWritten()
 	err = c.writeError()
 	if err == nil {
 		c.maintainOrdered(key, ad)
