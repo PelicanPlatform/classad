@@ -1,7 +1,10 @@
 package collections
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -1514,5 +1517,132 @@ func TestSealColumnarizeRefusedRewriteGetsSidecar(t *testing.T) {
 	}
 	if refused.colblk.Load() == nil {
 		t.Error("the refused segment has no sidecar columnar block")
+	}
+}
+
+// TestColumnarizeAfterPolicyWidenWritesNoPlaintextColumn: once the sealing policy covers an attribute,
+// columnarizing a segment that still holds that attribute's values in the clear -- at seal and in the
+// backlog pass -- writes none of them into a column or a sidecar. They stay in the records, as written,
+// until a migration seals them; a fresh column of them would be a new plaintext copy on disk of values
+// the policy says are secret, with every read still correct.
+//
+// The columns are read back decompressed (every block's record reconstruction), because their regions
+// are compressed and a plaintext value there is not a byte substring of the file. Sidecar files are
+// scanned raw. The records themselves are not scanned: their clear values are the legacy ones this
+// leaves alone.
+func TestColumnarizeAfterPolicyWidenWritesNoPlaintextColumn(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	_, dataKey := deriveDataKey(t)
+	c, err := Open(Options{Dir: dir, Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1, DataKey: dataKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := func(i int) string { return fmt.Sprintf("widened-owner-%d", i%5) }
+	put := func(i int) {
+		t.Helper()
+		ad := mustAd(t, fmt.Sprintf(`[ ClusterId = %d; ProcId = %d; Owner = %q; JobStatus = %d; Cmd = "/bin/sleep" ]`,
+			i, i%10, owner(i), 1+i%5))
+		if perr := c.Put([]byte(fmt.Sprintf("%d.0", i)), ad); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	// Every pre-widen record is written, and the schema committed, with nothing columnarized yet: each
+	// segment the test inspects is converted after the widen.
+	c.colSealMode.Store(int32(colSealOff))
+	for i := range 1200 {
+		put(i)
+	}
+	installFixtureSchema(t, c)
+	if _, ok := c.schemaScan.Load().schema.byID[c.intern.Intern("Owner")]; !ok {
+		t.Fatal("fixture: Owner is not a schema field")
+	}
+	if _, col := colsealCensus(c); col != 0 {
+		t.Fatalf("fixture: %d segments columnarized before the widen", col)
+	}
+	if err = c.SetEncryptedAttrs([]string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	// Seal-time: the segment that was active at the widen seals now and is converted by the worker.
+	c.colSealMode.Store(int32(colSealBackground))
+	conv0, _, _ := ColumnarizedAtSeal()
+	for i := 1200; i < 1500; i++ {
+		put(i)
+	}
+	c.waitColSeal()
+	if conv, _, _ := ColumnarizedAtSeal(); conv == conv0 {
+		t.Fatal("the seal-time worker converted nothing after the widen")
+	}
+	// Backlog: the older pre-widen segments.
+	if c.ColumnarizeSealed() == 0 {
+		t.Fatal("the backlog pass converted nothing")
+	}
+	sealed, col := colsealCensus(c)
+	if col != sealed {
+		t.Fatalf("%d of %d sealed segments columnarized", col, sealed)
+	}
+
+	// Every read still sees every owner.
+	for i := range 1500 {
+		ad, ok := c.Get([]byte(fmt.Sprintf("%d.0", i)))
+		if !ok {
+			t.Fatalf("%d.0 missing", i)
+		}
+		if got, _ := ad.EvaluateAttrString("Owner"); got != owner(i) {
+			t.Fatalf("%d.0: Owner = %q, want %q", i, got, owner(i))
+		}
+	}
+
+	// What the columns hold.
+	inColumns := 0
+	for _, sh := range c.shards {
+		segs := sh.pinSealed(func(seg *segment) bool { return seg.columnarized() })
+		for _, seg := range segs {
+			cs := seg.colblk.Load()
+			if cs == nil {
+				continue
+			}
+			for _, b := range cs.blocks {
+				for k := 0; k < b.n; k++ {
+					w, rerr := b.reconstruct(k, nil)
+					if rerr != nil {
+						unpinAll(segs)
+						t.Fatalf("segment %d: %v", seg.id, rerr)
+					}
+					if bytes.Contains(w, []byte("widened-owner-")) {
+						inColumns++
+					}
+				}
+			}
+		}
+		unpinAll(segs)
+	}
+	if inColumns != 0 {
+		t.Errorf("%d column rows hold a widened attribute's value in the clear", inColumns)
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var sidecars []string
+	err = filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || !strings.HasSuffix(p, ".idx") {
+			return werr
+		}
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		if bytes.Contains(b, []byte("widened-owner-")) {
+			sidecars = append(sidecars, d.Name())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sidecars) != 0 {
+		t.Errorf("sidecars hold a widened attribute's value in the clear: %v", sidecars)
 	}
 }
