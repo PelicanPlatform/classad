@@ -17,15 +17,20 @@ import (
 var dnfReadQueries = []struct {
 	expr  string
 	union bool // planned through the union of the disjuncts' candidates
+	// zonedScan: on a zone-mapped collection the zone maps rule out every segment but the newest,
+	// and the union may hand back most of what survives, so the pushdown gate -- which weighs the
+	// union against a walk of the surviving segments (planFracScoped) -- may read them in order
+	// instead. Either plan is right; the rows are checked either way.
+	zonedScan bool
 }{
-	{`ClusterId == 5 || Owner == "user1"`, true},
-	{`ClusterId < 20 || QDate >= 1000560`, true},
-	{`(ClusterId > 100 && ClusterId < 120) || Owner == "user3"`, true},
-	{`Owner is undefined || ClusterId == 7`, true},
-	{`Owner == "user2" && (QDate >= 1000500 || ClusterId < 30)`, true},
-	{`QDate >= 1000590 || ClusterId >= 595`, true},
-	{`(ClusterId > 10 && ClusterId < 5) || (QDate > 3 && QDate < 1)`, true},
-	{`ClusterId == 5 || Pad01 == 3`, false},
+	{`ClusterId == 5 || Owner == "user1"`, true, false},
+	{`ClusterId < 20 || QDate >= 1000560`, true, false},
+	{`(ClusterId > 100 && ClusterId < 120) || Owner == "user3"`, true, false},
+	{`Owner is undefined || ClusterId == 7`, true, false},
+	{`Owner == "user2" && (QDate >= 1000500 || ClusterId < 30)`, true, false},
+	{`QDate >= 1000590 || ClusterId >= 595`, true, true},
+	{`(ClusterId > 10 && ClusterId < 5) || (QDate > 3 && QDate < 1)`, true, false},
+	{`ClusterId == 5 || Pad01 == 3`, false, false},
 }
 
 // dnfReference is expr with a disjunct no index or zone map can use, which the planner must then
@@ -151,8 +156,13 @@ func checkDNFReads(t *testing.T, label string, c *Collection) {
 		if rp := c.planReadQuery(c.newQueryPlan(ref, nil, nil, false)); rp.disjunctive() || len(rp.usable) > 0 {
 			t.Fatalf("%s: the reference for %s is index-planned; it would not be a plain walk", label, tc.expr)
 		}
-		if rp := c.planReadQuery(c.newQueryPlan(q, nil, nil, false)); rp.disjunctive() != tc.union {
-			t.Fatalf("%s: %s planned disjunctive=%v, want %v", label, tc.expr, rp.disjunctive(), tc.union)
+		union := tc.union
+		rp := c.planReadQuery(c.newQueryPlan(q, nil, nil, false))
+		if tc.zonedScan && c.hasZones.Load() {
+			union = rp.disjunctive()
+		}
+		if rp.disjunctive() != union {
+			t.Fatalf("%s: %s planned disjunctive=%v, want %v", label, tc.expr, rp.disjunctive(), union)
 		}
 		got, want := dnfReads(t, c, tc.expr), dnfReads(t, c, dnfReference(tc.expr))
 		t.Logf("%s %s got=%d want=%d", label, tc.expr, len(got["Query"]), len(want["Query"]))
@@ -180,6 +190,14 @@ func checkDNFReads(t *testing.T, label string, c *Collection) {
 		for range c.QueryRawProjectedStats(q, []string{"ClusterId"}, false, false, &st) {
 		}
 		switch {
+		case tc.union && !union:
+			// Gated on the surviving segments: they are walked in order, not through the union.
+			if ex.Plan == "indexed-union" || st.SegmentsIndexed != 0 {
+				t.Errorf("%s: %s: read through the union (explain %q, %d segments from postings); the gate should walk the survivors", label, tc.expr, ex.Plan, st.SegmentsIndexed)
+			}
+			if !strings.Contains(ex.Reason, "index union") || st.SegmentsPruned == 0 {
+				t.Errorf("%s: %s: explain reason %q, %d segments pruned; want the union gated after zone pruning", label, tc.expr, ex.Reason, st.SegmentsPruned)
+			}
 		case !tc.union:
 			if ex.Plan == "indexed-union" || st.SegmentsIndexed != 0 {
 				t.Errorf("%s: %s: read through the union (explain %q, %d segments from postings); one disjunct is unindexed", label, tc.expr, ex.Plan, st.SegmentsIndexed)

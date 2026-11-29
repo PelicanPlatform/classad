@@ -106,8 +106,8 @@ func checkEstimatesMatchReference(t *testing.T, c *Collection, records int) (pri
 		covs := make([]bool, len(all))
 		// Twice into the same slices: the second call must overwrite the first's answers, not add
 		// to them.
-		c.estimateCandidatesMany(all, cands, covs)
-		c.estimateCandidatesMany(all, cands, covs)
+		c.estimateCandidatesMany(all, cands, covs, nil)
+		c.estimateCandidatesMany(all, cands, covs, nil)
 		for j, up := range all {
 			want, wantCov := refEstimateCandidates(c, up)
 			got, gotCov := c.estimateCandidates(up)
