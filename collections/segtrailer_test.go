@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // sealedSegmentFact is one sealed segment of a store: where it is and how much of it is
@@ -50,6 +51,11 @@ func buildCarrierStoreShards(t *testing.T, shards int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep the rate-limited replica census out of the build. Every maintenance pass
+	// runs it (beginMaint), and a pass that lands mid-build copies the dictionary onto
+	// whichever segments are newest at that moment; the tests that reopen this store
+	// expect no copies to exist until they ask for them.
+	c.lastDictReplica.Store(time.Now().UnixNano())
 	put := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			if perr := c.Put([]byte(fmt.Sprintf("job%07d", i)), sample[i%len(sample)]); perr != nil {
