@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 )
@@ -33,6 +34,8 @@ type mmapSegIndex struct {
 	// the components' own postings -- correct, just the cost the composite was built to
 	// avoid.
 	comps []mmapComposite
+	// nrec is recordCount plus one, once read; zero until then (see recordCount).
+	nrec atomic.Uint64
 }
 
 // mmapComposite is one composite index's directory entry: the tuple it keys, and the file
@@ -730,8 +733,21 @@ func cmpStrBytes(s string, b []byte) int {
 }
 
 // recordCount is the number of records this segment's index covers. Unlike the per-attribute
-// summaries -- parsed eagerly so the planner never pages the postings -- this reads the
-// all-records bitmap out of the mapping, which is why indexEstCandidates calls it only for the
-// presence probes. An `absent` probe's execution clones the same bitmap, so a probe that is
-// estimated and then run pays for it once either way.
-func (si *mmapSegIndex) recordCount() uint64 { return si.allBitmap().GetCardinality() }
+// summaries -- parsed eagerly so the planner never pages the postings -- it is read from the
+// all-records bitmap in the mapping, which is why indexEstCandidates asks for it only for the
+// presence probes.
+//
+// Read once and kept (nrec). The planner prices a presence probe against every segment, every
+// query, and decoding the bitmap allocates its containers and pages it in each time: on a
+// 1000-segment archive that was most of planning `EpochAdType =?= undefined`. The count cannot
+// go stale, because nothing it is read from can change under this view: the sidecar is immutable
+// once written, and an index rebuilt for the segment is a different mmapSegIndex, parsed fresh,
+// that starts with no count.
+func (si *mmapSegIndex) recordCount() uint64 {
+	if n := si.nrec.Load(); n != 0 {
+		return n - 1
+	}
+	n := si.allBitmap().GetCardinality()
+	si.nrec.Store(n + 1)
+	return n
+}
