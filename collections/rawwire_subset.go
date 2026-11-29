@@ -30,18 +30,27 @@ import (
 // ids back to names as it is built (see appendWireRow). Refusing RAM tables here was a
 // property of the first implementation, not of what they store.
 func (c *Collection) ScanRawWire(projection []string, redact bool) iter.Seq[[]byte] {
+	return c.ScanRawWireStats(projection, redact, nil)
+}
+
+// ScanRawWireStats is ScanRawWire that also fills stats (may be nil) with the scan's work
+// breakdown and, when stats.Phases is set, its phase timings.
+func (c *Collection) ScanRawWireStats(projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		sel := c.newWireSubsetSelector(projection, redact)
+		ph.Record(PhasePlan, m)
 		// Decompression dominates a compressed scan and parallelizes across
 		// segments; the serial path below is the fallback (small scans, no budget,
 		// encrypted stores).
 		// nil plan: this is the non-refs selector, whose closure rules differ, and giving it
 		// one is a separate question from the refs scan next door (see rawRefsProjPlan).
-		if c.runUnconstrainedWireFanout(nil, sel, redact, yield) {
+		if c.runUnconstrainedWireFanout(nil, sel, redact, stats, yield) {
 			return
 		}
 		emit := c.yieldWireRow(yield, sel)
-		q := queryPlan{sealed: sealedUseFor(redact)}
+		q := queryPlan{sealed: sealedUseFor(redact), stats: stats}
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {
 				return
@@ -60,6 +69,8 @@ func (c *Collection) QueryRawWire(q *vm.Query, projection []string, redact bool)
 // reading stats; a partial iteration leaves partial counts.
 func (c *Collection) QueryRawWireStats(q *vm.Query, projection []string, redact bool, stats *ScanStats) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		ph := stats.phases()
+		m := ph.Mark()
 		sel := c.newWireSubsetSelector(projection, redact)
 		// The projection plan names the type fields as well: a columnar segment builds the record
 		// from the columns the plan asks for, and sel.keep ships MyType/TargetType whatever the
@@ -68,6 +79,7 @@ func (c *Collection) QueryRawWireStats(q *vm.Query, projection []string, redact 
 		if len(projection) > 0 {
 			proj = c.newProjPlan(append(slices.Clip(projection), rawTypeFieldNames...))
 		}
+		ph.Record(PhasePlan, m)
 		qp := c.newQueryPlan(q, proj, stats, redact)
 		rp := c.planReadQuery(qp)
 		// A full-scan constrained read fans out across segments whenever there is no index plan

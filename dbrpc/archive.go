@@ -105,6 +105,8 @@ func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uin
 // trailing byte read below.
 func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed bool) {
 	start := time.Now()
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
 	name := r.str()
 	constraint := r.str()
 	nGroup := int(r.i32())
@@ -140,11 +142,12 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	if qlog != nil {
 		defer func() {
 			obs.Duration = time.Since(start)
+			obs.Phases = logPhases(ph)
 			qlog(obs)
 		}()
 	}
 	if !sc.opts.IncludePrivate {
-		if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, write) {
+		if refusePrivateConstraintTimed(ph, reqID, constraint, sc.opts.IncludePrivate, write) {
 			return
 		}
 		for _, g := range groupCols {
@@ -177,7 +180,7 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	// The scan breakdown is computed when the client asked for it (EXPLAIN ANALYZE) and
 	// ALSO whenever the server is aggregating queries, so the shape report can say which
 	// tier answered instead of leaving its most diagnostic column blank.
-	var stats collections.ScanStats
+	stats := collections.ScanStats{Phases: ph}
 	var rows []db.AggRow
 	var err error
 	// An unprivileged session aggregates with no key, so a sealed value is undefined to the WHERE
@@ -186,9 +189,9 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	if !sc.opts.IncludePrivate {
 		aggregate = a.AggregateColsStatsRedacted
 	}
-	if wantStats || sc.s.queryStatsOn() {
+	if wantStats || sc.s.queryStatsOn() || ph != nil {
 		rows, err = aggregate(constraint, groupCols, aggs, &stats)
-		obs.Scan = stats
+		obs.Scan = logScan(&stats)
 	} else {
 		rows, err = aggregate(constraint, groupCols, aggs, nil)
 	}
@@ -197,7 +200,9 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		return
 	}
 	obs.Rows = len(rows)
-	// One buffer across rows; see writeAggRows for why that is safe here.
+	// One buffer across rows; see writeAggRows for why that is safe here. Timed as one
+	// PhaseEncode interval, net of the writes it encloses.
+	m := ph.Mark()
 	frame := respHead(reqID, stStream)
 	head := len(frame)
 	for _, row := range rows {
@@ -207,6 +212,7 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		frame = appendAggRow(frame[:head], row, typed)
 		write(frame)
 	}
+	ph.Record(collections.PhaseEncode, m)
 	if wantStats {
 		write(putScanStats(respHead(reqID, stStreamStats), stats))
 	}

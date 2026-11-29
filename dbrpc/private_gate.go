@@ -3,6 +3,7 @@ package dbrpc
 import (
 	"errors"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
 
@@ -31,6 +32,17 @@ import (
 // cannot see is a reference it cannot check. eval("ClaimId") IS seen -- the constant is checked as if it
 // had been written as a reference.
 func refusePrivateConstraint(reqID uint64, constraint string, includePrivate bool, write func([]byte)) bool {
+	return refusePrivateConstraintTimed(nil, reqID, constraint, includePrivate, write)
+}
+
+// refusePrivateConstraintTimed is refusePrivateConstraint with the check, which parses the
+// constraint, timed as collections.PhaseParse into ph (nil: untimed).
+func refusePrivateConstraintTimed(ph *collections.QueryPhases, reqID uint64, constraint string, includePrivate bool, write func([]byte)) bool {
+	if includePrivate {
+		return false
+	}
+	m := ph.Mark()
+	defer ph.Record(collections.PhaseParse, m)
 	if err := privateConstraintError(constraint, includePrivate); err != nil {
 		write(respErr(reqID, err.Error()))
 		return true

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
 
@@ -358,6 +359,14 @@ func TestCancelStopsTheServer(t *testing.T) {
 	if tr.Frames != frames || tr.Bytes != sent-endBytes {
 		t.Errorf("the trace counts %d frames / %d bytes; the transport carried %d row frames / %d bytes before the end",
 			tr.Frames, tr.Bytes, frames, sent-endBytes)
+	}
+	// The phase timings ride the same trace: the cancelled handler still reports its query, and
+	// the write phase is the time spent in the writer, dropped frames included, as WriteBlocked is.
+	if !tr.HasQuery || tr.Query.Phases.Start.IsZero() || tr.Query.Phases.Accounted() <= 0 {
+		t.Errorf("the cancelled request's trace carries no phases: %+v", tr.Query.Phases)
+	}
+	if w := tr.Query.Phases.Dur[collections.PhaseWrite]; w <= 0 || w != tr.WriteBlocked {
+		t.Errorf("write phase %v, WriteBlocked %v; want the same, nonzero", w, tr.WriteBlocked)
 	}
 	if tr.Frames+tr.Dropped != rows {
 		t.Errorf("trace: %d frames written + %d dropped != %d rows produced", tr.Frames, tr.Dropped, rows)

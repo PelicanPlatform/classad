@@ -487,27 +487,25 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 	// shape that always fails is one an operator wants to see rather than one the report
 	// should hide. op and the row count are filled in as they become known.
 	start := time.Now()
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
 	obs := QueryLog{Op: "Aggregate", Table: table, Constraint: constraint, Groups: groupCols, Aggs: aggs}
 	// Scan stats are collected whenever the server is aggregating queries, as on the
 	// projection path: the aggregate ladder's cheap rungs answer without reading a record
 	// and leave the counts zero, so a large RecordsReassembled here is precisely the
 	// signature of the aggregate that fell through to the scan.
-	var stats *collections.ScanStats
-	if s.queryStatsOn() {
-		stats = &collections.ScanStats{}
-	}
+	stats := tracedScan(s.queryStatsOn(), ph)
 	if qlog != nil {
 		defer func() {
-			if stats != nil {
-				obs.Scan = *stats
-			}
+			obs.Scan = logScan(stats)
 			obs.Duration = time.Since(start)
+			obs.Phases = logPhases(ph)
 			qlog(obs)
 		}()
 	}
 	if !includePrivate {
 		// The WHERE clause reads attributes too, and whether a row matches is itself the answer.
-		if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+		if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 			return
 		}
 		for _, g := range groupCols {
@@ -570,7 +568,9 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 		}
 		obs.Rows = len(rows)
 		// writeAggRows terminates the stream itself.
+		m := ph.Mark()
 		writeAggRows(reqID, rows, typed, write)
+		ph.Record(collections.PhaseEncode, m)
 		return
 	default:
 		write(respErr(reqID, "no such table: "+table))
@@ -608,7 +608,9 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 	if cancelled(ctx) {
 		return // client gone mid-scan: nothing left to stream
 	}
+	m := ph.Mark()
 	writeAggRows(reqID, rows, typed, write)
+	ph.Record(collections.PhaseEncode, m)
 }
 
 // isScalarGroup reports whether a group value is one the value codec carries AS a value. A

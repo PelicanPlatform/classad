@@ -279,6 +279,63 @@ type TracedQuery struct {
 	Duration   time.Duration
 	Scan       collections.ScanStats
 	Columns    collections.ColumnScanStats
+
+	// Phases is where Duration went, phase by phase (see collections.QueryPhases): measured
+	// for traced requests only, on the ops that thread it through the store, and zero on the
+	// rest. Its Start is when the handler began, the zero Duration is measured from. Scan and
+	// Columns never carry a phase pointer here.
+	Phases collections.QueryPhases
+}
+
+// phasesKey is the context key under which a traced request's handler finds its phase sink.
+type phasesKey struct{}
+
+// queryPhases is the phase sink of a traced request (see requestTrace), nil for any other: the
+// switch that decides whether a query is timed at all. A request nobody traces pays this lookup
+// and nothing else.
+func queryPhases(ctx context.Context) *collections.QueryPhases {
+	if p, ok := ctx.Value(phasesKey{}).(*collections.QueryPhases); ok {
+		return p
+	}
+	return nil
+}
+
+// beginPhases starts a handler's phase sink at start, the instant its QueryLog.Duration is
+// measured from. Nil-safe.
+func beginPhases(ph *collections.QueryPhases, start time.Time) {
+	if ph != nil {
+		ph.Start = start
+	}
+}
+
+// tracedScan is the ScanStats a handler hands the store: one when the client or the server's
+// aggregation wants the counts (want), or when the request is traced (ph non-nil) and so wants
+// both the counts and the phases. nil otherwise, which is the untraced, unaggregated path the store
+// runs with no stats at all.
+func tracedScan(want bool, ph *collections.QueryPhases) *collections.ScanStats {
+	if !want && ph == nil {
+		return nil
+	}
+	return &collections.ScanStats{Phases: ph}
+}
+
+// logScan is stats as a QueryLog carries it: the counts, without the phase pointer, which belongs
+// to the request and is reported by value in QueryLog.Phases.
+func logScan(stats *collections.ScanStats) collections.ScanStats {
+	if stats == nil {
+		return collections.ScanStats{}
+	}
+	s := *stats
+	s.Phases = nil
+	return s
+}
+
+// logPhases is ph by value for QueryLog.Phases, zero when the request was not traced.
+func logPhases(ph *collections.QueryPhases) collections.QueryPhases {
+	if ph == nil {
+		return collections.QueryPhases{}
+	}
+	return *ph
 }
 
 // requestTrace collects a traced request's TraceResult as its handler writes frames and
@@ -293,16 +350,26 @@ type requestTrace struct {
 	qlog   func(QueryLog)
 	finish func(TraceResult)
 
+	// phases is the handler's phase sink (queryPhases). It is written by the handler's goroutine
+	// alone -- the store records into it while walking, and writeFrame below, which that same
+	// goroutine calls from inside the walk, records each write -- so it takes no lock.
+	phases collections.QueryPhases
+
 	mu  sync.Mutex
 	res TraceResult
 }
 
 // writeFrame is the request's writer: it writes the frame through the request's own and
-// records the time that took.
+// records the time that took. The write is also a phase, so a store walk that called it is
+// reported net of it. A frame the writer drops (after a cancel or a lost frame) still passes
+// through here, so WriteBlocked and the write phase both cover every write the handler made,
+// while Frames, Bytes and Dropped, counted in the writer, say which of them reached the wire.
 func (rt *requestTrace) writeFrame(b []byte) {
 	start := time.Now()
 	rt.rw.write(b)
-	blocked := time.Since(start)
+	end := time.Now()
+	blocked := end.Sub(start)
+	rt.phases.Add(collections.PhaseWrite, start, end)
 	rt.mu.Lock()
 	rt.res.WriteBlocked += blocked
 	rt.mu.Unlock()
@@ -315,7 +382,7 @@ func (rt *requestTrace) logQuery(q QueryLog) {
 	rt.res.HasQuery = true
 	rt.res.Query = TracedQuery{
 		Op: q.Op, Table: q.Table, Limit: q.Limit, Rows: q.Rows, Projection: q.Projection,
-		Duration: q.Duration, Scan: q.Scan, Columns: q.Columns,
+		Duration: q.Duration, Scan: q.Scan, Columns: q.Columns, Phases: q.Phases,
 	}
 	rt.mu.Unlock()
 	if rt.qlog != nil {
