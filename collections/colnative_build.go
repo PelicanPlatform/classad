@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -781,8 +782,18 @@ func (c *Collection) columnarizeSealedSegment(sh *shard, src *segment, s *adSche
 			sup := recSuperseded(src.data, so)
 			if sup != recSuperseded(dst.data, newOffs[i]) {
 				dst.supersedeRec(newOffs[i], sup)
+				// dst was flushed before this ran, so the copied stamp is only in its page cache.
+				// Queue it for the shard's next sync exactly as the delete that wrote it queued the
+				// original -- which named src, and is dropped below.
+				if sh.alloc != nil {
+					sh.dirtySup = append(sh.dirtySup, supRef{dst, newOffs[i]})
+				}
 			}
 		}
+		// src leaves the shard in this critical section and is reaped once its pins drain, so a
+		// later sync must not msync it: its pending appends were synced when it sealed, and its
+		// pending stamps were carried to dst just above. Compaction prunes its retirees the same way.
+		sh.dropDirtySeg(src)
 		// The deltas the plan dropped were superseded at or below its retain floor, which is
 		// reclaiming versions like compaction does: raise the floor with them, so a transaction
 		// or paged read whose snapshot predates it does not trust what is gone.
@@ -799,6 +810,12 @@ func (c *Collection) columnarizeSealedSegment(sh *shard, src *segment, s *adSche
 	postSwap := func() {
 		sh.evictSegKeys(dst)
 	}
+	// The retention profile travels with the records, as it does through a reseal (rewriteProfile):
+	// dst holds exactly src's records with the same values. Without it a columnarized segment was
+	// never aged out by value -- and its sidecar carried no profile, so a reopen did not restore one
+	// either. That was tolerable while only the budgeted backlog was columnarized; once every
+	// segment is columnarized at seal it would retire value-ordered eviction altogether.
+	dst.profile = c.rewriteProfile(sh, []*segment{src}, dst)
 	if !c.commitSegmentRewrite(sh, []*segment{src}, dst, reconcile, postSwap) {
 		return false // commitSegmentRewrite already discarded the staged file
 	}
@@ -833,8 +850,9 @@ func (c *Collection) persistColumnarizedSidecar(sh *shard, dst *segment) {
 			}
 		}
 	}
-	container := buildSegmentSidecar(attrBlob, c.segKeyIndex(dst),
-		c.colBlobForSeg(dst), buildZoneBlob(dst.zones, c.intern.Name), dst.used, dst.dictRecOff(), dst.colRecOff(), encodeDamage(dst.damaged()))
+	container := buildSegmentSidecarProfiled(attrBlob, c.segKeyIndex(dst),
+		c.colBlobForSeg(dst), buildZoneBlob(dst.zones, c.intern.Name), buildProfileBlob(dst.profile),
+		dst.used, dst.dictRecOff(), dst.colRecOff(), encodeDamage(dst.damaged()))
 	c.installSidecar(sh, dst, path, container)
 }
 
@@ -896,35 +914,41 @@ func (c *Collection) columnarizeSealed() int {
 	// the candidate list turns out to be shorter.
 	mp := c.beginMaint(MaintColumnarize, budget)
 	defer mp.finish()
-	total := 0
-	for _, sh := range c.shards {
-		if total >= budget || c.maintStopping() {
-			break
-		}
+	per := make([][]colSealItem, len(c.shards))
+	cand := 0
+	for i, sh := range c.shards {
 		sh.mu.Lock()
 		act := sh.act
-		var srcs []*segment
 		for _, seg := range sh.segs {
-			if seg != nil && seg != act && seg.used > 0 && !seg.columnarized() {
-				srcs = append(srcs, seg)
+			// A segment the seal-time worker has queued is its, not the backlog's: it is about to
+			// be rewritten anyway, and the worker is not bounded by the budget.
+			if seg != nil && seg != act && seg.used > 0 && !seg.columnarized() && !seg.colPending.Load() {
+				per[i] = append(per[i], colSealItem{sh: sh, seg: seg})
 			}
 		}
 		sh.mu.Unlock()
-		if cand := total + len(srcs); cand < budget {
-			mp.setTotal(cand) // fewer candidates than the budget: report the real backlog
+		cand += len(per[i])
+	}
+	if cand < budget {
+		mp.setTotal(cand) // fewer candidates than the budget: report the real backlog
+	}
+	total := 0
+	for _, it := range backlogOrder(per) {
+		// Between segments, not within one: a rewrite in progress must finish, because
+		// the close that follows unmaps what it is reading. Abandoning here costs
+		// nothing -- each segment is rewritten at most once, so the next pass resumes
+		// from the remaining backlog.
+		if total >= budget || c.maintStopping() {
+			break
 		}
-		for _, src := range srcs {
-			// Between segments, not within one: a rewrite in progress must finish, because
-			// the close that follows unmaps what it is reading. Abandoning here costs
-			// nothing -- each segment is rewritten at most once, so the next pass resumes
-			// from the remaining backlog.
-			if total >= budget || c.maintStopping() {
-				break
-			}
-			if c.columnarizeSealedSegment(sh, src, st.schema, st.hot) {
-				total++
-				mp.step()
-			}
+		if !it.sh.pinIfLive(it.seg) {
+			continue // retired since the candidates were listed
+		}
+		ok := c.columnarizeSealedSegment(it.sh, it.seg, st.schema, st.hot)
+		it.seg.unpin()
+		if ok {
+			total++
+			mp.step()
 		}
 	}
 	if total > 0 {
@@ -968,9 +992,9 @@ func (c *Collection) recolumnarizeStale() int {
 	capGen := computedCapability()
 	mp := c.beginMaint(MaintColumnarize, budget)
 	defer mp.finish()
-	total := 0
-	for _, sh := range c.shards {
-		if total >= budget || c.maintStopping() {
+	per := make([][]colSealItem, len(c.shards))
+	for i, sh := range c.shards {
+		if c.maintStopping() {
 			break
 		}
 		sh.mu.Lock()
@@ -996,51 +1020,92 @@ func (c *Collection) recolumnarizeStale() int {
 		// the rewrites: a pass that found nothing would otherwise read every segment of the archive
 		// to say so. Each segment that comes back current is marked against this committed state, so
 		// the archive is swept once per state rather than re-read on every pass; a segment that is
-		// behind is left unmarked and rewritten, here or on a later pass.
+		// behind is left unmarked and rewritten, here or on a later pass. Newest first, like the
+		// rewrites, so the segments recent reads land on are the first brought current.
+		slices.Reverse(maybe)
 		for checks := 0; checks < len(maybe) && checks < budget; checks++ {
 			if c.maintStopping() {
 				break
 			}
 			seg := maybe[checks]
+			if !sh.pinIfColumnarized(seg) {
+				continue
+			}
 			cs := seg.colblk.Load()
-			if cs == nil {
-				continue
-			}
-			if cs.computedBehind() {
-				srcs = append(srcs, seg)
-			} else {
-				seg.computedChecked.Store(capGen)
-			}
-		}
-		for _, src := range srcs {
-			// Between segments, not within one: see ColumnarizeSealed.
-			if total >= budget || c.maintStopping() {
-				break
-			}
-			if !c.columnarizeSealedSegment(sh, src, st.schema, st.hot) {
-				src.convergeTried.Store(st)
-				continue
-			}
-			total++
-			mp.step()
-			// The replacement is a new segment; find it by id to mark it if it still differs.
-			sh.mu.RLock()
-			for _, seg := range sh.segs {
-				if seg != nil && seg.id == src.id && seg != src {
-					if cs := seg.colblk.Load(); cs != nil && k.payloadStale(cs) {
-						seg.convergeTried.Store(st)
-					}
-					break
+			if cs != nil {
+				if cs.computedBehind() {
+					srcs = append(srcs, seg)
+				} else {
+					seg.computedChecked.Store(capGen)
 				}
 			}
-			sh.mu.RUnlock()
+			seg.unpin()
 		}
+		// Back into shard order (oldest first) before backlogOrder takes them newest first.
+		slices.SortFunc(srcs, func(a, b *segment) int { return int(a.id) - int(b.id) })
+		for _, seg := range srcs {
+			per[i] = append(per[i], colSealItem{sh: sh, seg: seg})
+		}
+	}
+	total := 0
+	for _, it := range backlogOrder(per) {
+		// Between segments, not within one: see ColumnarizeSealed.
+		if total >= budget || c.maintStopping() {
+			break
+		}
+		sh, src := it.sh, it.seg
+		if !sh.pinIfColumnarized(src) {
+			continue // retired since the candidates were listed
+		}
+		ok := c.columnarizeSealedSegment(sh, src, st.schema, st.hot)
+		src.unpin()
+		if !ok {
+			src.convergeTried.Store(st)
+			continue
+		}
+		total++
+		mp.step()
+		// The replacement is a new segment; find it by id to mark it if it still differs.
+		sh.mu.RLock()
+		for _, seg := range sh.segs {
+			if seg != nil && seg.id == src.id && seg != src {
+				if cs := seg.colblk.Load(); cs != nil && k.payloadStale(cs) {
+					seg.convergeTried.Store(st)
+				}
+				break
+			}
+		}
+		sh.mu.RUnlock()
 	}
 	if total > 0 {
 		c.reindexAfterCompaction()
 		c.releaseIdleEncoders()
 	}
 	return total
+}
+
+// backlogOrder is the order a budgeted rewrite pass works through its candidates: newest first within
+// each shard, and round-robin across shards. per holds each shard's candidates in shard order (oldest
+// first, as sh.segs lists them).
+//
+// Newest first because the newest segments are the ones a time-bounded read lands on, and because the
+// oldest are the next to be evicted by retention -- rewriting a segment shortly before it is dropped
+// is work with no reader. Round-robin because the budget is collection-wide: walking the shards in
+// order let shard 0's backlog consume all of it, pass after pass, while every other shard waited.
+func backlogOrder(per [][]colSealItem) []colSealItem {
+	n := 0
+	for _, p := range per {
+		n += len(p)
+	}
+	out := make([]colSealItem, 0, n)
+	for depth := 0; len(out) < n; depth++ {
+		for _, p := range per {
+			if depth < len(p) {
+				out = append(out, p[len(p)-1-depth])
+			}
+		}
+	}
+	return out
 }
 
 // defaultColumnarBudget is how many sealed segments one maintenance pass rewrites into columnar

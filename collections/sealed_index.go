@@ -456,7 +456,19 @@ func (c *Collection) installSidecar(sh *shard, seg *segment, path string, contai
 	// (SidecarSizes, IndexSizes) hold the read lock while they do; pinned scan readers are handled
 	// by the pin drain instead.
 	sh.mu.Lock()
+	// An eviction done under the index being replaced still holds: the segment's records, and so
+	// its keys and offsets, are the same ones, and anything that could have put a directory entry
+	// back into this segment since (a splice, a directory rebuild) clears keysEvicted. Carrying it
+	// over is what keeps a columnarized segment -- evicted under its in-RAM index at the swap, then
+	// given this file-backed one -- from being walked a second time by the next eviction pass.
+	evicted := false
+	if prev := seg.keyIdx.Load(); prev != nil && seg.keysEvicted.Load() == prev && prev.count == ki.count {
+		evicted = true
+	}
 	seg.keyIdx.Store(ki)
+	if evicted {
+		seg.keysEvicted.Store(ki)
+	}
 	// The durable index supersedes any provisional one built at seal time; drop it so the heap
 	// copy is not retained for the life of the segment.
 	seg.keyIdxMem.Store(nil)

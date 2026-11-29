@@ -937,9 +937,16 @@ func TestBaseSchemaDriftConvergesSidecars(t *testing.T) {
 		want++
 	}
 	served := 0
+	// Segments sealed after the first enable are columnarized at seal under the schema WITHOUT Y, so
+	// adopting Y makes every one of them stale, and recolumnarizeStale brings them current at the
+	// budget per pass. The bound is therefore the stale backlog over the budget, measured once Y is
+	// adopted, plus slack -- not a fixed pass count, which assumed those segments were row-form with
+	// a sidecar block the unbudgeted cover step rebuilt in one go.
+	limit := 200
+	limitSet := false
 	for pass := 1; ; pass++ {
-		if pass > 200 {
-			t.Fatal("did not converge")
+		if pass > limit {
+			t.Fatalf("did not converge in %d passes", limit)
 		}
 		before := payloads(c)
 		c.BuildAndEnableSchemaScan(2000, 8)
@@ -966,6 +973,10 @@ func TestBaseSchemaDriftConvergesSidecars(t *testing.T) {
 					t.Fatalf("pass %d: %s = %d, want %d", pass, name, n, want)
 				}
 			}
+		}
+		if !limitSet && schemaHas(c, "Y") {
+			limitSet = true
+			limit = pass + c.staleSegmentCount(c.schemaScan.Load())/driftBudget + 20
 		}
 		if schemaHas(c, "Y") && c.staleSegmentCount(c.schemaScan.Load()) == 0 {
 			if pass < 2 {

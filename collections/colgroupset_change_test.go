@@ -105,6 +105,10 @@ func gscGroup(t *testing.T, c *Collection, names []string) *colGroup {
 func gscBuild(t *testing.T, c *Collection, put func(i int)) {
 	t.Helper()
 	c.colBudget = 1 << 20
+	// The fixture is a store columnarized by two maintenance passes under two group sets. Segments
+	// columnarized at seal would take the wide set the moment phase 2 seals and leave the second pass
+	// nothing to do, so the seal-time worker is off here.
+	c.colSealMode.Store(int32(colSealOff))
 	for i := 0; i < gscNPhase; i++ {
 		put(i)
 	}

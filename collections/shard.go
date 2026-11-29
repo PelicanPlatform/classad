@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,13 @@ type shard struct {
 	// the fragments to collapse are in the old one. Both are written under the write lock.
 	sealedPending atomic.Bool
 	pendingSeal   []*segment
+
+	// colSealQ names the segments sealed since the last seal-time columnarization hook ran, and
+	// colSealPending flags that it is non-empty. Like pendingSeal they are filled under the write
+	// lock by writeRecord and drained after the commit (Collection.columnarizeAtSeal), which decides
+	// whether each segment is handed to the columnarizing worker. See colseal.go.
+	colSealQ       []*segment
+	colSealPending atomic.Bool
 
 	// needsSealIndex marks that this shard has a sealed segment with no key index yet. It gates
 	// the post-commit index build so that a commit which sealed nothing pays one atomic load
@@ -606,6 +614,10 @@ func (sh *shard) writeRecord(seq uint64, next loc, key, ad []byte, codec Codec, 
 			// runs it on the way out.
 			sh.sealedPending.Store(true)
 			sh.pendingSeal = append(sh.pendingSeal, sh.act)
+			// And it may be columnarized right away, which is likewise decided after the commit,
+			// off this lock (colseal.go).
+			sh.colSealQ = append(sh.colSealQ, sh.act)
+			sh.colSealPending.Store(true)
 			// And it needs a key index, which the durable reindex pass will not get to for a
 			// while. Flagged rather than built here: this runs under the shard WRITE lock, on
 			// the path every commit takes.
@@ -1015,6 +1027,17 @@ func (sh *shard) dropDirtySegs(deadSet map[uint32]struct{}) {
 			}
 		}
 		sh.dirtySup = kept
+	}
+}
+
+// dropDirtySeg removes one segment from the pending-sync lists by identity: a single-segment rewrite
+// is replacing it, and its mapping goes once its pins drain. Caller holds the write lock.
+func (sh *shard) dropDirtySeg(seg *segment) {
+	if len(sh.dirty) > 0 {
+		sh.dirty = slices.DeleteFunc(sh.dirty, func(s *segment) bool { return s == seg })
+	}
+	if len(sh.dirtySup) > 0 {
+		sh.dirtySup = slices.DeleteFunc(sh.dirtySup, func(s supRef) bool { return s.seg == seg })
 	}
 }
 

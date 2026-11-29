@@ -433,7 +433,9 @@ func (c *Collection) rebuildStaleSidecarsN(budget int) int {
 		if total >= budget || c.maintStopping() {
 			break
 		}
-		segs := sh.pinSealed(func(seg *segment) bool { return !seg.columnarized() && k.segStale(seg) })
+		segs := sh.pinSealed(func(seg *segment) bool {
+			return !seg.columnarized() && !seg.colPending.Load() && k.segStale(seg)
+		})
 		done := 0
 		func() {
 			defer func() { unpinAll(segs[done:]) }()

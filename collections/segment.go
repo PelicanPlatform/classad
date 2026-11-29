@@ -300,6 +300,13 @@ type segment struct {
 	// spliceDeadFromChain), so the next pass walks it again.
 	keysEvicted atomic.Pointer[mmapKeyIndex]
 
+	// colPending marks a sealed segment handed to the seal-time columnarizing worker and not yet
+	// rewritten. While it is set no sidecar columnar block is built for the segment
+	// (colBlobForSeg, coverSealedSegments): the rewrite is about to store the same columns inside
+	// the segment, and a sidecar copy would be compressed and written only to be stranded.
+	// In memory only; a segment the worker never reaches is an ordinary row-form segment.
+	colPending atomic.Bool
+
 	// keyIdxMem is a PROVISIONAL key index, built on the Go heap when the segment seals and
 	// consulted only while keyIdx is nil. The durable index is written by a reindex pass, not at
 	// seal time, which left a window after every seal in which the sealed-segment probe had

@@ -187,7 +187,12 @@ type Options struct {
 	// Budgeted rather than unbounded because turning it on over an existing archive rewrites every
 	// sealed segment once, and at history scale doing that in a single pass is hours of I/O and a
 	// flushed page cache -- the same failure a retrain caused when it resealed a whole archive.
-	// Each segment is rewritten at most once, so a bounded budget still converges.
+	// Each segment is rewritten at most once, so a bounded budget still converges. The pass takes
+	// the newest segments first, round-robin across shards.
+	//
+	// The budget is for that backlog only. A segment that seals while a schema is committed is
+	// columnarized right away by a background worker, unbudgeted, rather than waiting its turn
+	// behind the backlog (colseal.go). A negative value disables that too.
 	ColumnarSegmentBudget int
 	// RemnantDictionary decides whether columnarizing a segment also stores, per row group, the
 	// non-literal values its records repeat -- expressions, nested records and lists such as a
@@ -621,12 +626,14 @@ type Collection struct {
 	requireMu        sync.Mutex
 	require          schemaRequireSet
 	requireReport    atomic.Pointer[schemaRequireReport]
-	groupSchemaCount int     // Options.GroupSchemaCount
-	groupStability   int     // Options.GroupStabilityRuns
-	groupJac         float64 // Options.GroupMergeJaccard
-	colBudget        int     // Options.ColumnarSegmentBudget
-	remDict          int     // Options.RemnantDictionary
-	listMoves        int     // Options.MoveListColumns
+	groupSchemaCount int           // Options.GroupSchemaCount
+	groupStability   int           // Options.GroupStabilityRuns
+	groupJac         float64       // Options.GroupMergeJaccard
+	colBudget        int           // Options.ColumnarSegmentBudget
+	colSeal          colSealWorker // seal-time columnarization (colseal.go)
+	colSealMode      atomic.Int32  // a colSealModeT; a test seam (colseal.go)
+	remDict          int           // Options.RemnantDictionary
+	listMoves        int           // Options.MoveListColumns
 	// rowGroupBytes is Options.RowGroupBytes, settable at runtime (SetRowGroupBytes) because it only
 	// governs row groups sealed from now on -- blocks already written record their own layout. Atomic
 	// because every scan that seals a segment reads it.
@@ -1237,6 +1244,7 @@ func (c *Collection) Update(batch []AdUpdate) error {
 	}
 	c.indexSealedSegments()  // see Put
 	c.collapseSealedChains() // see Put: a seal here must schedule its own drain
+	c.columnarizeAtSeal()    // see Put
 	err := c.writeError()
 	if err == nil && len(c.ordered) > 0 {
 		for i := range batch {
@@ -1304,6 +1312,9 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	// until some later transaction happened along -- and a restart in between stranded every
 	// fragment in the sealed segment.
 	c.collapseSealedChains()
+	// And a segment that sealed is columnarized now, in the background, rather than at the next
+	// maintenance pass. After the collapse, so the segment it hands over holds no live delta.
+	c.columnarizeAtSeal()
 	err = c.writeError()
 	if err == nil {
 		c.maintainOrdered(key, ad)

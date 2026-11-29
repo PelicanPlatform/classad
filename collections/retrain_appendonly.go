@@ -142,6 +142,7 @@ func (c *Collection) internSealedLocked() {
 			// target -- defensive against a concurrent reseal/rotate.
 			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
 				sh.segs[src.id] = newseg
+				sh.replaceQueuedSealLocked(src, newseg) // columnarize the interned copy at seal (colseal.go)
 				swapped = true
 				if src.retire() {
 					toReap = append(toReap, src)

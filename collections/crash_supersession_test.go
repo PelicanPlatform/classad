@@ -81,16 +81,25 @@ func lastDeleteMarker(t *testing.T, c *Collection) (path string, off, tl uint32)
 
 // liveImage copies the store's files as they stand in the page cache: everything written, durable
 // or not. A test then takes back what a crash would have lost.
+//
+// maintMu is held as well, which freezes the seal-time columnarizing worker between segments: its
+// rewrite renames and unlinks files outside the shard locks, and a copy racing that fails on a file
+// that vanished between the directory read and the open. The states inside one rewrite are covered by
+// TestSealColumnarizeCrashBetweenSealAndConversion. Released by defer, so a failed copy cannot leave
+// the locks held and wedge the Close that follows.
 func liveImage(t *testing.T, c *Collection, dir string) string {
 	t.Helper()
+	c.maintMu.Lock()
+	defer c.maintMu.Unlock()
 	for _, sh := range c.shards {
 		sh.mu.RLock()
 	}
-	img := copyTree(t, dir)
-	for _, sh := range c.shards {
-		sh.mu.RUnlock()
-	}
-	return img
+	defer func() {
+		for _, sh := range c.shards {
+			sh.mu.RUnlock()
+		}
+	}()
+	return copyTree(t, dir)
 }
 
 // patchImage overwrites bytes of a file in an image, addressed by the live file's path.
