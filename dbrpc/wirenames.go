@@ -362,9 +362,6 @@ func WithRecvStats(ctx context.Context, s *RecvStats) context.Context {
 }
 
 func recvStatsFrom(ctx context.Context) *RecvStats {
-	if ctx == nil {
-		return nil
-	}
 	if s, ok := ctx.Value(recvStatsKey{}).(*RecvStats); ok {
 		return s
 	}

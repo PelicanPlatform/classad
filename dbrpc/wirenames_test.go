@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -1254,5 +1255,148 @@ func TestWireNamesCancelledStreamLeavesTheConnectionWhole(t *testing.T) {
 
 	if again := op.collect(t, f.names); !slices.Equal(again, want) {
 		t.Fatal("a names stream after the cancelled one decodes differently from the inline stream")
+	}
+}
+
+// wnFakePeer is a client whose server is this test: it advertises every feature this build has
+// and answers each request with the frames reply builds, so a test can send what no correct
+// server would. Cancel frames are read and ignored.
+func wnFakePeer(t *testing.T, reply func(id uint64) [][]byte) *Client {
+	t.Helper()
+	cconn, sconn := netPipe()
+	c := NewClient(cconn, WithPeerSessionAttrs(sessionAttrsFor(serverFeatures)))
+	go func() {
+		for {
+			req, err := sconn.ReadMsg()
+			if err != nil {
+				return
+			}
+			id, o, _, ok := reqHeader(req)
+			if !ok || o == opCancel {
+				continue
+			}
+			for _, fr := range reply(id) {
+				if sconn.WriteMsg(fr) != nil {
+					return
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() { c.Close(); _ = sconn.Close() })
+	return c
+}
+
+// A names stream the client cannot read is refused with errWireNames on every op: a trailer
+// whose count the frame cannot hold, and a row naming an id the stream never sent. Neither is
+// something a server of this build sends.
+func TestWireNamesClientRefusesAMalformedStream(t *testing.T) {
+	ad, err := parser.ParseClassAd(`[ A = 1; B = "x" ]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inlineRow := wire.EncodeInline(nil, ad)
+	far := wire.NewInternTable()
+	for i := 0; i < 50; i++ {
+		far.Intern(fmt.Sprintf("Pad%d", i))
+	}
+	strayRow := wire.Encode(nil, ad, far) // ids from 50 up: never sent
+	badTrailer := func(b []byte) []byte { return putI32(b, 1<<30) }
+	noNames := func(b []byte) []byte { return putI32(b, 0) }
+
+	batch := func(row []byte, trailer func([]byte) []byte) func(uint64) [][]byte {
+		return func(id uint64) [][]byte {
+			fr := putI32(respHead(id, stStream), 1)
+			fr = trailer(putBytes(fr, row))
+			return [][]byte{fr, respHead(id, stStreamEnd)}
+		}
+	}
+	topk := func(row []byte, trailer func([]byte) []byte) func(uint64) [][]byte {
+		return func(id uint64) [][]byte {
+			fr := putI32(respHead(id, stStream), 2)
+			fr = putI32(append(fr, topKItemGroup), 0)
+			fr = putBytes(append(fr, topKItemRow), row)
+			return [][]byte{trailer(fr), respHead(id, stStreamEnd)}
+		}
+	}
+	ctx := context.Background()
+	ops := []struct {
+		name  string
+		frame func(row []byte, trailer func([]byte) []byte) func(uint64) [][]byte
+		run   func(c *Client) error
+	}{
+		{"QueryRawWire", batch, func(c *Client) error {
+			return c.QueryRawWireStream(ctx, "t", "true", []string{"A"}, 0, false, func([]byte) bool { return true })
+		}},
+		{"JoinWire", batch, func(c *Client) error {
+			return c.JoinWire(ctx, JoinRequest{Spec: db.JoinSpec{Kind: db.JoinCross,
+				Left: db.JoinSide{Table: "a", Alias: "a"}, Right: db.JoinSide{Table: "b", Alias: "b"}}},
+				false, func([]byte) bool { return true })
+		}},
+		{"TopKRows", topk, func(c *Client) error {
+			_, err := c.TopKRowsPerGroupTable(ctx, "t", "true", TopKRowsSpec{
+				GroupCols: []db.GroupCol{{Attr: "A"}}, OrderBy: []TopKOrderTerm{{Attr: "A"}}, K: 1})
+			return err
+		}},
+	}
+	for _, op := range ops {
+		for _, tc := range []struct {
+			name    string
+			row     []byte
+			trailer func([]byte) []byte
+		}{{"trailer", inlineRow, badTrailer}, {"stray id", strayRow, noNames}} {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				c := wnFakePeer(t, op.frame(tc.row, tc.trailer))
+				if err := op.run(c); !errors.Is(err, errWireNames) {
+					t.Fatalf("err = %v, want errWireNames", err)
+				}
+			})
+		}
+	}
+}
+
+// A join request carrying a wire-row flag this server does not know is refused before any row,
+// as opQueryRawWireOpts refuses one, so the client falls back instead of reading rows that lack it.
+func TestWireNamesJoinUnknownFlagIsRefused(t *testing.T) {
+	f := newWNFixture(t, 10)
+	req := JoinRequest{Spec: db.JoinSpec{Kind: db.JoinCross,
+		Left:  db.JoinSide{Table: "jobs", Alias: "j", Project: []string{"ClusterId"}},
+		Right: db.JoinSide{Table: "starts", Alias: "s", Project: []string{"StartHost"}}}}
+	send := func(flags byte) int32 {
+		build := joinFrameOp(req, opJoinWire, joinLayout(0), true, false, false)
+		_, ch, _, err := f.names.callStream(context.Background(), func(id uint64) []byte {
+			return putU8(putU8(build(id), 0), flags)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A refusal is a single frame with no stream terminator after it, so read until the
+		// terminator only when the first frame is a row batch.
+		_, first, _, ok := respHeader(<-ch)
+		if !ok {
+			t.Fatal("unparseable first frame")
+		}
+		if first == stStream {
+			for range ch {
+			}
+		}
+		return first
+	}
+	if st := send(byte(wireFlagNames)); st != stStream {
+		t.Fatalf("the known flag got status %d, want rows", st)
+	}
+	if st := send(1 << 2); st != stBadReq {
+		t.Errorf("an unknown flag got status %d, want stBadReq", st)
+	}
+}
+
+// A projection naming an attribute twice seeds the table with it once, on both ends.
+func TestWireNamesDuplicateProjection(t *testing.T) {
+	f := newWNFixture(t, 300)
+	attrs := []string{"Owner", "ClusterId", "Owner", "MemoryUsage", "ClusterId"}
+	op := wnOp{name: "dup", ordered: true, run: func(c *Client, y func([]byte) bool) error {
+		return c.QueryRawWireRefsStream(context.Background(), "history", "true", attrs, 0, false, y)
+	}}
+	if got, want := op.collect(t, f.names), op.collect(t, f.plain); !slices.Equal(got, want) {
+		t.Fatal("a duplicated projection decodes differently on the names stream")
 	}
 }

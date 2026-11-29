@@ -134,17 +134,11 @@ func appendInternedNoHot(dst []byte, c *cursor, t NameInterner, n uint64) ([]byt
 	dst = append(dst, magicByte, formatVer, 0 /* interned: no flags */)
 	dst = binary.AppendUvarint(dst, 0) // hot header: empty
 	dst = binary.AppendUvarint(dst, n)
-	for i := uint64(0); i < n && c.ok; i++ {
+	for i := uint64(0); i < n; i++ {
 		name := c.readNameBytes()
-		if !c.ok {
+		if !c.ok || !appendNameID(c, &dst, t, name) || !transcodeNode(c, &dst, t, 0) {
 			return dst[:base], false
 		}
-		if !appendNameID(c, &dst, t, name) || !transcodeNode(c, &dst, t, 0) {
-			return dst[:base], false
-		}
-	}
-	if !c.ok {
-		return dst[:base], false
 	}
 	return dst, true
 }

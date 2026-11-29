@@ -2,8 +2,10 @@ package wire
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
+	"github.com/PelicanPlatform/classad/collections/crypt"
 	"github.com/PelicanPlatform/classad/parser"
 )
 
@@ -95,6 +97,82 @@ func TestAppendInternedFromInlineWithRefusal(t *testing.T) {
 		out, ok := AppendInternedFromInlineWith(dst, Ad(inline), &exactNames{ids: map[string]uint32{}, limit: limit})
 		if ok || string(out) != "prefix" {
 			t.Fatalf("limit %d of %d names: ok=%v, dst %q", limit, len(full.names), ok, out)
+		}
+	}
+}
+
+// What AppendInternedFromInlineWith refuses, each leaving dst as passed: an ad already interned, a
+// standalone ad, one carrying a sealed value, and every truncation of a good one. An inline ad with
+// a hot header is accepted, the header dropped.
+func TestAppendInternedFromInlineWithDeclines(t *testing.T) {
+	ad, err := parser.ParseClassAd(transcodeWithSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inline := EncodeInline(nil, ad)
+	declined := func(name string, src []byte) {
+		t.Helper()
+		out, ok := AppendInternedFromInlineWith([]byte("prefix"), Ad(src), &exactNames{ids: map[string]uint32{}})
+		if ok || string(out) != "prefix" {
+			t.Errorf("%s: ok=%v, dst %q; want refused and dst untouched", name, ok, out)
+		}
+	}
+	declined("interned", Encode(nil, ad, NewInternTable()))
+	declined("standalone", EncodeStandalone(ad))
+	declined("empty", nil)
+	for n := 3; n < len(inline); n++ {
+		declined(fmt.Sprintf("truncated to %d of %d bytes", n, len(inline)), inline[:n])
+	}
+
+	dek, err := crypt.NewDEK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := EncodeInlineWithHotEnc(nil, ad, nil, func(n string) bool { return n == "Nested" }, dekSealer{dek})
+	declined("sealed value", sealed)
+
+	// A hot header names the hot attributes by hash; the interned form has none, and the rest of the
+	// ad is the same as without it.
+	withHot := EncodeInlineWithHot(nil, ad, map[string]struct{}{"owner": {}, "requestmemory": {}})
+	if bytes.Equal(withHot, inline) {
+		t.Fatal("the hot set did not produce a hot header")
+	}
+	ia, ib := &exactNames{ids: map[string]uint32{}}, &exactNames{ids: map[string]uint32{}}
+	a, okA := AppendInternedFromInlineWith(nil, Ad(withHot), ia)
+	b, okB := AppendInternedFromInlineWith(nil, Ad(inline), ib)
+	if !okA || !okB {
+		t.Fatalf("refused (ok %v %v)", okA, okB)
+	}
+	if a[3] != 0 {
+		t.Error("the interned ad kept a hot header")
+	}
+	adA, errA := DecodeResolve(a, ia.resolve)
+	adB, errB := DecodeResolve(b, ib.resolve)
+	if errA != nil || errB != nil || render(adA) != render(adB) {
+		t.Errorf("the hot header changed the ad (%v, %v):\n %s\n %s", errA, errB, render(adA), render(adB))
+	}
+}
+
+// Ad.Interned reads the header and nothing else: an interned ad yes; an inline ad, a short or
+// foreign buffer no.
+func TestAdInterned(t *testing.T) {
+	ad, err := parser.ParseClassAd(`[ A = 1 ]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		b    []byte
+		want bool
+	}{
+		{"interned", Encode(nil, ad, NewInternTable()), true},
+		{"inline", EncodeInline(nil, ad), false},
+		{"short", []byte{magicByte, formatVer}, false},
+		{"bad magic", []byte{0x00, formatVer, 0}, false},
+		{"bad version", []byte{magicByte, formatVer + 1, 0}, false},
+	} {
+		if got := Ad(tc.b).Interned(); got != tc.want {
+			t.Errorf("%s: Interned() = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
