@@ -1580,8 +1580,11 @@ func (c *Collection) queryAs(q *vm.Query, redact bool) iter.Seq[*classad.ClassAd
 // caller's job, so one scan path serves both Query and QueryRaw. w aliases a
 // reused buffer -- emit must not retain it.
 func (c *Collection) scanShard(sh *shard, qp queryPlan, emit scanEmit) bool {
-	s0, wins := sh.snapshotFor(qp.phases())
+	// The zone prefix leaves out the leading segments zoneWalk would rule out one by one; they are
+	// counted as pruned, as zoneWalk would have counted them.
+	s0, wins, skipped := sh.snapshotZonedFor(qp.phases(), c, c.readScope(qp))
 	defer releaseWindowsFor(wins, qp.phases())
+	qp.stats.segments(skipped, skipped)
 	return c.scanWindows(s0, wins, qp, emit)
 }
 
@@ -1618,15 +1621,20 @@ func (c *Collection) scanWindows(s0 uint64, wins []segWindow, qp queryPlan, emit
 // records the pruning in qp.stats. A nil-zones window (the active segment, or any collection
 // without ZoneAttrs) is never prunable. The caller still releases every original window; this
 // only narrows what is walked.
+//
+// A window is ruled out on the query's required conjuncts or, for a query with a disjunctive plan,
+// when its zone map rules out every disjunct (zoneScopeExcludes): a match satisfies every probe of
+// some group, so a window no group can match holds none. Every access path -- this walk, the index
+// candidate walks, the parallel fan-out -- prunes the same windows, and the planner estimates over
+// exactly those (estimateCandidatesMany).
 func (c *Collection) zoneWalk(wins []segWindow, qp queryPlan) []segWindow {
 	walk := wins
-	if len(qp.probes) > 0 && c.hasZones.Load() {
+	if zs := c.readScope(qp); zs != nil {
 		m := qp.phases().Mark()
 		defer qp.phases().Record(PhaseZonePrune, m)
-		ct := qp.prunesCT()
 		walk = make([]segWindow, 0, len(wins))
 		for _, w := range wins {
-			if c.zoneExcludes(w, qp.probes, ct) {
+			if c.zoneScopeExcludes(w, zs) {
 				continue
 			}
 			walk = append(walk, w)

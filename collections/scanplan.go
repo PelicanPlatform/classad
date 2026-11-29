@@ -174,7 +174,7 @@ func (c *Collection) workerPlan(qp queryPlan) queryPlan {
 // prune with (empty: no usable index, so the caller full-scans).
 func (c *Collection) planQuery(qp queryPlan) []usableProbe {
 	c.demand.record(qp.probes)
-	return c.planRead(qp.probes)
+	return c.planRead(qp.probes, c.readScope(qp))
 }
 
 // readPlan is how a filtered read narrows its walk with the segment indexes: through the
@@ -221,7 +221,7 @@ func (c *Collection) planReadShape(qp queryPlan) readPlan {
 			for _, g := range plan {
 				c.demand.record(g.Probes)
 			}
-			if groups, ok := c.dnfReadPlan(plan); ok {
+			if groups, ok := c.dnfReadPlan(plan, c.readScope(qp)); ok {
 				return readPlan{plan: plan, groups: groups}
 			}
 		}
@@ -232,9 +232,9 @@ func (c *Collection) planReadShape(qp queryPlan) readPlan {
 // dnfReadPlan returns the index groups a read of the multi-group DNF plan uses, or false when
 // some disjunct has no index-usable probe (the union covers everything) or the estimated union is
 // nearly every record.
-func (c *Collection) dnfReadPlan(plan []vm.ProbeGroup) ([][]usableProbe, bool) {
+func (c *Collection) dnfReadPlan(plan []vm.ProbeGroup, zs *zoneScope) ([][]usableProbe, bool) {
 	groups, prunable := c.planIndexGroups(plan)
-	if !prunable || overSelectivityGate(c, groups) {
+	if !prunable || overSelectivityGate(c, groups, zs) {
 		return nil, false
 	}
 	if live, none := liveGroups(groups); !none {

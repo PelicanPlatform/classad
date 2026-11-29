@@ -19,6 +19,8 @@ type shard struct {
 	dir  map[uint64]loc // key hash -> head of bucket chain (pointer-free value)
 	segs []*segment     // indexed by segment id (id == index)
 	act  *segment       // current append target
+	// zpre is the zone prefix for segs (zoneprefix.go), built on demand by the zone-scoped reads.
+	zpre atomic.Pointer[zonePrefix]
 
 	// cuCands is index catch-up's list of candidate segments, so finding them is not a walk of
 	// every segment on every read (catchUpCandidates). Every store into segs -- appending,
@@ -1137,13 +1139,19 @@ func (sh *shard) snapshotAt(s0 uint64) []segWindow {
 // scan never needs). This keeps a scan's cost proportional to the versions actually
 // visible at s0, so retained time-travel history does not slow current-time scans.
 // Caller holds the read lock.
-func (sh *shard) buildWindowsLocked(s0 uint64) []segWindow {
-	wins := make([]segWindow, 0, len(sh.segs))
+func (sh *shard) buildWindowsLocked(s0 uint64) []segWindow { return sh.buildWindowsFromLocked(s0, 0) }
+
+// buildWindowsFromLocked is buildWindowsLocked over the slots from `from` on: the slots below it are
+// neither pinned nor windowed. A zone-scoped snapshot (snapshotZoned) passes the prefix its zone maps
+// rule out whole.
+func (sh *shard) buildWindowsFromLocked(s0 uint64, from int) []segWindow {
+	from = min(from, len(sh.segs))
+	wins := make([]segWindow, 0, len(sh.segs)-from)
 	// A delta's base and a child's parent live in other segments of the same shard, so outside an
 	// append-only, unchained shard a window is proven only with the whole shard (see ctproof.go).
 	perSeg := sh.ctPerSegment()
 	shardFree := perSeg || sh.ctShardProvenLocked()
-	for _, seg := range sh.segs {
+	for _, seg := range sh.segs[from:] {
 		if seg == nil || seg.used == 0 || !seg.visibleAt(s0) {
 			continue
 		}
@@ -1201,15 +1209,6 @@ func releaseWindows(wins []segWindow) {
 	for i := range wins {
 		wins[i].seg.unpin()
 	}
-}
-
-// snapshotFor is snapshot timed as PhaseSnapshot into ph (nil: untimed). The read lock is taken
-// inside, so a scan that waits behind a writer shows the wait here.
-func (sh *shard) snapshotFor(ph *QueryPhases) (s0 uint64, wins []segWindow) {
-	m := ph.Mark()
-	s0, wins = sh.snapshot()
-	ph.Record(PhaseSnapshot, m)
-	return s0, wins
 }
 
 // releaseWindowsFor is releaseWindows timed as PhaseSnapshot into ph: dropping the last pin on a

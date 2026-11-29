@@ -60,8 +60,10 @@ func (c *Collection) gatherTasks() (tasks []scanTask, totalBytes int, release fu
 func (c *Collection) gatherTasksPruned(qp queryPlan) (tasks []scanTask, totalBytes int, release func()) {
 	var pinned [][]segWindow
 	ph := qp.phases() // the release closure captures this alone: capturing qp would move the plan to the heap
+	zs := c.readScope(qp)
 	for _, sh := range c.shards {
-		s0, wins := sh.snapshotFor(ph)
+		s0, wins, skipped := sh.snapshotZonedFor(ph, c, zs)
+		qp.stats.segments(skipped, skipped) // ruled out by the zone prefix (snapshotZoned)
 		if len(wins) == 0 {
 			continue
 		}

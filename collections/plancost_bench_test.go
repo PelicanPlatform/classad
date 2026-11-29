@@ -154,14 +154,18 @@ func BenchmarkArchivePlanCost(b *testing.B) {
 					continue
 				}
 				b.Run(fmt.Sprintf("segs=%d/%s/redact=%v/query", segs, qc.name, redact), func(b *testing.B) {
-					var plan float64
+					var plan, prune, snap float64
 					for b.Loop() {
 						st := &ScanStats{Phases: &QueryPhases{}}
 						for range a.QueryRawProjectedStats(q, planCostProjection(), false, redact, st) {
 						}
 						plan += float64(st.Phases.Dur[PhasePlan].Nanoseconds())
+						prune += float64(st.Phases.Dur[PhaseZonePrune].Nanoseconds())
+						snap += float64(st.Phases.Dur[PhaseSnapshot].Nanoseconds())
 					}
 					b.ReportMetric(plan/float64(b.N)/1e3, "plan-us/op")
+					b.ReportMetric(prune/float64(b.N)/1e3, "prune-us/op")
+					b.ReportMetric(snap/float64(b.N)/1e3, "snapshot-us/op")
 				})
 			}
 		}

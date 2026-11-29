@@ -855,19 +855,31 @@ const maxPushdownFrac = 0.95
 // estimate (e.g. the segment indexes aren't built yet) -- the caller must then NOT gate,
 // since it cannot tell whether the pushdown prunes.
 func (c *Collection) planFrac(groups [][]usableProbe) (frac float64, estimable bool) {
-	total := float64(c.Len())
-	if total <= 0 {
+	return c.planFracScoped(groups, nil)
+}
+
+// planFracScoped is planFrac for a read scoped by zs: candidates are estimated over the segments
+// the read walks -- a segment its zone maps rule out is never read, so its candidates are not the
+// read's -- and divided, as always, by the whole store's count. The denominator stays the store's
+// deliberately: once zone pruning has narrowed a read to a few segments, an index walk and a scan
+// of them read the same records, so the gate's verdict hardly moves the cost there, while a
+// denominator of the surviving records would flip such reads from indexed to scan and make a
+// probe's selectivity a share of a different set of segments for every query. With nothing ruled
+// out the estimate is exactly planFrac's.
+func (c *Collection) planFracScoped(groups [][]usableProbe, zs *zoneScope) (frac float64, estimable bool) {
+	if c.Len() <= 0 {
 		return 0, false
 	}
 	// Every probe of every group is estimated in one walk over the segments (estimateCandidatesMany),
-	// not one walk per probe; the arithmetic below is unchanged.
+	// not one walk per probe.
 	var flat []usableProbe
 	for _, g := range groups {
 		flat = append(flat, g...)
 	}
 	cands := make([]float64, len(flat))
 	covs := make([]bool, len(flat))
-	c.estimateCandidatesMany(flat, cands, covs)
+	c.estimateCandidatesMany(flat, cands, covs, zs)
+	total := float64(c.Len())
 	prodComplement := 1.0
 	sel := make([]float64, 0, 8)
 	k := 0
@@ -1028,8 +1040,8 @@ func (c *Collection) indexedMatches(job *classad.ClassAd, groups [][]usableProbe
 }
 
 // overSelectivityGate reports whether an estimable plan is above the pushdown cost gate.
-func overSelectivityGate(c *Collection, groups [][]usableProbe) bool {
-	frac, ok := c.planFrac(groups)
+func overSelectivityGate(c *Collection, groups [][]usableProbe, zs *zoneScope) bool {
+	frac, ok := c.planFracScoped(groups, zs)
 	return ok && frac > maxPushdownFrac
 }
 
