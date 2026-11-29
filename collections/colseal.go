@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Columnarizing a segment when it seals.
@@ -254,7 +255,10 @@ func (c *Collection) colSealConvertOne(it colSealItem) bool {
 		colSealSkipped.Add(1)
 		return false
 	}
-	c.maintMu.Lock()
+	if !c.lockMaintUnlessStopping() {
+		colSealSkipped.Add(1)
+		return false
+	}
 	defer c.maintMu.Unlock()
 	st := c.schemaScan.Load()
 	if !c.colSealEnabled() || st == nil || c.colSealStopping() {
@@ -284,6 +288,20 @@ func (c *Collection) colSealConvertOne(it colSealItem) bool {
 	colSealConverted.Add(1)
 	if c.dir == "" {
 		c.colSealIndexRAM(sh, seg)
+	}
+	return true
+}
+
+// lockMaintUnlessStopping takes maintMu for the worker, giving up if the collection starts closing
+// while it waits. A retrain or a merge holds maintMu for minutes, and teardown waits for the worker
+// (stopColSeal): a worker parked in a plain Lock would make Close wait out that whole pass, though
+// the segment it was waiting to rewrite is about to be abandoned anyway.
+func (c *Collection) lockMaintUnlessStopping() bool {
+	for !c.maintMu.TryLock() {
+		if c.colSealStopping() {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	return true
 }
@@ -325,6 +343,11 @@ func (c *Collection) colSealIndexRAM(sh *shard, src *segment) {
 
 // stopColSeal stops the worker and waits for it: no segment is mid-rewrite when it returns. Called by
 // teardown before anything is unmapped. A segment still queued keeps its row form.
+//
+// Waiting here cannot deadlock on a deferred Discard, whose teardown runs on the goroutine of the last
+// reader out (closeGate.release): the worker never enters the close gate, so it is never that reader
+// and never runs a teardown itself. What the wait can be held by is the one rewrite in progress, which
+// is bounded, or maintMu -- which the worker gives up on once closing starts (lockMaintUnlessStopping).
 func (c *Collection) stopColSeal() {
 	w := &c.colSeal
 	w.mu.Lock()

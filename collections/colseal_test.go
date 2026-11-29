@@ -1288,3 +1288,86 @@ func TestSealColumnarizeTruncateWhileQueued(t *testing.T) {
 		t.Errorf("Len = %d after reopen, want 50: truncated records came back", got)
 	}
 }
+
+// TestSealColumnarizeDeferredDiscard: a Discard deferred behind a reader is torn down on that reader's
+// goroutine when it releases, and the teardown's wait for the worker -- here held mid-rewrite --
+// completes once the rewrite does. The worker never enters the close gate, so it is never the
+// goroutine running that teardown.
+func TestSealColumnarizeDeferredDiscard(t *testing.T) {
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 800 {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFixtureSchema(t, c)
+	var once sync.Once
+	reached, release := make(chan struct{}), make(chan struct{})
+	colSealConvertHook = func(*segment) { once.Do(func() { close(reached); <-release }) }
+	defer func() { colSealConvertHook = nil }()
+	for i := 800; i < 2000; i++ {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-reached
+	if !c.AcquireRead() {
+		t.Fatal("reader not admitted")
+	}
+	if err = c.Discard(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		c.ReleaseRead() // the last reader out runs the deferred teardown, here
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("the teardown did not wait for the rewrite in progress")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the deferred teardown never finished: deadlocked on the worker")
+	}
+}
+
+// TestSealColumnarizeCloseDuringMaintenance: a worker waiting for maintMu behind a long maintenance
+// pass does not make Close wait out the pass; it abandons its queue once closing starts.
+func TestSealColumnarizeCloseDuringMaintenance(t *testing.T) {
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 800 {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFixtureSchema(t, c)
+	c.maintMu.Lock() // a retrain or merge in progress
+	for i := 800; i < 2000; i++ {
+		if err = c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			c.maintMu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case err = <-closed:
+		c.maintMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		c.maintMu.Unlock()
+		t.Fatal("Close waited on the maintenance pass the worker was queued behind")
+	}
+}
