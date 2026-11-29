@@ -715,7 +715,10 @@ func (c *Collection) ExplainQuery(q *vm.Query) QueryExplain {
 		TotalAds:    total,
 	}
 	var indexedAttrs []string // the usable probes' attributes, as the query spells them
-	ex.Probes, indexedAttrs = c.explainProbes(probes, usable, total)
+	// Estimates describe the segments the read walks: those its zone maps do not rule out, as
+	// planning prices them (readScope).
+	conjScope := c.queryScope(q, probes, q.ReadsCurrentTime())
+	ex.Probes, indexedAttrs = c.explainProbes(probes, usable, total, conjScope)
 	scan := "serial-scan"
 	if c.queryPar > 1 && !c.reverseScan {
 		scan = "parallel-scan" // a newest-first archive always walks serially (see queryAs)
@@ -730,7 +733,7 @@ func (c *Collection) ExplainQuery(q *vm.Query) QueryExplain {
 		dnfReason = ex.Reason
 		ex.Reason = ""
 	}
-	frac, gated := c.overReadGate(usable)
+	frac, gated := c.overReadGate(usable, conjScope)
 	switch {
 	case unsatisfiable(usable):
 		// A contradictory conjunct (`Memory < 1024 && Memory > 2048`) makes the whole
@@ -793,7 +796,11 @@ func (c *Collection) ExplainQuery(q *vm.Query) QueryExplain {
 // explainProbes describes probes, the conjuncts of one conjunction, against the configured
 // indexes: each probe's index status and selectivity (with usable, its planned form, supplying the
 // range merges), and the attributes of the usable ones, as the query spells them.
-func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, total int) ([]ProbeExplain, []string) {
+//
+// zs scopes the estimates to the segments the read walks (see estimateCandidatesMany): a probe's
+// candidates are counted over those segments, and its selectivity is that count's share of the
+// whole store, as the pushdown gate weighs it (planFracScoped).
+func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, total int, zs *zoneScope) ([]ProbeExplain, []string) {
 	merges := rangeMerges(usable)
 	var out []ProbeExplain
 	var indexedAttrs []string
@@ -807,7 +814,10 @@ func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, tota
 		}
 		up = applyMerge(merges, up, &pe)
 		if isUsable {
-			if cand, covered := c.estimateCandidates(up); covered {
+			var one [1]float64
+			var cov [1]bool
+			c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:], zs)
+			if cand := one[0]; cov[0] {
 				pe.HasSelectivity = true
 				pe.EstCandidates = clampEst(cand, total)
 				if total > 0 {
@@ -824,13 +834,14 @@ func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, tota
 // disjunctive path (dnfReadPlan) -- ex is then complete, as an "indexed-union" or an "empty" plan --
 // and false when it does not, leaving ex.Reason saying why for the caller's scan verdict.
 func (c *Collection) explainGroups(q *vm.Query, plan []vm.ProbeGroup, ex *QueryExplain) bool {
+	dnfScope := c.queryScope(q, q.Probes(), q.ReadsCurrentTime())
 	var attrs []string // per disjunct, its usable attributes joined with " and "
 	unusable := 0      // the first disjunct with no index-usable probe, 1-based; 0 for none
 	for i, g := range plan {
 		u := c.planIndex(g.Probes)
 		ge := GroupExplain{IndexUsable: len(u), Unsatisfiable: len(u) > 0 && unsatisfiable(u)}
 		var ga []string
-		ge.Probes, ga = c.explainProbes(g.Probes, u, ex.TotalAds)
+		ge.Probes, ga = c.explainProbes(g.Probes, u, ex.TotalAds, dnfScope)
 		ex.Groups = append(ex.Groups, ge)
 		attrs = append(attrs, strings.Join(ga, " and "))
 		if len(u) == 0 && unusable == 0 {
@@ -841,10 +852,10 @@ func (c *Collection) explainGroups(q *vm.Query, plan []vm.ProbeGroup, ex *QueryE
 		ex.Reason = fmt.Sprintf("full scan: disjunct %d of %d has no conjunct an index can use, so it could match any record", unusable, len(plan))
 		return false
 	}
-	groups, ok := c.dnfReadPlan(plan)
+	groups, ok := c.dnfReadPlan(plan, dnfScope)
 	if !ok {
 		all, _ := c.planIndexGroups(plan)
-		frac, _ := c.planFrac(all)
+		frac, _ := c.planFracScoped(all, dnfScope)
 		ex.Reason = fmt.Sprintf("full scan: the index union over %d disjuncts would hand the scan about %.0f%% of the records, "+
 			"over the %.0f%% at which an index walk stops paying", len(plan), 100*frac, 100*maxPushdownFrac)
 		return false
@@ -855,7 +866,7 @@ func (c *Collection) explainGroups(q *vm.Query, plan []vm.ProbeGroup, ex *QueryE
 		return true // EstVisited stays 0: no shard is opened
 	}
 	ex.Plan = "indexed-union"
-	c.explainIndexSegmentsGroups(q, plan, groups, ex)
+	c.explainIndexSegmentsGroups(q, groups, ex)
 	ex.Reason = fmt.Sprintf("index union over %d disjuncts (%s): %d of %d segments answer from postings, ~%d candidate records",
 		len(plan), strings.Join(attrs, " | "), ex.IndexSegments,
 		ex.IndexSegments+ex.IndexSkippedSegments+ex.UnindexedSegments+ex.ZonePrunedSegments, ex.EstCandidates)
@@ -891,14 +902,15 @@ func (c *Collection) compositeLabel(key string) string {
 // (groupsWindowIndex), proven empty by its index (skipsPrefixGroups), or answered from postings --
 // and the estimated candidates, per segment the sum over disjuncts of each one's smallest probe
 // estimate.
-func (c *Collection) explainIndexSegmentsGroups(q *vm.Query, plan []vm.ProbeGroup, groups [][]usableProbe, ex *QueryExplain) {
-	probes, ct, zoned := q.Probes(), q.ReadsCurrentTime(), c.hasZones.Load()
+func (c *Collection) explainIndexSegmentsGroups(q *vm.Query, groups [][]usableProbe, ex *QueryExplain) {
+	ct := q.ReadsCurrentTime()
+	zs := c.queryScope(q, q.Probes(), ct)
 	var cand float64
 	for _, sh := range c.shards {
 		_, wins := sh.snapshot()
 		live := sh.liveFractions(wins)
 		for i, w := range wins {
-			if zoned && (c.zoneExcludes(w, probes, ct) || c.zoneExcludesGroups(w, plan, ct)) {
+			if c.zoneScopeExcludes(w, zs) {
 				ex.ZonePrunedSegments++
 				continue
 			}
@@ -942,9 +954,9 @@ func (c *Collection) explainIndexSegmentsGroups(q *vm.Query, plan []vm.ProbeGrou
 // nearly every record (overReadGate), when walking the records in order is cheaper than
 // building and iterating the candidate set -- the candidates are a subset of the same walk,
 // so the scan never visits a record the index would have spared it.
-func (c *Collection) planRead(probes []vm.Probe) []usableProbe {
+func (c *Collection) planRead(probes []vm.Probe, zs *zoneScope) []usableProbe {
 	usable := c.planIndex(probes)
-	if _, gated := c.overReadGate(usable); gated {
+	if _, gated := c.overReadGate(usable, zs); gated {
 		return nil
 	}
 	return usable
@@ -956,18 +968,18 @@ func (c *Collection) planRead(probes []vm.Probe) []usableProbe {
 // Only an append-only archive is gated. The estimate reads every segment's index stats, which
 // is nothing beside an archive read but would be a real share of a point lookup on a mutable
 // table, where the candidate walk was never the slow part.
-func (c *Collection) overReadGate(usable []usableProbe) (frac float64, gated bool) {
+func (c *Collection) overReadGate(usable []usableProbe, zs *zoneScope) (frac float64, gated bool) {
 	if len(usable) == 0 || unsatisfiable(usable) || !c.appendOnly() {
 		return 0, false
 	}
-	frac, ok := c.planFrac([][]usableProbe{usable})
+	frac, ok := c.planFracScoped([][]usableProbe{usable}, zs)
 	return frac, ok && frac > maxPushdownFrac
 }
 
 // explainIndexSegments fills ex's per-segment index breakdown for an indexed plan of q, after
 // the zone pruning scanShardIndexed applies first.
 func (c *Collection) explainIndexSegments(q *vm.Query, usable []usableProbe, ex *QueryExplain) {
-	probes, ct, zoned := q.Probes(), q.ReadsCurrentTime(), c.hasZones.Load()
+	zs := c.queryScope(q, q.Probes(), q.ReadsCurrentTime())
 	var cand float64
 	for _, sh := range c.shards {
 		_, wins := sh.snapshot()
@@ -975,7 +987,7 @@ func (c *Collection) explainIndexSegments(q *vm.Query, usable []usableProbe, ex 
 		for i, w := range wins {
 			si := w.seg.readIdx()
 			switch {
-			case zoned && c.zoneExcludes(w, probes, ct):
+			case c.zoneScopeExcludes(w, zs):
 				ex.ZonePrunedSegments++
 			case si == nil || !si.covers(usable):
 				ex.UnindexedSegments++
@@ -1010,16 +1022,15 @@ func (c *Collection) explainIndexSegments(q *vm.Query, usable []usableProbe, ex 
 // total is every segment the walk saw, which a scan's own counts do not otherwise give:
 // it classifies only the segments it ruled out.
 func (c *Collection) explainZonePruned(q *vm.Query) (pruned, total int) {
-	probes := q.Probes()
-	if len(probes) == 0 || !c.hasZones.Load() {
+	zs := c.queryScope(q, q.Probes(), q.ReadsCurrentTime())
+	if zs == nil {
 		return 0, 0
 	}
-	ct := q.ReadsCurrentTime()
 	for _, sh := range c.shards {
 		_, wins := sh.snapshot()
 		for _, w := range wins {
 			total++
-			if c.zoneExcludes(w, probes, ct) {
+			if c.zoneScopeExcludes(w, zs) {
 				pruned++
 			}
 		}
@@ -1113,27 +1124,27 @@ func (c *Collection) probeIndexKind(p vm.Probe) (indexed bool, kind string, up u
 func (c *Collection) estimateCandidates(up usableProbe) (cand float64, covered bool) {
 	var one [1]float64
 	var cov [1]bool
-	c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:])
+	c.estimateCandidatesMany([]usableProbe{up}, one[:], cov[:], nil)
 	return one[0], cov[0]
 }
 
 // estimateCandidatesMany is estimateCandidates for every probe of ups at once, into cand and
-// covered (each len(ups)): cand[j] and covered[j] are exactly what estimateCandidates(ups[j])
-// returns over the same segments, the per-segment terms added in the same order.
+// covered (each len(ups)), over the segments a read scoped by zs walks: every visible segment for
+// a nil zs, else those its zone maps do not rule out (zoneScopeExcludes) -- the segments the read
+// will actually visit. cand[j] and covered[j] are what estimateCandidates(ups[j]) returns over
+// those segments, the per-segment terms added in the same order.
 //
 // It exists because the estimate is a walk over every segment, and a planner prices several
 // probes: one walk per probe made planning a read of a 1000-segment archive cost a pinned
 // snapshot, a live-fraction pass and an unpin pass per probe -- milliseconds a query, whatever it
-// returned. One walk serves them all.
-func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, covered []bool) {
+// returned. One walk serves them all, and on a zone-mapped archive it starts at the zone prefix's
+// cut, so it costs what the read keeps rather than what the archive holds.
+func (c *Collection) estimateCandidatesMany(ups []usableProbe, cand []float64, covered []bool, zs *zoneScope) {
 	for j := range ups {
 		cand[j], covered[j] = 0, false
 	}
-	if len(ups) == 0 {
-		return
-	}
 	for _, sh := range c.shards {
-		ews := sh.estWindows()
+		ews := sh.estWindows(c, zs)
 		for _, ew := range *ews {
 			if ew.si == nil {
 				continue
@@ -1162,18 +1173,38 @@ type estWindow struct {
 var estWindowPool = sync.Pool{New: func() any { return new([]estWindow) }}
 
 // estWindows pins and returns, under one read lock, every segment snapshot would window -- the
-// same visibility test (buildWindowsLocked) at the current commit sequence -- with its index and
-// live fraction (liveFractions' arithmetic). It is snapshot and liveFractions in one pass, without
-// the scan state (data, codec, zones, CurrentTime proofs) an estimate never reads. The caller must
-// releaseEstWindows the result.
-func (sh *shard) estWindows() *[]estWindow {
+// same visibility test (buildWindowsLocked) at the current commit sequence -- that zs does not rule
+// out, with its index and live fraction (liveFractions' arithmetic). It is snapshot, zone pruning
+// and liveFractions in one pass, without the scan state an estimate never reads. A ruled-out
+// segment is never pinned; the zone prefix's cut (snapshotZoned) is not even visited.
+// The caller must releaseEstWindows the result.
+func (sh *shard) estWindows(c *Collection, zs *zoneScope) *[]estWindow {
 	ews := estWindowPool.Get().(*[]estWindow) //nolint:errcheck // the pool's New returns exactly this type
 	out := (*ews)[:0]
 	sh.mu.RLock()
 	s0 := sh.commitSeq
-	for _, seg := range sh.segs {
+	from := 0
+	shardFree := false
+	if zs != nil {
+		if sh.appendOnly {
+			from = sh.zonePrefixLocked().cut(c, zs)
+		}
+		if zs.ct {
+			shardFree = sh.ctPerSegment() || sh.ctShardProvenLocked() // as buildWindowsLocked
+		}
+	}
+	for _, seg := range sh.segs[from:] {
 		if seg == nil || seg.used == 0 || !seg.visibleAt(s0) {
 			continue
+		}
+		if zs != nil {
+			w := segWindow{zones: seg.zones}
+			if zs.ct {
+				w.ctFree = shardFree && seg.ctProven(seg.used)
+			}
+			if c.zoneScopeExcludes(w, zs) {
+				continue
+			}
 		}
 		seg.pin() // no-op for RAM segments
 		var live float64
@@ -1860,8 +1891,9 @@ func (c *Collection) scanShardIndexed(sh *shard, usable []usableProbe, qp queryP
 		// so an impossible query costs no pins, no page faults, and no decompression.
 		return true
 	}
-	s0, wins := sh.snapshotFor(qp.phases())
+	s0, wins, skipped := sh.snapshotZonedFor(qp.phases(), c, c.readScope(qp))
 	defer releaseWindowsFor(wins, qp.phases())
+	qp.stats.segments(skipped, skipped) // ruled out by the zone prefix (snapshotZoned)
 	// Zone-prune before walking candidates, exactly as the scan does. The index's own
 	// per-segment skip (skipsPrefix) only reaches segments whose index covers the probe; a
 	// segment sealed before the attribute was indexed has no postings to consult and would
@@ -2140,8 +2172,9 @@ func (c *Collection) scanShardIndexedGroups(sh *shard, groups [][]usableProbe, p
 	if none {
 		return true // every disjunct is impossible: the union is empty
 	}
-	s0, wins := sh.snapshotFor(qp.phases())
+	s0, wins, skipped := sh.snapshotZonedFor(qp.phases(), c, c.readScope(qp))
 	defer releaseWindowsFor(wins, qp.phases())
+	qp.stats.segments(skipped, skipped) // ruled out by the zone prefix (snapshotZoned)
 	walk := c.zoneWalkGroups(wins, qp, plan)
 	visit, stopped := c.refVisitor(s0, qp, emit)
 	m := qp.phases().Mark()
@@ -2153,24 +2186,10 @@ func (c *Collection) scanShardIndexedGroups(sh *shard, groups [][]usableProbe, p
 	return !stopped()
 }
 
-// zoneWalkGroups is zoneWalk for a DNF plan: it drops the windows whose zone maps rule out the
-// query's required conjuncts or every disjunct of plan, and records the counts in qp.stats.
-func (c *Collection) zoneWalkGroups(wins []segWindow, qp queryPlan, plan []vm.ProbeGroup) []segWindow {
-	walk := wins
-	if c.hasZones.Load() {
-		m := qp.phases().Mark()
-		defer qp.phases().Record(PhaseZonePrune, m)
-		ct := qp.prunesCT()
-		walk = make([]segWindow, 0, len(wins))
-		for _, w := range wins {
-			if c.zoneExcludes(w, qp.probes, ct) || c.zoneExcludesGroups(w, plan, ct) {
-				continue
-			}
-			walk = append(walk, w)
-		}
-	}
-	qp.stats.segments(len(wins), len(wins)-len(walk))
-	return walk
+// zoneWalkGroups is zoneWalk for a DNF read. zoneWalk already rules windows out on the query's
+// disjunctive plan, which is the plan a DNF read was planned from.
+func (c *Collection) zoneWalkGroups(wins []segWindow, qp queryPlan, _ []vm.ProbeGroup) []segWindow {
+	return c.zoneWalk(wins, qp)
 }
 
 // scanShardCandidatesGroups visits a DNF plan's (vm.ProbePlan with more than one group)

@@ -110,14 +110,18 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 	// An attribute the sealing policy names never moves into a column, on either side of the split.
 	//
 	// The two halves read different forms of the same record: the block builder reads the record
-	// canonicalized (recordToInternedDict), which RE-SEALS every value the policy names, while the
-	// remnant pass below reads the stored bytes. For a record written before the policy was widened
-	// (SetEncryptedAttrs) the stored value is a literal in the clear and the canonical one is sealed,
-	// so asking storableInColumn of each form gave opposite answers: the block left the sealed form
-	// out, the remnant pass stripped the clear literal as "in the column", and the attribute was in
-	// neither -- every record of such a segment lost it, from every read path. Deciding by NAME, the
-	// same way on both sides, keeps the value in the record exactly as written. It also keeps a
-	// widened attribute's clear values out of a freshly written column.
+	// canonicalized (recordToInternedDict), while the remnant pass below reads the stored bytes. For a
+	// record written before the policy was widened (SetEncryptedAttrs) to cover an attribute, the
+	// stored value is a literal in the clear, and asking storableInColumn of each form separately went
+	// wrong both ways:
+	//   - an interned segment's records are canonicalized by a decode that RE-SEALS the value, so the
+	//     block left it out while the remnant pass stripped the clear literal as "in the column" -- the
+	//     attribute was in neither, and every record of the segment lost it from every read path;
+	//   - an inline segment's records are canonicalized by a transcode that copies the value as stored,
+	//     so the clear literal went into a freshly written column -- a new plaintext copy on disk of a
+	//     value the policy says is secret, with every read still correct.
+	// Deciding by NAME, the same way on both sides, keeps the value in the record exactly as written
+	// and out of any column, until a migration seals it.
 	//
 	// The policy is read once, so a widen landing mid-build cannot split the two halves either.
 	policy := c.encryptedAttrs()

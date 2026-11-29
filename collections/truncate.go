@@ -34,6 +34,7 @@ func (c *Collection) Truncate() {
 			}
 		}
 		sh.segs = nil
+		sh.segsChanged()
 		sh.act = nil
 		sh.dir = make(map[uint64]loc)
 		sh.dirty = nil

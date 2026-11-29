@@ -409,10 +409,10 @@ func (c *Collection) shardRuns(sh *shard, s0 uint64, after SeqCursor, qp queryPl
 		}
 	}
 	ct := qp.prunesCT()
-	if (len(qp.probes) > 0 || rp.disjunctive()) && c.hasZones.Load() {
+	if zs := c.readScope(qp); zs != nil { // the windows every walk of this query rules out (zoneWalk)
 		kept := walk[:0]
 		for _, w := range walk {
-			if !c.zoneExcludes(w, qp.probes, ct) && !c.zoneExcludesGroups(w, rp.plan, ct) {
+			if !c.zoneScopeExcludes(w, zs) {
 				kept = append(kept, w)
 			}
 		}

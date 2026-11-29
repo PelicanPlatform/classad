@@ -178,10 +178,17 @@ type ProbeGroup struct {
 // intersections. Because each group is an over-approximation of its disjunct and the
 // store re-verifies, the union is a sound candidate superset; a group with no probes
 // makes the plan un-prunable (the caller then full-scans).
+//
+// The result is computed once and shared by every caller, which must not modify it.
 func (q *Query) ProbePlan() []ProbeGroup {
 	if q == nil || q.prog == nil || q.prog.expr == nil {
 		return nil
 	}
+	q.planOnce.Do(func() { q.plan = q.computeProbePlan() })
+	return q.plan
+}
+
+func (q *Query) computeProbePlan() []ProbeGroup {
 	pc := q.probeCtx()
 	exprGroups := pc.distributeDNF(q.foldedExpr())
 	groups := make([]ProbeGroup, 0, len(exprGroups))

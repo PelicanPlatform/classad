@@ -761,6 +761,7 @@ func (c *Collection) releaseLoadedSegments() error {
 			}
 		}
 		sh.segs = nil
+		sh.segsChanged()
 		sh.act = nil
 	}
 	return errors.Join(errs...)
@@ -1042,6 +1043,7 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 		loaded[i].seg.id = uint32(i)
 		sh.segs = append(sh.segs, loaded[i].seg)
 	}
+	sh.segsChanged()
 	tm.MapSegments = time.Since(mapStart)
 	// Fast reopen: a clean Close leaves a directory snapshot; restore from it instead
 	// of scanning every record (rebuildDir). It is validated against the loaded
@@ -1876,6 +1878,9 @@ func (c *Collection) Close() error {
 	if !c.gate.closeNow() {
 		return nil
 	}
+	// Before the teardown, and not inside it: a deferred Discard's teardown runs on the last
+	// reader's goroutine, which may be a catch-up job, and stopping waits for jobs.
+	c.stopCatchUp()
 	return c.teardown(false)
 }
 
@@ -1888,6 +1893,9 @@ func (c *Collection) Close() error {
 // point a table of the same name may have recreated the very paths a late dir-snapshot
 // write would land on. Writing nothing is what makes deferring safe.
 func (c *Collection) Discard() error {
+	// Before beginClose: a job still in flight then releases the gate before any teardown is
+	// queued behind it, so it never runs the teardown it is being waited for from.
+	c.stopCatchUp()
 	if c.gate.beginClose(func() { _ = c.teardown(true) }) { //nolint:errcheck // nothing left to report it to: this runs as the close hook
 		return nil
 	}
@@ -1901,6 +1909,10 @@ func (c *Collection) teardown(discard bool) error {
 	// The seal-time columnarizing worker reads sealed segments off the shard lock and commits its
 	// rewrite into them, so it stops (finishing the segment in hand) before anything is flushed or
 	// unmapped. What it had queued keeps its row form; the backlog pass converts it after reopen.
+	//
+	// Unlike the catch-up job (stopCatchUp, which Close and Discard call BEFORE the teardown), it is
+	// safe to wait for here: a deferred Discard's teardown runs on the last reader's goroutine, and
+	// the worker never enters the close gate, so it is never that goroutine.
 	c.stopColSeal()
 	var firstErr error
 	// watchSeqs is each shard's commitSeq for the watch-epoch marker; watchClean is cleared by
@@ -1980,6 +1992,7 @@ func (c *Collection) teardown(discard bool) error {
 		// Segments a scan pinned stay alive through their windows until it unpins them.
 		sh.dir = nil
 		sh.segs = nil
+		sh.segsChanged()
 		sh.act = nil
 		sh.pendingSeal = nil
 		sh.colSealQ = nil

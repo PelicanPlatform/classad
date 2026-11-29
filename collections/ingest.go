@@ -62,6 +62,7 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 	}
 	c.indexSealedSegments()  // see Collection.Put
 	c.collapseSealedChains() // see Collection.Put: a seal here must schedule its own drain
+	c.noteWritten()          // see Collection.Put
 	c.columnarizeAtSeal()    // see Collection.Put
 	return c.writeError()
 }

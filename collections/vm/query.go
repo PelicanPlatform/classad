@@ -19,6 +19,10 @@ type Query struct {
 	// shared by every caller and must not be modified.
 	probesOnce sync.Once
 	probes     []Probe
+	// planOnce/plan memoize ProbePlan the same way, for the same reason: every zone-pruned walk
+	// asks for it. Shared and must not be modified.
+	planOnce sync.Once
+	plan     []ProbeGroup
 	// fold is set when the query reads an unscoped or MY CurrentTime; it holds the folded
 	// form (see Folded), compiled on first use.
 	fold *foldedQuery

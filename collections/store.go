@@ -613,6 +613,9 @@ type Collection struct {
 	// maintMu, which retrain/rotate/rewrite hold across their whole pass (and which those
 	// ops' internal reindexAfterCompaction must not re-take).
 	reindexMu sync.Mutex
+	// catchUp schedules the background extension of the unsealed segments' indexes after writes
+	// (index_catchup_bg.go).
+	catchUp catchUpSched
 
 	demand     *demandTracker // per-attribute query demand, for SuggestIndexes
 	demandHalf time.Duration  // Options.DemandHalfLife, verbatim (0 = default, <0 = no decay)
@@ -1244,6 +1247,7 @@ func (c *Collection) Update(batch []AdUpdate) error {
 	}
 	c.indexSealedSegments()  // see Put
 	c.collapseSealedChains() // see Put: a seal here must schedule its own drain
+	c.noteWritten()          // see Put
 	c.columnarizeAtSeal()    // see Put
 	err := c.writeError()
 	if err == nil && len(c.ordered) > 0 {
@@ -1312,6 +1316,9 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	// until some later transaction happened along -- and a restart in between stranded every
 	// fragment in the sealed segment.
 	c.collapseSealedChains()
+	// And it grows the write target's uncovered tail: schedule the index catch-up that keeps it
+	// short, so the next indexed read does not pay for it (index_catchup_bg.go).
+	c.noteWritten()
 	// And a segment that sealed is columnarized now, in the background, rather than at the next
 	// maintenance pass. After the collapse, so the segment it hands over holds no live delta.
 	c.columnarizeAtSeal()
@@ -1584,8 +1591,11 @@ func (c *Collection) queryAs(q *vm.Query, redact bool) iter.Seq[*classad.ClassAd
 // caller's job, so one scan path serves both Query and QueryRaw. w aliases a
 // reused buffer -- emit must not retain it.
 func (c *Collection) scanShard(sh *shard, qp queryPlan, emit scanEmit) bool {
-	s0, wins := sh.snapshotFor(qp.phases())
+	// The zone prefix leaves out the leading segments zoneWalk would rule out one by one; they are
+	// counted as pruned, as zoneWalk would have counted them.
+	s0, wins, skipped := sh.snapshotZonedFor(qp.phases(), c, c.readScope(qp))
 	defer releaseWindowsFor(wins, qp.phases())
+	qp.stats.segments(skipped, skipped)
 	return c.scanWindows(s0, wins, qp, emit)
 }
 
@@ -1622,15 +1632,20 @@ func (c *Collection) scanWindows(s0 uint64, wins []segWindow, qp queryPlan, emit
 // records the pruning in qp.stats. A nil-zones window (the active segment, or any collection
 // without ZoneAttrs) is never prunable. The caller still releases every original window; this
 // only narrows what is walked.
+//
+// A window is ruled out on the query's required conjuncts or, for a query with a disjunctive plan,
+// when its zone map rules out every disjunct (zoneScopeExcludes): a match satisfies every probe of
+// some group, so a window no group can match holds none. Every access path -- this walk, the index
+// candidate walks, the parallel fan-out -- prunes the same windows, and the planner estimates over
+// exactly those (estimateCandidatesMany).
 func (c *Collection) zoneWalk(wins []segWindow, qp queryPlan) []segWindow {
 	walk := wins
-	if len(qp.probes) > 0 && c.hasZones.Load() {
+	if zs := c.readScope(qp); zs != nil {
 		m := qp.phases().Mark()
 		defer qp.phases().Record(PhaseZonePrune, m)
-		ct := qp.prunesCT()
 		walk = make([]segWindow, 0, len(wins))
 		for _, w := range wins {
-			if c.zoneExcludes(w, qp.probes, ct) {
+			if c.zoneScopeExcludes(w, zs) {
 				continue
 			}
 			walk = append(walk, w)

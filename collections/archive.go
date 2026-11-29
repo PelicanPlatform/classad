@@ -1096,27 +1096,11 @@ func zonePrune(zones map[uint32]zoneRange, probes []vm.Probe, intern *wire.Inter
 		return false
 	}
 	for _, p := range probes {
-		if p.Nested() {
-			// A zone map holds one [min,max] per TOP-LEVEL attribute, so it has nothing to
-			// say about a nested path -- and an attribute that happens to be NAMED "Res.Mem"
-			// would answer in its place, ruling out segments that do hold matches.
-			continue
-		}
-		id, ok := intern.LookupID(p.Attr)
+		id, op, vals, ok := zoneProbe(p, intern)
 		if !ok {
 			continue
 		}
 		z, ok := zones[id]
-		if !ok {
-			continue
-		}
-		vals := probeFloats(p)
-		if len(vals) == 0 {
-			continue // non-numeric constraint: zone map can't rule it out
-		}
-		// Zones hold float64 bounds, so an integer probe past 2^53 prunes only on the
-		// widened operator (see floatKeyOp).
-		op, _, ok := floatKeyOp(p.Op, p.Vals)
 		if !ok {
 			continue
 		}
@@ -1125,6 +1109,31 @@ func zonePrune(zones map[uint32]zoneRange, probes []vm.Probe, intern *wire.Inter
 		}
 	}
 	return false
+}
+
+// zoneProbe resolves a probe to what a zone map can test it on: the attribute's interned id, the
+// operator and its numeric values. ok is false for a probe no zone map can rule anything out on.
+// zonePrune and the zone prefix (zoneprefix.go) both read probes through it, so the prefix cannot
+// prune on a probe the per-segment test would not.
+func zoneProbe(p vm.Probe, intern *wire.InternTable) (id uint32, op string, vals []float64, ok bool) {
+	if p.Nested() {
+		// A zone map holds one [min,max] per TOP-LEVEL attribute, so it has nothing to
+		// say about a nested path -- and an attribute that happens to be NAMED "Res.Mem"
+		// would answer in its place, ruling out segments that do hold matches.
+		return 0, "", nil, false
+	}
+	if id, ok = intern.LookupID(p.Attr); !ok {
+		return 0, "", nil, false
+	}
+	if vals = probeFloats(p); len(vals) == 0 {
+		return 0, "", nil, false // non-numeric constraint: zone map can't rule it out
+	}
+	// Zones hold float64 bounds, so an integer probe past 2^53 prunes only on the
+	// widened operator (see floatKeyOp).
+	if op, _, ok = floatKeyOp(p.Op, p.Vals); !ok {
+		return 0, "", nil, false
+	}
+	return id, op, vals, true
 }
 
 // zoneMayMatch reports whether a segment with the given [min,max] for an attribute could

@@ -906,6 +906,8 @@ func (tx *Txn) Commit() CommitResult {
 	// Give any segment this commit sealed a key index now, rather than leaving it unprobeable
 	// until the next reindex. See indexSealedSegments.
 	defer tx.c.indexSealedSegments()
+	// And schedule the index catch-up for the tail this commit grows (index_catchup_bg.go).
+	defer tx.c.noteWritten()
 	// One scratch buffer for every encode in this commit: each write's uncompressed wire bytes
 	// are alive only until the line that compresses them, so the next write can have the same
 	// buffer. It grows once to the widest ad in the batch instead of being reallocated per write.
