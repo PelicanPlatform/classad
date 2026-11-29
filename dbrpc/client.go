@@ -46,6 +46,9 @@ type Client struct {
 	// every newer feature as one the server lacks -- a statement about the server, made
 	// from a fact about this client. See featureRefusal.
 	peerAttrsGiven bool
+	// noWireNames keeps wire-row streams in the inline-names form even against a server that
+	// offers the name table (see wirenames.go). Set only by tests, to compare the two forms.
+	noWireNames bool
 
 	// Observer, if set before use, receives a timing breakdown for each completed unary
 	// call. It lets an embedder (e.g. a collector's Prometheus metrics) localize where a
@@ -93,6 +96,8 @@ type pending struct {
 	// queries) then serves a short result as if it were the whole answer. Guarded
 	// by Client.mu.
 	broken error
+	// recv is the caller's per-request byte count (WithRecvStats), nil when none was asked for.
+	recv *RecvStats
 }
 
 // NewClient runs the mux over conn. Close (or a transport error) fails all in-flight
@@ -144,6 +149,7 @@ func (c *Client) readLoop() {
 		if p == nil {
 			continue
 		}
+		p.recv.add(len(frame))
 		if p.stream && frameStatus(frame) == stStreamEnd {
 			close(p.ch)
 			continue
@@ -263,7 +269,7 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 		c.mu.Unlock()
 		return nil, CallStats{}, err
 	}
-	c.pending[id] = &pending{ch: ch, id: id, stream: stream}
+	c.pending[id] = &pending{ch: ch, id: id, stream: stream, recv: recvStatsFrom(ctx)}
 	c.mu.Unlock()
 	frame := build(id)
 	if c.sendExt {

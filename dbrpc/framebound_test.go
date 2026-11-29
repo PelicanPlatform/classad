@@ -560,7 +560,7 @@ func TestTopKRowsGroupHeadersStayUnderBudget(t *testing.T) {
 		}
 	}
 	frames, write := captureFrames()
-	writeTopKRows(1, groups, write)
+	writeTopKRows(1, groups, write, nil)
 	if got := batchedFrames(t, *frames, wireBatchBudget()); got != 2*len(groups) {
 		t.Fatalf("%d items in the frames, want %d", got, 2*len(groups))
 	}

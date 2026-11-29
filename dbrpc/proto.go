@@ -1183,7 +1183,7 @@ const (
 	// is refused with stBadReq before a single row, which is what makes a flag as safe to
 	// add as an opcode: a newer client asking for something this server cannot do finds out
 	// immediately instead of receiving rows that silently lack it.
-	wireFlagsKnown = wireFlagRefs
+	wireFlagsKnown = wireFlagRefs | wireFlagNames
 )
 
 // The item kinds of an opTopKRows reply stream. See that opcode for the framing.

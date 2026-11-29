@@ -428,6 +428,12 @@ func (a Ad) HotClosureComplete() bool {
 	return len(a) >= 3 && a[0] == magicByte && a[1] == formatVer && a[2]&flagHotClosure != 0
 }
 
+// Interned reports whether the ad is a well-formed header whose keys are interned ids rather
+// than inline names, so reading it needs the table the ids index.
+func (a Ad) Interned() bool {
+	return len(a) >= 3 && a[0] == magicByte && a[1] == formatVer && a[2]&flagInlineNames == 0
+}
+
 // AttrCount returns the number of attributes stored in the ad (0 if malformed). It
 // reads only the header (past the hot index), so it is cheap enough to gate width-
 // dependent decode strategies.

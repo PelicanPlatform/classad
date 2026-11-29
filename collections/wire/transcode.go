@@ -54,6 +54,9 @@ func AppendInternedFromInline(dst []byte, src Ad, t *InternTable, hot map[uint32
 	if !c.ok {
 		return dst, false
 	}
+	if len(hot) == 0 {
+		return appendInternedNoHot(dst, c, t, n)
+	}
 
 	entries := getScratch()
 	defer func() { putScratch(entries) }()
@@ -79,6 +82,67 @@ func AppendInternedFromInline(dst []byte, src Ad, t *InternTable, hot map[uint32
 	return frame(dst, 0 /* interned: no flags */, hots, int(n), entries), true
 }
 
+// NameInterner assigns the ids a transcode writes in place of names. A false ok refuses the
+// name, and the transcode then refuses the whole record -- which is how a caller holding a
+// bounded table declines a record that would grow it past its bound.
+type NameInterner interface {
+	InternName(name []byte) (id uint32, ok bool)
+}
+
+// InternName is InternBytes as a NameInterner. It never refuses.
+func (t *InternTable) InternName(name []byte) (uint32, bool) { return t.InternBytes(name), true }
+
+// AppendInternedFromInlineWith is AppendInternedFromInline with no hot header, taking its ids
+// from in. It reports false where AppendInternedFromInline does, and also when in refuses a name;
+// either way dst is returned as it was passed. Names in interned before the refusal stay
+// interned: a caller that wants them gone undoes them itself.
+func AppendInternedFromInlineWith(dst []byte, src Ad, in NameInterner) ([]byte, bool) {
+	var cBuf cursor
+	ok := src.bodyStartIn(&cBuf)
+	c := &cBuf
+	if !ok || !c.inline || src[2]&flagStandalone != 0 {
+		return dst, false
+	}
+	hotCount := c.uvarint()
+	for i := uint64(0); i < hotCount && c.ok; i++ {
+		c.uvarint()
+		c.uvarint()
+	}
+	n := c.uvarint()
+	if !c.ok {
+		return dst, false
+	}
+	return appendInternedNoHot(dst, c, in, n)
+}
+
+// appendNameID writes name's id, failing the cursor when t refuses the name.
+func appendNameID(c *cursor, out *[]byte, t NameInterner, name []byte) bool {
+	id, ok := t.InternName(name)
+	if !ok {
+		c.ok = false
+		return false
+	}
+	*out = binary.AppendUvarint(*out, uint64(id))
+	return true
+}
+
+// appendInternedNoHot is AppendInternedFromInline with no hot header. The header is then known
+// before any entry, so the entries are written straight into dst: no scratch region, no second
+// copy, and nothing allocated per record. On failure dst is returned as it was passed.
+func appendInternedNoHot(dst []byte, c *cursor, t NameInterner, n uint64) ([]byte, bool) {
+	base := len(dst)
+	dst = append(dst, magicByte, formatVer, 0 /* interned: no flags */)
+	dst = binary.AppendUvarint(dst, 0) // hot header: empty
+	dst = binary.AppendUvarint(dst, n)
+	for i := uint64(0); i < n; i++ {
+		name := c.readNameBytes()
+		if !c.ok || !appendNameID(c, &dst, t, name) || !transcodeNode(c, &dst, t, 0) {
+			return dst[:base], false
+		}
+	}
+	return dst, true
+}
+
 // transcodeNode copies one node from c to out, rewriting the inline-name variants into their
 // interned forms and leaving everything else byte-identical. It mirrors skipNode's grammar case
 // for case; a tag handled there and missed here would silently truncate a record, so the two are
@@ -86,7 +150,7 @@ func AppendInternedFromInline(dst []byte, src Ad, t *InternTable, hot map[uint32
 // transcodeOperands transcodes the next n operand nodes in order. Each call advances the cursor,
 // so these are n DIFFERENT nodes rather than one expression repeated, and it stops at the first
 // that refuses, as the chain of && it replaces did.
-func transcodeOperands(c *cursor, out *[]byte, t *InternTable, depth, n int) bool {
+func transcodeOperands(c *cursor, out *[]byte, t NameInterner, depth, n int) bool {
 	for range n {
 		if !transcodeNode(c, out, t, depth+1) {
 			return false
@@ -95,7 +159,7 @@ func transcodeOperands(c *cursor, out *[]byte, t *InternTable, depth, n int) boo
 	return true
 }
 
-func transcodeNode(c *cursor, out *[]byte, t *InternTable, depth int) bool {
+func transcodeNode(c *cursor, out *[]byte, t NameInterner, depth int) bool {
 	if !c.ok || depth > MaxDepth {
 		c.ok = false
 		return false
@@ -146,8 +210,7 @@ func transcodeNode(c *cursor, out *[]byte, t *InternTable, depth int) bool {
 			return false
 		}
 		*out = append(*out, nAttrRef, scope)
-		*out = binary.AppendUvarint(*out, uint64(t.InternBytes(name)))
-		return true
+		return appendNameID(c, out, t, name)
 
 	case nBinOp:
 		c.skip(1) // op id
@@ -199,7 +262,9 @@ func transcodeNode(c *cursor, out *[]byte, t *InternTable, depth int) bool {
 			return false
 		}
 		*out = append(*out, nFunc)
-		*out = binary.AppendUvarint(*out, uint64(t.InternBytes(name)))
+		if !appendNameID(c, out, t, name) {
+			return false
+		}
 		*out = binary.AppendUvarint(*out, n)
 		for i := uint64(0); i < n; i++ {
 			if !transcodeNode(c, out, t, depth+1) {
@@ -229,8 +294,7 @@ func transcodeNode(c *cursor, out *[]byte, t *InternTable, depth int) bool {
 		if !c.ok {
 			return false
 		}
-		*out = binary.AppendUvarint(*out, uint64(t.InternBytes(name)))
-		return true
+		return appendNameID(c, out, t, name)
 	case nParen:
 		if !copyFrom() {
 			return false
@@ -245,7 +309,7 @@ func transcodeNode(c *cursor, out *[]byte, t *InternTable, depth int) bool {
 
 // transcodeAdBody is transcodeNode for a nested record literal: the same key rewrite as the
 // top-level ad, with no hot header of its own (nested bodies never carry one).
-func transcodeAdBody(c *cursor, out *[]byte, t *InternTable, depth int) bool {
+func transcodeAdBody(c *cursor, out *[]byte, t NameInterner, depth int) bool {
 	if !c.ok || depth > MaxDepth {
 		c.ok = false
 		return false
@@ -266,7 +330,9 @@ func transcodeAdBody(c *cursor, out *[]byte, t *InternTable, depth int) bool {
 		if !c.ok {
 			return false
 		}
-		*out = binary.AppendUvarint(*out, uint64(t.InternBytes(name)))
+		if !appendNameID(c, out, t, name) {
+			return false
+		}
 		if !transcodeNode(c, out, t, depth) {
 			return false
 		}

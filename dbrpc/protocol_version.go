@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 12
+const ProtocolVersion = 13
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -249,6 +249,13 @@ const (
 	// sent one regardless would see nothing wrong while the server ran the stream to its end,
 	// which is exactly what the feature exists to stop.
 	FeatStreamCancel Feature = "streamcancel"
+
+	// FeatWireNames is the name-table form of a wire-row stream (wireFlagNames): rows with
+	// interned keys, against the request's projection plus names the stream sends once each.
+	// See wirenames.go. Postdates advertisement, so silence is a no -- and it must be, because
+	// an older server refuses the flag on opQueryRawWireOpts and IGNORES the trailing byte the
+	// other wire-row ops carry it in, answering inline rows the client would misread.
+	FeatWireNames Feature = "wirenames"
 )
 
 // featuresPredatingAdvertisement are the features that existed before a server advertised
@@ -295,6 +302,7 @@ var serverFeatures = []Feature{
 	FeatTopKRows,
 	FeatFrameExt,
 	FeatStreamCancel,
+	FeatWireNames,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar
