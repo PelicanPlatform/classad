@@ -50,9 +50,52 @@ type reqWriter struct {
 	// failed is set, under the connection's outMu, once a frame of this request could not be
 	// written. Atomic so the request's trace can read it afterwards without the lock.
 	failed atomic.Bool
+
+	// The rest is guarded by the connection's outMu.
+	//
+	// ended is set once a stStreamEnd for this request has been written, by anyone: after it,
+	// the request has answered and a cancel has nothing to end. cancelled is set when a
+	// client's cancel took effect (see cancelByClient); every frame the request writes after
+	// it is dropped, because the cancel already wrote the request's one terminator.
+	ended     bool
+	cancelled bool
+	// What reached the transport for this request, for its trace: frames and bytes written,
+	// the first error status among them (0 for none), and the frames dropped instead of
+	// written -- after a cancel, or after the request lost a frame.
+	frames   int
+	bytes    int64
+	firstErr int32
+	dropped  int
 }
 
 func (rw *reqWriter) write(b []byte) { rw.sc.send(b, rw) }
+
+// wrote records a frame of this request that reached the transport. Called under outMu.
+func (rw *reqWriter) wrote(b []byte) {
+	rw.frames++
+	rw.bytes += int64(len(b))
+	switch st := frameStatus(b); {
+	case st == stStreamEnd:
+		rw.ended = true
+	case st < 0 && rw.firstErr == 0:
+		rw.firstErr = st
+	}
+}
+
+// writeStats is what the request put on the wire, read once its handler has returned.
+type writeStats struct {
+	frames    int
+	bytes     int64
+	firstErr  int32
+	dropped   int
+	cancelled bool
+}
+
+func (rw *reqWriter) stats() writeStats {
+	rw.sc.outMu.Lock()
+	defer rw.sc.outMu.Unlock()
+	return writeStats{frames: rw.frames, bytes: rw.bytes, firstErr: rw.firstErr, dropped: rw.dropped, cancelled: rw.cancelled}
+}
 
 // send writes one reply frame. rw is the request it belongs to, or nil for a frame written
 // outside a dispatched request -- a refusal from the read loop, an inline restore reply -- each
@@ -71,7 +114,8 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 	// request's error through this same path, and every other request on the connection needs
 	// it too.
 	defer sc.outMu.Unlock()
-	if rw != nil && rw.failed.Load() {
+	if rw != nil && (rw.failed.Load() || rw.cancelled) {
+		rw.dropped++
 		return
 	}
 	if h := writeHook.Load(); h != nil {
@@ -79,6 +123,9 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 	}
 	err := sc.conn.WriteMsg(b)
 	if err == nil {
+		if rw != nil {
+			rw.wrote(b)
+		}
 		return
 	}
 	reqID, ok := frameReqID(b)
@@ -92,11 +139,18 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 			"req", reqID, "bytes", len(b), "peer", sc.opts.Peer, "err", err)
 		msg := fmt.Sprintf("%sa %d-byte reply frame was refused by the transport (%v); the request failed rather than answer without it",
 			frameTooLargePrefix, len(b), err)
-		werr := sc.conn.WriteMsg(respErr(reqID, msg))
+		ef, end := respErr(reqID, msg), respHead(reqID, stStreamEnd)
+		werr := sc.conn.WriteMsg(ef)
 		if werr == nil {
-			werr = sc.conn.WriteMsg(respHead(reqID, stStreamEnd))
+			if rw != nil {
+				rw.wrote(ef)
+			}
+			werr = sc.conn.WriteMsg(end)
 		}
 		if werr == nil {
+			if rw != nil {
+				rw.wrote(end)
+			}
 			return
 		}
 		err = werr
@@ -104,4 +158,49 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 	sc.s.logger().Debug("dbrpc: reply write failed; closing the connection",
 		"req", reqID, "bytes", len(b), "peer", sc.opts.Peer, "err", err)
 	_ = sc.conn.Close() //nolint:errcheck // closing is the report; the read loop ends on it
+}
+
+// cancelByClient ends a request whose client sent opCancel for it: it writes the request's
+// stStreamEnd, marks the request so every frame it writes afterwards is dropped, and cancels
+// its context so its work stops at the next check.
+//
+// The terminator comes from here, not from the handler, because a handler that sees its
+// context cancelled returns without one -- that is how every streaming handler reads a
+// connection closing, and there are dozens of them. Writing it here, before any handler could
+// notice, means a cancelled stream ends the same way whichever handler was running and however
+// long it takes to stop: the client's pending entry is released at once, and the frames the
+// handler is still producing are dropped rather than written after its end.
+//
+// Exactly one terminator, decided under outMu. A request whose stStreamEnd has already been
+// written answered before the cancel arrived, so the cancel is too late and does nothing; a
+// request that lost a frame has already been given its error and terminator by send. Once the
+// cancel has written its own, cancelled makes send drop the handler's.
+//
+// No error frame: the client asked for this, and it is no longer reading.
+func (rw *reqWriter) cancelByClient() {
+	sc := rw.sc
+	var took bool
+	defer func() {
+		if took {
+			rw.cancel()
+		}
+	}()
+	sc.outMu.Lock()
+	defer sc.outMu.Unlock()
+	if rw.failed.Load() || rw.ended || rw.cancelled {
+		return
+	}
+	rw.cancelled, took = true, true
+	end := respHead(rw.reqID, stStreamEnd)
+	if h := writeHook.Load(); h != nil {
+		(*h)(end)
+	}
+	// Not counted in the request's frames: those are what it sent before the cancel took effect.
+	if err := sc.conn.WriteMsg(end); err != nil {
+		sc.s.logger().Debug("dbrpc: cancel's end frame failed; closing the connection",
+			"req", rw.reqID, "peer", sc.opts.Peer, "err", err)
+		_ = sc.conn.Close() //nolint:errcheck // closing is the report; the read loop ends on it
+		return
+	}
+	rw.ended = true
 }

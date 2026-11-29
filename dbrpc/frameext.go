@@ -197,6 +197,9 @@ const (
 	TraceMissing
 	// TraceConflict is a commit refused for write-write conflicts.
 	TraceConflict
+	// TraceCancelled is a stream its client stopped reading and cancelled (opCancel) before
+	// it ended. Not a failure: the client asked for it, and the request wrote no error.
+	TraceCancelled
 )
 
 func (s TraceStatus) String() string {
@@ -211,6 +214,8 @@ func (s TraceStatus) String() string {
 		return "missing"
 	case TraceConflict:
 		return "conflict"
+	case TraceCancelled:
+		return "cancelled"
 	}
 	return "unknown"
 }
@@ -235,12 +240,20 @@ func traceStatusOf(st int32) TraceStatus {
 // TraceResult is what a traced request did, passed to the function ServeOptions.TraceRequest
 // returned once the request's last frame is written.
 type TraceResult struct {
-	// Status is the outcome: the first error frame the request wrote, or TraceOK.
+	// Status is the outcome: the first error frame the request wrote; TraceCancelled when it
+	// wrote none and its client cancelled it; or TraceOK.
 	Status TraceStatus
 
-	// Frames and Bytes count the response frames written for the request.
+	// Frames and Bytes count the response frames that reached the transport for the request.
+	// For a cancelled request they are what it sent before the cancel took effect: the end
+	// frame the cancel wrote on its behalf is not counted.
 	Frames int
 	Bytes  int64
+
+	// Dropped counts the frames the handler produced that were not written: those after its
+	// client's cancel took effect, or after the request lost a frame. For a cancelled request
+	// it measures how long the handler took to notice.
+	Dropped int
 
 	// WriteBlocked is the time spent handing those frames to the connection: waiting for
 	// its writer, then writing. When it is most of the request's time, the client's reading
@@ -329,13 +342,13 @@ func logPhases(ph *collections.QueryPhases) collections.QueryPhases {
 // reports its query. It exists only for a request carrying a trace context to a server
 // with a TraceRequest hook.
 type requestTrace struct {
-	write  func([]byte)
+	// rw is the request's writer. What reached the transport is counted there, under the
+	// connection's lock, because some of a request's frames never pass through here -- the
+	// error and terminator send writes for a refused frame -- and some that pass through here
+	// are never written: those dropped after the request was cancelled or lost a frame.
+	rw     *reqWriter
 	qlog   func(QueryLog)
 	finish func(TraceResult)
-	// lost reports whether the request lost a reply frame (see send). The frames its handler
-	// wrote all look successful from here, so this is how a request failed for a refused frame
-	// is reported as an error rather than as the success its frames would suggest.
-	lost func() bool
 
 	// phases is the handler's phase sink (queryPhases). It is written by the handler's goroutine
 	// alone -- the store records into it while walking, and writeFrame below, which that same
@@ -346,20 +359,18 @@ type requestTrace struct {
 	res TraceResult
 }
 
-// writeFrame is the request's writer: it records the frame, then writes it through the
-// connection's. The write is also a phase, so a store walk that called it is reported net of it.
+// writeFrame is the request's writer: it writes the frame through the request's own and
+// records the time that took. The write is also a phase, so a store walk that called it is
+// reported net of it. A frame the writer drops (after a cancel or a lost frame) still passes
+// through here, so WriteBlocked and the write phase both cover every write the handler made,
+// while Frames, Bytes and Dropped, counted in the writer, say which of them reached the wire.
 func (rt *requestTrace) writeFrame(b []byte) {
 	start := time.Now()
-	rt.write(b)
+	rt.rw.write(b)
 	end := time.Now()
 	blocked := end.Sub(start)
 	rt.phases.Add(collections.PhaseWrite, start, end)
 	rt.mu.Lock()
-	if len(b) >= 12 && rt.res.Status == TraceOK {
-		rt.res.Status = traceStatusOf(int32(binary.LittleEndian.Uint32(b[8:12])))
-	}
-	rt.res.Frames++
-	rt.res.Bytes += int64(len(b))
 	rt.res.WriteBlocked += blocked
 	rt.mu.Unlock()
 }
@@ -383,8 +394,17 @@ func (rt *requestTrace) done() {
 	rt.mu.Lock()
 	res := rt.res
 	rt.mu.Unlock()
-	if rt.lost != nil && rt.lost() && res.Status == TraceOK {
-		res.Status = TraceError
+	st := rt.rw.stats()
+	res.Frames, res.Bytes, res.Dropped = st.frames, st.bytes, st.dropped
+	res.Status = traceStatusOf(st.firstErr)
+	if res.Status == TraceOK {
+		switch {
+		case rt.rw.failed.Load():
+			// A refused frame always draws an error frame, unless writing that failed too.
+			res.Status = TraceError
+		case st.cancelled:
+			res.Status = TraceCancelled
+		}
 	}
 	rt.finish(res)
 }

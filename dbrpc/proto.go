@@ -661,6 +661,17 @@ const (
 	// what keeps a frame inside MaxMessageSize however large K is, where one frame per group
 	// would not.
 	opTopKRows op = 88
+
+	// opCancel stops a stream this client no longer wants: the server cancels the named
+	// request's context and ends its stream with one stStreamEnd and no error. It has no reply
+	// of its own, and a target that is unknown or already finished is ignored.
+	//
+	//   [targetReqID u64] -> nothing
+	//
+	// The frame carries its own request id, which the client never registers, so nothing that
+	// comes back under it reaches a caller. Sent only to a server advertising FeatStreamCancel.
+	// See cancel.go.
+	opCancel op = 89
 )
 
 // joinLayout names a join request body: which spelling it uses, and whether it carries
@@ -948,6 +959,8 @@ func (o op) String() string {
 		return "TopKRows"
 	case opTopKStats:
 		return "TopKStats"
+	case opCancel:
+		return "Cancel"
 	}
 	return "op(unknown)"
 }

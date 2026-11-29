@@ -102,7 +102,7 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch)
+			c.abandon(strm, ch)
 			return nil, ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -124,14 +124,14 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 					case topKItemGroup:
 						nv := int(body.i32())
 						if body.err != nil || nv < 0 || nv > maxTopKGroupCols {
-							drain(ch)
+							c.abandon(strm, ch)
 							return nil, errShort
 						}
 						g := TopKWireGroup{Values: make([]classad.Value, nv)}
 						for j := 0; j < nv; j++ {
 							v, nonScalar, vok := readExcValue(body)
 							if !vok {
-								drain(ch)
+								c.abandon(strm, ch)
 								return nil, errShort
 							}
 							if nonScalar {
@@ -150,7 +150,7 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 						if body.err != nil || len(out) == 0 {
 							// A row before any group header is a frame this build
 							// cannot place. Refuse rather than invent a group.
-							drain(ch)
+							c.abandon(strm, ch)
 							return nil, errShort
 						}
 						// bytesRef aliases the frame, which is reused; a kept row is
@@ -164,7 +164,7 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 						}
 						g.Rows = append(g.Rows, append([]byte(nil), row...))
 					default:
-						drain(ch)
+						c.abandon(strm, ch)
 						return nil, errShort
 					}
 				}
@@ -173,13 +173,13 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 				}
 				if names != nil {
 					if err := names.readNames(body); err != nil {
-						drain(ch)
+						c.abandon(strm, ch)
 						return nil, err
 					}
 					for _, p := range pending {
 						row, err := names.row(out[p.group].Rows[p.row])
 						if err != nil {
-							drain(ch)
+							c.abandon(strm, ch)
 							return nil, err
 						}
 						out[p.group].Rows[p.row] = append([]byte(nil), row...)
@@ -188,7 +188,7 @@ func (c *Client) TopKRowsPerGroupTable(ctx context.Context, table, constraint st
 			case stStreamEnd:
 				return out, c.streamEnd(strm)
 			default:
-				drain(ch)
+				c.abandon(strm, ch)
 				return nil, statusErr(status, body)
 			}
 		}

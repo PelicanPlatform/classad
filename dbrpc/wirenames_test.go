@@ -3,6 +3,7 @@ package dbrpc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"runtime"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/wire"
@@ -1151,5 +1153,106 @@ func TestWireNamesTopKBigRowBoundary(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no frame carried the row")
+	}
+}
+
+// A names stream cancelled after its first row: the client stops decoding and sends the cancel,
+// the server stops short of the whole stream, every frame that did cross is whole -- rows and
+// trailer to the frame's end, never half a table update -- the call's RecvStats is exactly what
+// the connection carried for it, and a fresh names stream on the same connection, with a table of
+// its own, decodes to the inline stream's rows.
+func TestWireNamesCancelledStreamLeavesTheConnectionWhole(t *testing.T) {
+	f := newWNFixture(t, 3000)
+	if !f.names.sendCancel {
+		t.Fatal("the fixture's server does not advertise stream cancel")
+	}
+	op := wnOps()[3] // QueryRawWireRefs/archive: many frames, late names
+	want := op.collect(t, f.plain)
+	f.namesRec.keep = true
+	op.collect(t, f.names)
+	full := len(wnStreamFrames(t, f.namesRec, true))
+
+	f.namesRec.reset()
+	f.namesRec.keep = true
+	var st RecvStats
+	ctx := WithRecvStats(context.Background(), &st)
+	got := 0
+	if err := f.names.QueryRawWireRefsStream(ctx, "history", "true", wnProjection, 0, false, func(row []byte) bool {
+		got++
+		renderRow(t, row)
+		return false
+	}); err != nil || got != 1 {
+		t.Fatalf("got %d rows, err %v; want one and no error", got, err)
+	}
+
+	f.namesRec.mu.Lock()
+	id := binary.LittleEndian.Uint64(f.namesRec.out[0][:8])
+	f.namesRec.mu.Unlock()
+	ended := func() bool {
+		f.namesRec.mu.Lock()
+		defer f.namesRec.mu.Unlock()
+		for _, fr := range f.namesRec.in {
+			if rid, _ := frameReqID(fr); rid == id && frameStatus(fr) == stStreamEnd {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !ended() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ended() {
+		t.Fatal("the cancelled stream never ended")
+	}
+
+	f.namesRec.mu.Lock()
+	var mine [][]byte
+	sentCancel := false
+	for _, fr := range f.namesRec.in {
+		if rid, _ := frameReqID(fr); rid == id {
+			mine = append(mine, fr)
+		}
+	}
+	for _, req := range f.namesRec.out {
+		if o, ok := frameOp(req); ok && o == opCancel {
+			sentCancel = true
+		}
+	}
+	f.namesRec.mu.Unlock()
+	if !sentCancel {
+		t.Error("the client stopped reading without telling the server")
+	}
+	var carried int64
+	batches := 0
+	for _, fr := range mine {
+		carried += int64(len(fr))
+		if frameStatus(fr) != stStream {
+			continue
+		}
+		batches++
+		_, _, body, _ := respHeader(fr)
+		n := int(body.i32())
+		for i := 0; i < n; i++ {
+			body.bytesRef()
+		}
+		k := int(body.i32())
+		for i := 0; i < k; i++ {
+			body.str()
+		}
+		if body.err != nil || len(body.b) != 0 {
+			t.Fatalf("a frame of the cancelled stream is not whole: err %v, %d bytes past its trailer", body.err, len(body.b))
+		}
+	}
+	if batches >= full {
+		t.Errorf("the cancelled stream sent %d batch frames, as many as the whole stream's %d", batches, full)
+	}
+	if st.Bytes() != carried || st.Frames() != int64(len(mine)) {
+		t.Errorf("RecvStats %d frames / %d bytes; the connection carried %d / %d for the request",
+			st.Frames(), st.Bytes(), len(mine), carried)
+	}
+
+	if again := op.collect(t, f.names); !slices.Equal(again, want) {
+		t.Fatal("a names stream after the cancelled one decodes differently from the inline stream")
 	}
 }

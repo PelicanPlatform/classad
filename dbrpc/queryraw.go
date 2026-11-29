@@ -616,7 +616,7 @@ func (c *Client) queryRawWireStream(ctx context.Context, o op, flags uint32, tab
 	for {
 		select {
 		case <-ctx.Done():
-			drain(ch)
+			c.abandon(strm, ch)
 			return ctx.Err()
 		case frame, ok := <-ch:
 			if !ok {
@@ -631,7 +631,7 @@ func (c *Client) queryRawWireStream(ctx context.Context, o op, flags uint32, tab
 				n := int(body.i32())
 				rows, nerr := names.frameRows(body, n)
 				if nerr != nil {
-					drain(ch)
+					c.abandon(strm, ch)
 					return nerr
 				}
 				for i := 0; i < n; i++ {
@@ -641,11 +641,11 @@ func (c *Client) queryRawWireStream(ctx context.Context, o op, flags uint32, tab
 					}
 					row, nerr = names.row(row)
 					if nerr != nil {
-						drain(ch)
+						c.abandon(strm, ch)
 						return nerr
 					}
 					if !yield(row) {
-						drain(ch)
+						c.abandon(strm, ch)
 						return nil
 					}
 				}
