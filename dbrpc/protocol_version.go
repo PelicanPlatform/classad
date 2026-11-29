@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 11
+const ProtocolVersion = 12
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -239,6 +239,16 @@ const (
 	// Unlike every other feature here it names no operation. It is what lets a client
 	// attach per-request metadata, such as a trace context, to any of them.
 	FeatFrameExt Feature = "frameext"
+
+	// FeatStreamCancel is opCancel: a client that stops reading a stream early tells the
+	// server, which stops the request's work and ends the stream at once. Postdates
+	// advertisement, so silence is a no.
+	//
+	// It must be a feature, not a probe. A server without it answers the cancel frame with
+	// stBadReq, under the cancel's own request id, which reaches no caller; so a client that
+	// sent one regardless would see nothing wrong while the server ran the stream to its end,
+	// which is exactly what the feature exists to stop.
+	FeatStreamCancel Feature = "streamcancel"
 )
 
 // featuresPredatingAdvertisement are the features that existed before a server advertised
@@ -284,6 +294,7 @@ var serverFeatures = []Feature{
 	FeatJoinBand,
 	FeatTopKRows,
 	FeatFrameExt,
+	FeatStreamCancel,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar

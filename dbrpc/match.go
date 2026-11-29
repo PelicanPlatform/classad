@@ -54,7 +54,7 @@ func (c *Client) MatchTables(ctx context.Context, reqTable, resTable, keyAttr, r
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return out, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {

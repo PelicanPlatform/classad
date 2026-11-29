@@ -100,7 +100,7 @@ func (c *Client) AggregateTable(ctx context.Context, table, constraint string, g
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return out, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {
@@ -183,7 +183,7 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 	for {
 		select {
 		case <-ctx.Done():
-			drain(frames)
+			c.abandon(strm, frames)
 			return out, ctx.Err()
 		case frame, ok := <-frames:
 			if !ok {

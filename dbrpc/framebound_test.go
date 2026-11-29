@@ -648,14 +648,14 @@ func TestReplyWriterFailsTheRequestOnce(t *testing.T) {
 		defer cancel()
 		rw := &reqWriter{sc: sc, reqID: 7, cancel: cancel}
 		var traced TraceResult
-		rt := &requestTrace{write: rw.write, finish: func(r TraceResult) { traced = r }, lost: rw.failed.Load}
+		rt := &requestTrace{rw: rw, finish: func(r TraceResult) { traced = r }}
 		other := &reqWriter{sc: sc, reqID: 8, cancel: func() {}}
 
 		rt.writeFrame(respHead(7, stStream))
 		rt.writeFrame(big(7))
 		other.write(respHead(8, stStream))
 		rt.writeFrame(respHead(7, stStream))
-		rw.write(respErr(7, "a contained panic's error")) // past the trace, so only lost() can report it
+		rw.write(respErr(7, "a contained panic's error")) // past the trace; the writer still counts it
 		rt.writeFrame(respHead(7, stStreamEnd))
 		other.write(respHead(8, stStreamEnd))
 		rt.done()
