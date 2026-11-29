@@ -2,6 +2,7 @@ package collections
 
 import (
 	"sync/atomic"
+	"time"
 )
 
 // wireQueryFanouts counts the constrained wire reads that actually fanned out.
@@ -39,7 +40,8 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 	// Gather with the segment counts held ASIDE. When the gate below declines to fan out, the
 	// caller re-runs the whole read serially and prunes (and counts) the same segments again, so
 	// recording them before the decision would double them in an EXPLAIN ANALYZE.
-	var gathered ScanStats
+	// The gather's snapshot and pruning are the query's time either way, so they are timed.
+	gathered := ScanStats{Phases: qp.phases()}
 	gq := qp
 	gq.stats = &gathered
 	tasks, totalBytes, release := c.gatherTasksPruned(gq)
@@ -79,6 +81,11 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 	if qp.stats != nil {
 		workerStats = make([]ScanStats, W)
 	}
+	// Each worker's busy time, when the query is timed; see runOrderedWireQuery.
+	workerBusy := workerBusySlots(qp.phases(), W)
+	// The query goroutine's phases, read into a local so the closures below capture a pointer
+	// rather than the plan.
+	ph := qp.phases()
 	results := make(chan wireRowBatch, W)
 	recycle := make(chan wireRowBatch, 2*W+2)
 	getBatch := func() wireRowBatch {
@@ -147,8 +154,15 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 				}
 				// A visitor per window because it binds the window's shard snapshot sequence;
 				// st carries the expensive state across them.
+				var t0 time.Time
+				if workerBusy != nil {
+					t0 = phaseClock()
+				}
 				visit, _ := c.refVisitorState(&st, tasks[idx].s0, wqp, emit)
 				forEachVisibleWindowRef(tasks[idx].s0, tasks[idx].win, visit)
+				if workerBusy != nil {
+					workerBusy[wi] += phaseClock().Sub(t0) // includes a send blocked on a full results channel
+				}
 			}
 		})
 	}
@@ -167,8 +181,20 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 		for i := range workerStats {
 			qp.stats.mergeWorker(&workerStats[i])
 		}
+		for _, b := range workerBusy {
+			ph.addWorker(b)
+		}
 	}()
-	for b := range results {
+	// Timed per batch when the query is: the wait for one is PhaseWorkerWait, its rows handed on
+	// PhaseEmit.
+	for {
+		m := ph.Mark()
+		b, ok := <-results
+		ph.Record(PhaseWorkerWait, m)
+		if !ok {
+			break
+		}
+		m = ph.Mark()
 		stop := false
 		for i := 0; i+1 < len(b.offs); i++ {
 			if !yield(b.buf[b.offs[i]:b.offs[i+1]]) {
@@ -180,6 +206,7 @@ func (c *Collection) runParallelWireQuery(qp queryPlan, sel *wireSubsetSelector,
 		case recycle <- b:
 		default: // free-list full; let the arena be collected
 		}
+		ph.Record(PhaseEmit, m)
 		if stop {
 			stopped.Store(true)
 			for range results {

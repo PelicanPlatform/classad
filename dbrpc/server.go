@@ -344,6 +344,11 @@ type QueryLog struct {
 	// of those it got, and nothing else in this log says.
 	Columns collections.ColumnScanStats
 
+	// Phases is where Duration went (see collections.QueryPhases), for a request that arrived
+	// with a trace context and was passed to ServeOptions.TraceRequest. Zero for every other
+	// request: timing is not free, and only a trace asks for it.
+	Phases collections.QueryPhases
+
 	// User is the connection's authenticated identity (ServeOptions.Peer), or empty when
 	// the front end did not name one.
 	User string
@@ -827,6 +832,7 @@ func (sc *serverConn) dispatch(frame []byte) {
 			if finish := h(ctx, TracedRequest{Op: o.String(), Peer: sc.opts.Peer, Trace: ext.trace}); finish != nil {
 				rt = &requestTrace{write: write, qlog: qlog, finish: finish, lost: rw.failed.Load}
 				write, qlog = rt.writeFrame, rt.logQuery
+				ctx = context.WithValue(ctx, phasesKey{}, &rt.phases)
 			}
 		}
 	}

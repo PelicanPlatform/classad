@@ -438,7 +438,7 @@ func (t *ArchiveTable) QueryLimitRedacted(constraint string, limit int) (iter.Se
 
 // QueryProjectStatsRedacted is QueryProjectStats with QueryLimitRedacted's entitlement.
 func (t *ArchiveTable) QueryProjectStatsRedacted(constraint string, attrs []string, stats *collections.ScanStats) (iter.Seq[[]classad.Value], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -456,7 +456,7 @@ func (t *ArchiveTable) QueryProject(constraint string, attrs []string) (iter.Seq
 // breakdown, so an EXPLAIN ANALYZE of an aggregate that falls to this projected scan can show the
 // large RecordsReassembled that marks the slow per-record path.
 func (t *ArchiveTable) QueryProjectStats(constraint string, attrs []string, stats *collections.ScanStats) (iter.Seq[[]classad.Value], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -488,7 +488,7 @@ func (t *ArchiveTable) QueryRawProjected(constraint string, projection []string,
 // per-scan work breakdown for EXPLAIN ANALYZE (segments scanned/pruned, records decided from
 // columns vs reassembled, rows matched).
 func (t *ArchiveTable) QueryRawProjectedStats(constraint string, projection []string, redact bool, stats *collections.ScanStats) (iter.Seq[collections.RawAd], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -509,7 +509,7 @@ func (t *ArchiveTable) QueryRawProjectedRefs(constraint string, projection []str
 // QueryRawProjectedRefsStats is QueryRawProjectedRefs that also fills stats (may be nil) with the
 // per-scan work breakdown for EXPLAIN ANALYZE.
 func (t *ArchiveTable) QueryRawProjectedRefsStats(constraint string, projection []string, redact bool, stats *collections.ScanStats) (iter.Seq[collections.RawAd], error) {
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -541,9 +541,9 @@ func (t *ArchiveTable) QueryRawWireStats(constraint string, projection []string,
 		return nil, ErrRawWireUnsupported
 	}
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gatedArch(t, t.a.ScanRawWire(projection, redact)), nil
+		return gatedArch(t, t.a.ScanRawWireStats(projection, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -565,9 +565,9 @@ func (t *ArchiveTable) QueryRawWireRefsStats(constraint string, projection []str
 		return nil, ErrRawWireUnsupported
 	}
 	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
-		return gatedArch(t, t.a.ScanRawWireRefs(projection, redact)), nil
+		return gatedArch(t, t.a.ScanRawWireRefsStats(projection, redact, phasesOnly(stats))), nil
 	}
-	q, err := vm.Parse(constraint)
+	q, err := parseTimed(constraint, stats)
 	if err != nil {
 		return nil, fmt.Errorf("archive: parsing constraint: %w", err)
 	}
@@ -609,7 +609,7 @@ func (t *ArchiveTable) AggregateCols(constraint string, groupCols []GroupCol, ag
 // an untagged return reports TierUnreported, which reads as "did not say" and cannot be told from
 // a peer too old to report a tier at all.
 func (t *ArchiveTable) AggregateColsStats(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
-	return runAggLadder(t.aggLadder(stats, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs})
+	return runAggLadder(t.aggLadder(stats, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // AggregateColsStatsRedacted is AggregateColsStats for a caller NOT entitled to sealed values, as
@@ -617,7 +617,7 @@ func (t *ArchiveTable) AggregateColsStats(constraint string, groupCols []GroupCo
 // key, so a sealed value is undefined to the WHERE clause, the group key, the aggregate and its FILTER
 // alike. A sealed attribute whose older records hold it in the clear reads as undefined in those too.
 func (t *ArchiveTable) AggregateColsStatsRedacted(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
-	return runAggLadder(t.aggLadder(stats, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs})
+	return runAggLadder(t.aggLadder(stats, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // keylessWithholds reports whether a redacted aggregate reads, anywhere -- the constraint, a group

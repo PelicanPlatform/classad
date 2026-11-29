@@ -387,6 +387,7 @@ func (c *Collection) loadDirSnapshot(sh *shard, shardDir string) bool {
 	}
 
 	sh.dir = dir
+	sh.forgetEvictions()
 	sh.commitSeq = commitSeq
 	sh.count = count
 	if sysKnown {
