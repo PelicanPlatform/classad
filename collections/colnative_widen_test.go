@@ -102,7 +102,8 @@ func testWidenKeepsValues(t *testing.T, interned bool) {
 			t.Fatalf("%d.0 missing", i)
 		}
 		if got, _ := ad.EvaluateAttrString("Owner"); got != owner(i) {
-			if lost++; lost <= 3 {
+			lost++
+			if lost <= 3 {
 				t.Errorf("%d.0: Owner = %q, want %q", i, got, owner(i))
 			}
 		}
