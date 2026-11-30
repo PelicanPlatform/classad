@@ -103,7 +103,7 @@ func regroup(tb testing.TB, c *Collection, g colGrouping) (blocks, recs int) {
 				func(dst, w []byte) ([]byte, bool) { return c.recordToInternedDict(d, dst, w) },
 				c.segIDMapper(d),
 				func(o uint32) bool { return recIsDelta(seg.data, o) })
-			seg.colblk.Store(&colSegment{blocks: bl, offsB: packU32s(offs), dictKeyed: d != nil})
+			c.installColblk(seg, &colSegment{blocks: bl, offsB: packU32s(offs), dictKeyed: d != nil})
 			blocks += len(bl)
 			recs += len(offs)
 		}

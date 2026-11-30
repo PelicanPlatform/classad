@@ -280,7 +280,7 @@ func (c *Collection) colSealConvertOne(it colSealItem) bool {
 		colSealFailed.Add(1)
 		seg.colPending.Store(false)
 		if cs := c.buildColSegment(seg, st.schema, st.hot); cs != nil {
-			seg.colblk.Store(cs)
+			c.installColblk(seg, cs)
 			c.persistColSeg(sh, seg)
 		}
 		return false

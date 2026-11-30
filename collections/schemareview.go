@@ -442,7 +442,7 @@ func (c *Collection) rebuildStaleSidecarsN(budget int) int {
 			for i, seg := range segs {
 				if total < budget && !c.maintStopping() {
 					if cs := c.buildColSegment(seg, st.schema, st.hot); cs != nil {
-						seg.colblk.Store(cs)
+						c.installColblk(seg, cs)
 						c.persistColSeg(sh, seg)
 						total++
 					}

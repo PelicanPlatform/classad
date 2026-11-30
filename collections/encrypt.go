@@ -358,6 +358,14 @@ func (c *Collection) keylessComputedHides(q *vm.Query, names ...string) bool {
 	if len(fields) == 0 {
 		return false
 	}
+	var seeds []string
+	if q != nil {
+		rp := q.ReadPlan()
+		if !rp.PartialSafe {
+			return true // decided without resolving a single name
+		}
+		seeds = rp.Seeds
+	}
 	has := func(name string) bool {
 		id, ok := c.intern.LookupID(name)
 		if !ok {
@@ -371,57 +379,12 @@ func (c *Collection) keylessComputedHides(q *vm.Query, names ...string) bool {
 			return true
 		}
 	}
-	if q != nil {
-		rp := q.ReadPlan()
-		if !rp.PartialSafe {
+	for _, n := range seeds {
+		if has(n) {
 			return true
-		}
-		for _, n := range rp.Seeds {
-			if has(n) {
-				return true
-			}
 		}
 	}
 	return false
-}
-
-// computedFieldIDs returns the ids of every schema field some columnarized segment keeps computed values
-// for, in the column or in a legacy region beside it.
-func (c *Collection) computedFieldIDs() map[uint32]struct{} {
-	var out map[uint32]struct{}
-	for _, sh := range c.shards {
-		sh.mu.RLock()
-		for _, seg := range sh.segs {
-			if seg == nil {
-				continue
-			}
-			cs := seg.colblk.Load()
-			if cs == nil {
-				continue
-			}
-			for _, b := range cs.blocks {
-				// Each block's computed field indexes, added in place: this walks every block of
-				// every segment for each keyless query that asks, so it allocates nothing per block.
-				add := func(idx int) {
-					if b.schema == nil || idx >= len(b.schema.fields) {
-						return
-					}
-					if out == nil {
-						out = map[uint32]struct{}{}
-					}
-					out[b.schema.fields[idx].id] = struct{}{}
-				}
-				for _, e := range b.computed {
-					add(e.idx)
-				}
-				for i := range b.ccols {
-					add(b.ccols[i].idx)
-				}
-			}
-		}
-		sh.mu.RUnlock()
-	}
-	return out
 }
 
 // storeHoldsNoRecords reports whether no segment of the store holds a record.
