@@ -400,7 +400,7 @@ func (c *Collection) coverSealedSegments(s *adSchema, hot []int) {
 		defer func() { unpinAll(segs[done:]) }() //nolint:gocritic // deliberate, as the comment above says: a panic-safety net, not a per-iteration release
 		for i, seg := range segs {
 			if cs := c.buildColSegment(seg, s, hot); cs != nil {
-				seg.colblk.Store(cs)
+				c.installColblk(seg, cs)
 				c.persistColSeg(sh, seg) // write it to the sidecar so a reopen reloads it (no-op for RAM)
 			}
 			seg.unpin()

@@ -236,7 +236,7 @@ func publishColRecord(c *Collection, seg *segment, o uint32) error {
 	// unchanged. That is what makes the sidecar's copy redundant rather than merely
 	// duplicated: the builder skips a segment that already has one (see enableSchemaScan),
 	// so nothing rebuilds it and nothing writes it.
-	seg.colblk.Store(cs)
+	c.installColblk(seg, cs)
 	return nil
 }
 

@@ -191,8 +191,9 @@ type segment struct {
 	// colblk is this segment's columnar (adschema PAX) accelerator: nil unless schema-scan
 	// is enabled on the collection. Built from the immutable record bytes and swapped in
 	// atomically (like idx); a scan reads it lock-free and uses colSegment.offs to map a
-	// block record back to its arena offset for the MVCC visibility check.
-	colblk atomic.Pointer[colSegment]
+	// block record back to its arena offset for the MVCC visibility check. Installed only
+	// through Collection.installColblk (computedids.go).
+	colblk colblkSlot
 
 	// dict is this segment's per-segment attribute dictionary when the segment is INTERNED
 	// (interning: records carry segment-local ids, resolved to names via this dict). nil means

@@ -136,7 +136,7 @@ func (c *Collection) publishSidecarRead(seg *segment, p *sidecarPrep) bool {
 		// should not have, since colBlobForSeg declines to write one -- must not be able to replace
 		// it with an older view of the same records. The guard states the invariant rather than
 		// leaving it to hold by a chain of reasoning about which sidecars can exist.
-		seg.colblk.Store(cs)
+		c.installColblk(seg, cs)
 	}
 	if mm != nil {
 		seg.msidx.Store(mm)
@@ -490,9 +490,9 @@ func (c *Collection) installSidecar(sh *shard, seg *segment, path string, contai
 		// row-scans until a block is built again. A freshly built block holds its own bytes and
 		// stays.
 		if cs != nil {
-			seg.colblk.Store(cs)
+			c.installColblk(seg, cs)
 		} else if old := seg.colblk.Load(); old != nil && old.sidecarMapped {
-			seg.colblk.CompareAndSwap(old, nil)
+			seg.colblk.clearIf(old)
 		}
 	}
 	seg.swapSidecarHook(func() { _ = closer() }, true) //nolint:errcheck // best effort: unmapping a sidecar this call is done with
