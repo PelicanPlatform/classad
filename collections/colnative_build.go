@@ -4,7 +4,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-
 	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -124,7 +123,11 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 	// and out of any column, until a migration seals it.
 	//
 	// The policy is read once, so a widen landing mid-build cannot split the two halves either.
+	polHolder := c.encAttrs.Load()
 	policy := c.encryptedAttrs()
+	if colBuildPolicyHook != nil {
+		colBuildPolicyHook(c)
+	}
 	sealedName := func(name string) bool {
 		return classad.IsPrivateAttribute(name) || (policy != nil && foldedHas(policy, name))
 	}
@@ -422,6 +425,18 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 	// learn of the delete at all.
 	forEachCarriedMarker(src, func(_ uint64, body []byte) { total += recordLen(0, len(body)) })
 
+	// Reading the policy once is not enough on its own: canonicalizing a record (recordToInternedDict)
+	// and computing its cells consult the LIVE policy, and an interned record's canonical form re-seals
+	// what the policy names. A widen landing during pass 1 therefore had the block leave a newly named
+	// attribute out (its canonical node was sealed, so not storable) while the remnant pass, deciding by
+	// the snapshot, stripped its clear literal as "in the column": the attribute was in neither, and
+	// every record of the segment lost it on disk. Measured: the seal-time worker columnarizing a
+	// segment sealed just before SetEncryptedAttrs dropped Salary from up to 90 records. Any change to
+	// the set since the snapshot refuses the build; the segment stays in row form for a later pass.
+	if c.encAttrs.Load() != polHolder {
+		colBuildPolicyChanged.Add(1)
+		return nil, nil, nil
+	}
 	// Staged under the prefix recovery ignores: until commitSegmentRewrite renames it, a crash
 	// must leave the original segment as the one the directory names. An in-memory shard gets a
 	// RAM arena instead and has nothing to stage against -- see shard.allocRewrite.
@@ -1274,3 +1289,10 @@ func (c *Collection) globalIDOf(d *segDictHandle, id uint32, name string) (uint3
 	}
 	return c.intern.LookupID(name)
 }
+
+// colBuildPolicyHook is a test seam run just after columnarizeSegment reads the sealing policy, where a
+// concurrent SetEncryptedAttrs splits the build. Production leaves it nil.
+var colBuildPolicyHook func(*Collection)
+
+// colBuildPolicyChanged counts columnar builds refused because the sealing policy changed while they ran.
+var colBuildPolicyChanged atomic.Int64

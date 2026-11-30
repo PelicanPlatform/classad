@@ -320,20 +320,105 @@ func (c *Collection) sealMigrationComplete(verified map[string]bool, oldDict fun
 
 // sealRewriteSegment re-encodes src under the current policy and codec and swaps the result in through
 // the staged rewrite merges use, returning the replacement's progress name.
+//
+// The reseal writes every record whole, so the staged output is columnarized before the commit, as a
+// merge's is (rewrite_columnar.go), rather than handed to the seal-time worker: the worker would
+// rewrite it a second time under a new file name, which the progress file has not verified, so the
+// next pass would read it back again. The columns are built from the resealed records, in which every
+// value the policy names is sealed, and a sealed value never enters a column or a remnant dictionary.
 func (c *Collection) sealRewriteSegment(sh *shard, src *segment) (string, bool) {
 	out := c.resealSegmentsAs(sh, []*segment{src}, c.currentCodec(), mergeTmpPrefix)
 	if out == nil {
 		return "", false
 	}
+	out = c.columnarizeStaged(sh, out)
 	if !c.commitSegmentRewrite(sh, []*segment{src}, out, nil, func() { sh.replaceQueuedSealLocked(src, out) }) {
 		return "", false
 	}
+	if out.columnarized() {
+		c.persistColumnarizedSidecar(sh, out)
+	}
+	return c.sealProgNameIn(sh, out), true
+}
+
+// sealProgNameIn is sealProgName for a segment of sh.
+func (c *Collection) sealProgNameIn(sh *shard, seg *segment) string {
 	for i, s := range c.shards {
 		if s == sh {
-			return sealProgName(i, out), true
+			return sealProgName(i, seg)
 		}
 	}
-	return "", true
+	return ""
+}
+
+// sealRewriteStamp is what a rewrite that re-encodes every record (a merge, a retention trim) captures
+// before it starts, so that afterwards it can tell whether its output was written under one policy
+// throughout. See noteSealVerifiedRewrite.
+type sealRewriteStamp struct {
+	stamp string
+	gen   uint64
+	ok    bool
+}
+
+// captureSealRewrite records the policy a rewrite is about to encode under. Caller holds maintMu.
+func (c *Collection) captureSealRewrite() sealRewriteStamp {
+	if !c.SealsValues() || c.dir == "" || !c.appendOnly() {
+		return sealRewriteStamp{}
+	}
+	// gen before the stamp: SetEncryptedAttrs installs the set and then bumps gen, so a widen that
+	// lands between the two reads changes gen by the time noteSealVerifiedRewrite reads it again.
+	gen := c.sealGen.Load()
+	return sealRewriteStamp{stamp: c.sealMigrationStamp(), gen: gen, ok: true}
+}
+
+// noteSealVerifiedRewrite records out, the committed output of a rewrite that re-encoded every record
+// of its sources, as verified in a seal migration in progress, so the migration does not read it back.
+// A rewrite seals as it encodes, so its output is clean under the policy it was written under, PROVIDED
+// that policy held for the whole build and is the one the migration establishes, and the output is not
+// compressed under a dictionary the migration is retiring:
+//
+//   - the stamp captured before the build must equal the migration's stamp and the current one, and
+//     the widening generation must not have moved. A widen landing mid-build would leave records
+//     encoded before it unsealed under the new set; comparing the stamp alone would miss a narrowing
+//     followed by a widen back (records written in between hold the value in the clear), and the
+//     generation catches that, since the widen back bumps it.
+//   - no progress file, or one for another policy, records nothing: the migration has not started, or
+//     its first pass will discard the list anyway.
+//
+// The progress file is replaced atomically, after the commit, so a crash in between costs one more
+// read of the output. Caller holds maintMu, which every pass that writes the file also holds.
+func (c *Collection) noteSealVerifiedRewrite(sh *shard, out *segment, before sealRewriteStamp) bool {
+	if !before.ok || out == nil {
+		return false
+	}
+	if c.sealGen.Load() != before.gen || c.sealMigrationStamp() != before.stamp {
+		return false
+	}
+	prog := c.loadSealProgress()
+	if prog == nil || prog.Stamp != before.stamp {
+		return false
+	}
+	if id, ok := c.dicts.idFor(out.codec); !ok || (id != 0 && id < prog.RetiredBelow) {
+		return false
+	}
+	sh.mu.RLock()
+	carries := segCarriesDictBelow(out, prog.RetiredBelow)
+	sh.mu.RUnlock()
+	if carries {
+		return false
+	}
+	name := c.sealProgNameIn(sh, out)
+	if name == "" {
+		return false
+	}
+	verified := make(map[string]bool, len(prog.Verified)+1)
+	for _, n := range prog.Verified {
+		verified[n] = true
+	}
+	verified[name] = true
+	prog.Verified = c.liveVerified(verified)
+	c.saveSealProgress(prog)
+	return true
 }
 
 // sealProgName names a segment in the progress file: its shard and its file. A RAM segment has no file

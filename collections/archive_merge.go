@@ -65,6 +65,7 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 	}
 
 	// Stage the merged segment under a name recovery ignores.
+	sealCap := c.captureSealRewrite()
 	merged := c.resealSegmentsAs(sh, run, c.currentCodec(), mergeTmpPrefix)
 	if merged == nil {
 		return false
@@ -83,6 +84,8 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 	if merged.columnarized() {
 		c.persistColumnarizedSidecar(sh, merged)
 	}
+	// Written under the current policy: a seal migration in progress need not read it back.
+	c.noteSealVerifiedRewrite(sh, merged, sealCap)
 	return true
 }
 

@@ -192,7 +192,7 @@ func sealMigCheckReads(t *testing.T, a *Archive, n int) {
 	for ad := range a.Query(mustQuery(t, `ClusterId >= 0`)) {
 		id, _ := ad.EvaluateAttrInt("ClusterId")
 		if v, _ := ad.EvaluateAttrString("Salary"); v != archEncSecret(archEncSalary, int(id)) {
-			t.Fatalf("record %d: Salary = %q", id, v)
+			t.Fatalf("record %d: Salary = %q; ad %s; segments %s", id, v, ad.MarshalOld(), sealMigDescribe(a))
 		}
 		if v, _ := ad.EvaluateAttrInt("RequestMemory"); v != 1024+id {
 			t.Fatalf("record %d: RequestMemory = %d", id, v)
@@ -632,5 +632,195 @@ func TestArchiveSealMigrateCertifies(t *testing.T) {
 	}
 	if !a.c.sealMigrationDone() {
 		t.Fatal("the marker was not narrowed to the policy the archive opened with")
+	}
+}
+
+// sealMigSegNames returns the progress names of the live sealed segments, and how many of them are
+// not columnar.
+func sealMigSegNames(a *Archive) (names map[string]bool, rowForm int) {
+	names = map[string]bool{}
+	for i, sh := range a.c.shards {
+		sh.mu.RLock()
+		for _, seg := range sh.segs {
+			if seg == nil || seg == sh.act || seg.used == 0 {
+				continue
+			}
+			names[sealProgName(i, seg)] = true
+			if !seg.columnarized() {
+				rowForm++
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return names, rowForm
+}
+
+// TestArchiveSealMigrateKeepsColumnarForm: the segments the migration rewrites come back columnar,
+// built from the resealed records, so the plaintext check still finds nothing.
+func TestArchiveSealMigrateKeepsColumnarForm(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a := sealMigFixture(t, dir)
+	defer a.Close()
+	a.c.waitColSeal()
+	if _, row := sealMigSegNames(a); row != 0 {
+		t.Fatalf("fixture: %d sealed segments in row form before the migration", row)
+	}
+	if err := a.SetEncryptedAttrs(sealMigWidened); err != nil {
+		t.Fatal(err)
+	}
+	sealMigRun(t, a, SealMigrateOptions{MaxSegments: 3}, 200)
+	names, row := sealMigSegNames(a)
+	if row != 0 {
+		t.Fatalf("%d of %d sealed segments are in row form after the migration rewrote them", row, len(names))
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if files, records := sealMigSalaryOnDisk(t, a, dir, archEncN); files != 0 || records != 0 {
+		t.Fatalf("Salary in the clear for %d records in files, %d in records", files, records)
+	}
+	sealMigCheckReads(t, a, archEncN)
+}
+
+// TestArchiveSealMigrateCountsMergeOutput: a merge during a migration re-encodes its sources under the
+// current policy and codec, so its output is recorded as verified and the migration does not read it
+// back. A merge whose build a policy change overlapped records nothing.
+func TestArchiveSealMigrateCountsMergeOutput(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a := sealMigFixture(t, dir)
+	defer a.Close()
+	if err := a.SetEncryptedAttrs(sealMigWidened); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.SealMigratePass(SealMigrateOptions{MaxSegments: 1}); r.Done {
+		t.Fatal("done after one pass")
+	}
+	a.c.waitColSeal()
+	before, _ := sealMigSegNames(a)
+	if a.MergePass(MergeOptions{TargetSegments: 2, TriggerSegments: 2, MinMergeBytes: 1, KeepRecent: 1}) == 0 {
+		t.Fatal("fixture: nothing merged")
+	}
+	after, _ := sealMigSegNames(a)
+	prog := a.c.loadSealProgress()
+	verified := map[string]bool{}
+	for _, n := range prog.Verified {
+		verified[n] = true
+	}
+	merged := 0
+	for n := range after {
+		if !before[n] {
+			merged++
+			if !verified[n] {
+				t.Errorf("merge output %s is not recorded as verified", n)
+			}
+		}
+	}
+	if merged == 0 {
+		t.Fatal("fixture: the merge produced no new segment")
+	}
+	// The rest of the migration reads none of them.
+	_, examined := sealMigRun(t, a, SealMigrateOptions{MaxSegments: 2}, 200)
+	if examined > len(after)-merged+1 {
+		t.Fatalf("examined %d segments after the merge; %d were merge outputs already verified", examined, merged)
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if files, records := sealMigSalaryOnDisk(t, a, dir, archEncN); files != 0 || records != 0 {
+		t.Fatalf("Salary in the clear for %d records in files, %d in records", files, records)
+	}
+
+	// A policy change between the capture and the note: nothing recorded.
+	if err := a.SetEncryptedAttrs([]string{"SecretNum"}); err != nil {
+		t.Fatal(err)
+	}
+	var seg *segment
+	sh := a.c.shards[0]
+	sh.mu.RLock()
+	for _, s := range sh.segs {
+		if s != nil && s != sh.act && s.used > 0 {
+			seg = s
+		}
+	}
+	sh.mu.RUnlock()
+	a.c.saveSealProgress(&sealProgress{Version: sealProgressVersion, Stamp: a.c.sealMigrationStamp(), RetiredBelow: 1})
+	a.c.maintMu.Lock()
+	defer a.c.maintMu.Unlock()
+	cp := a.c.captureSealRewrite()
+	// Narrow and widen back: the stamp is the same as at the capture, the build is not.
+	if err := a.SetEncryptedAttrs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetEncryptedAttrs([]string{"SecretNum"}); err != nil {
+		t.Fatal(err)
+	}
+	if a.c.noteSealVerifiedRewrite(sh, seg, cp) {
+		t.Fatal("an output whose build a narrowing and widen-back overlapped was recorded as verified")
+	}
+	cp = a.c.captureSealRewrite()
+	if !a.c.noteSealVerifiedRewrite(sh, seg, cp) {
+		t.Fatal("an output built under one policy throughout was not recorded")
+	}
+}
+
+// sealMigDescribe lists the live segments: name, form, records.
+func sealMigDescribe(a *Archive) string {
+	var b strings.Builder
+	for i, sh := range a.c.shards {
+		sh.mu.RLock()
+		for _, seg := range sh.segs {
+			if seg == nil {
+				continue
+			}
+			fmt.Fprintf(&b, "[%s used=%d col=%v act=%v] ", sealProgName(i, seg), seg.used, seg.columnarized(), seg == sh.act)
+		}
+		sh.mu.RUnlock()
+	}
+	return b.String()
+}
+
+// TestColumnarizeRefusesAPolicyChangedMidBuild: a widen landing between the columnar build's read of
+// the policy and its canonicalization of the records must not lose the widened attribute. The block
+// sees the re-sealed canonical node and leaves it out; the remnant pass, deciding by the snapshot, used
+// to strip the clear literal as moved -- the value was then on disk nowhere. The build now refuses.
+func TestColumnarizeRefusesAPolicyChangedMidBuild(t *testing.T) {
+	dir := t.TempDir()
+	a, err := OpenArchive(sealMigOpts(dir, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	archEncAppend(t, a, 0, archEncN)
+	if _, err = a.RetrainDict(2000); err != nil { // interns the sealed segments
+		t.Fatal(err)
+	}
+	quiesceColSeal(a.c)
+	widened := false
+	colBuildPolicyHook = func(c *Collection) {
+		if c == a.c && !widened {
+			widened = true
+			if err := a.SetEncryptedAttrs(sealMigWidened); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	defer func() { colBuildPolicyHook = nil }()
+	a.BuildAndEnableSchemaScan(2000, 8)
+	a.c.ColumnarizeSealed()
+	if !widened {
+		t.Fatal("fixture: no columnar build ran")
+	}
+	colBuildPolicyHook = nil
+	lost := 0
+	for ad := range a.Query(mustQuery(t, `ClusterId >= 0`)) {
+		id, _ := ad.EvaluateAttrInt("ClusterId")
+		if v, _ := ad.EvaluateAttrString("Salary"); v != archEncSecret(archEncSalary, int(id)) {
+			lost++
+		}
+	}
+	if lost != 0 {
+		t.Fatalf("%d of %d records lost Salary to a build the widen overlapped", lost, archEncN)
 	}
 }
