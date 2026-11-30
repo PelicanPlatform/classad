@@ -50,6 +50,9 @@ func (c *Collection) resealAppendOnly(targetCodec Codec) {
 			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src {
 				sh.segs[src.id] = newseg
 				sh.segsChanged()
+				// The reseal wrote it whole: hand it to the seal-time worker so it is columnar
+				// again once this pass releases maintMu (rewrite_columnar.go).
+				sh.queueColSealLocked(newseg)
 				if src.retire() {
 					toReap = append(toReap, src)
 				}
@@ -116,6 +119,15 @@ func (c *Collection) internSealedLocked() {
 		var srcs []*segment
 		for _, s := range sh.segs {
 			if s == nil || s == act || s.used == 0 || s.dict.Load() != nil {
+				continue
+			}
+			// A columnar-native segment is left as it is. Its records are remnants keyed inline,
+			// but the reseal reads every record whole and writes it whole, so interning it would
+			// put the segment back in row form -- the whole archive, on the first retrain after
+			// seal-time columnarization converted it. The columnar payload is already the dense
+			// form; interning its remnants is not worth that rewrite. A segment the seal-time
+			// worker holds is about to become one.
+			if s.columnarized() || s.colPending.Load() {
 				continue
 			}
 			// No published dictionary does not make a segment inline: one whose dictionary failed
@@ -318,8 +330,8 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 			key := append([]byte(nil), recKey(src.data, o)...)
 			// The FULL ad: a columnarized source holds only part of each record, and the rest
 			// lives in a columnar payload that is not carried across. Reading it whole here
-			// de-columnarizes into the rebuilt segment, which a later maintenance pass can
-			// columnarize again -- losing an accelerator is fine, losing attributes is not.
+			// de-columnarizes into the rebuilt segment, which the caller columnarizes again
+			// (rewrite_columnar.go) -- losing an accelerator is fine, losing attributes is not.
 			wireBytes, err := c.recordWireIn(src, src.data, o, nil)
 			if err != nil {
 				return nil, 0

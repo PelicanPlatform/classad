@@ -331,6 +331,9 @@ func (c *Collection) Rewrite() int {
 		n := c.Len()
 		c.resealAppendOnly(c.currentCodec())
 		c.maintMu.Unlock()
+		// The resealed segments were queued for the seal-time worker; hand them over now that
+		// it can take maintMu.
+		c.columnarizeAtSealNow()
 		return n
 	}
 	c.maintMu.Lock()

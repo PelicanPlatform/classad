@@ -74,7 +74,16 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 		moved += int64(s.used)
 	}
 	mergedBytes.Add(moved)
-	return c.commitSegmentRewrite(sh, run, merged, nil, nil)
+	// The reseal writes every record whole; columnarize the output before it is published, so a
+	// merge of columnar segments is columnar too (rewrite_columnar.go).
+	merged = c.columnarizeStaged(sh, merged)
+	if !c.commitSegmentRewrite(sh, run, merged, nil, nil) {
+		return false
+	}
+	if merged.columnarized() {
+		c.persistColumnarizedSidecar(sh, merged)
+	}
+	return true
 }
 
 // commitSegmentRewrite makes a rewritten segment durable and swaps it in for its sources.

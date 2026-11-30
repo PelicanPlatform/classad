@@ -49,8 +49,12 @@ func (c *Collection) trimSegmentToCutoff(sh *shard, seg *segment, attr string, c
 		_ = out.reapAndHook() //nolint:errcheck // best effort: the staged file is already out of service
 		return 0, false
 	}
+	out = c.columnarizeStaged(sh, out) // see rewrite_columnar.go
 	if !c.commitSegmentRewrite(sh, []*segment{seg}, out, nil, nil) {
 		return 0, false
+	}
+	if out.columnarized() {
+		c.persistColumnarizedSidecar(sh, out)
 	}
 	return filtered, true
 }
