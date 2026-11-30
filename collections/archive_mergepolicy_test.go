@@ -419,3 +419,42 @@ func TestMergeTierByteBudget(t *testing.T) {
 		t.Error("the next pass found nothing: the budget stopped the backlog for good")
 	}
 }
+
+// TestColumnarizePassByteBound pins the byte bound beside the columnarize pass's segment budget.
+// Merged segments are many seals' worth each, so 64 of them is no longer a short pass; the bound
+// stops it on bytes, always admitting at least one segment.
+func TestColumnarizePassByteBound(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	a, err := CreateArchive(ArchiveOptions{Dir: t.TempDir(), SegmentSize: 1 << 14, GroupSchemaCount: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	a.c.colSealMode.Store(int32(colSealOff)) // leave every segment for the backlog pass
+	for i := range 3000 {
+		if err = a.Append(colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFixtureSchema(t, a.c)
+	sealed, col := colsealCensus(a.c)
+	if sealed < 8 || col != 0 {
+		t.Fatalf("setup: %d sealed, %d already columnar", sealed, col)
+	}
+	a.c.colPassBytes = 1
+	if n := a.c.ColumnarizeSealed(); n != 1 {
+		t.Errorf("a 1-byte bound converted %d segments, want exactly 1", n)
+	}
+	a.c.colPassBytes = 3 << 14 // three seals' worth: the pass stops once it has read that much
+	if n := a.c.ColumnarizeSealed(); n < 1 || n > 4 {
+		t.Errorf("a three-seal bound converted %d segments", n)
+	}
+	a.c.colPassBytes = 0
+	a.c.ColumnarizeSealed()
+	if s, c := colsealCensus(a.c); c != s {
+		t.Errorf("the default bound left %d of %d segments row-form", s-c, s)
+	}
+}

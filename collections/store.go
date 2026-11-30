@@ -635,6 +635,7 @@ type Collection struct {
 	colBudget        int           // Options.ColumnarSegmentBudget
 	colSeal          colSealWorker // seal-time columnarization (colseal.go)
 	colSealMode      atomic.Int32  // a colSealModeT; a test seam (colseal.go)
+	colPassBytes     int64         // test seam: per-pass byte bound for columnarizing; 0 = default (colnative_build.go)
 	remDict          int           // Options.RemnantDictionary
 	listMoves        int           // Options.MoveListColumns
 	// rowGroupBytes is Options.RowGroupBytes, settable at runtime (SetRowGroupBytes) because it only

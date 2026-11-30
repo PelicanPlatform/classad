@@ -971,17 +971,19 @@ func (c *Collection) columnarizeSealed() int {
 		mp.setTotal(cand) // fewer candidates than the budget: report the real backlog
 	}
 	total := 0
+	var moved int64
 	for _, it := range backlogOrder(per) {
 		// Between segments, not within one: a rewrite in progress must finish, because
 		// the close that follows unmaps what it is reading. Abandoning here costs
 		// nothing -- each segment is rewritten at most once, so the next pass resumes
 		// from the remaining backlog.
-		if total >= budget || c.maintStopping() {
+		if total >= budget || moved >= c.columnarPassBytes() || c.maintStopping() {
 			break
 		}
 		if !it.sh.pinIfLive(it.seg) {
 			continue // retired since the candidates were listed
 		}
+		moved += int64(it.seg.used)
 		ok := c.columnarizeSealedSegment(it.sh, it.seg, st.schema, st.hot)
 		it.seg.unpin()
 		if ok {
@@ -1086,15 +1088,17 @@ func (c *Collection) recolumnarizeStale() int {
 		}
 	}
 	total := 0
+	var moved int64
 	for _, it := range backlogOrder(per) {
 		// Between segments, not within one: see ColumnarizeSealed.
-		if total >= budget || c.maintStopping() {
+		if total >= budget || moved >= c.columnarPassBytes() || c.maintStopping() {
 			break
 		}
 		sh, src := it.sh, it.seg
 		if !sh.pinIfColumnarized(src) {
 			continue // retired since the candidates were listed
 		}
+		moved += int64(src.used)
 		ok := c.columnarizeSealedSegment(sh, src, st.schema, st.hot)
 		src.unpin()
 		if !ok {
@@ -1155,6 +1159,21 @@ func backlogOrder(per [][]colSealItem) []colSealItem {
 // segment sizes, which converges over a handful of maintenance intervals without a stall long enough
 // to notice. Each segment is rewritten at most once, so the backlog only ever shrinks.
 const defaultColumnarBudget = 64
+
+// columnarPassBytes bounds the source bytes one columnarize or re-columnarize pass rewrites, beside
+// the segment budget. The segment count alone stopped bounding the work once merging produced
+// segments sixteen times the seal size: 64 merged segments are 8 GiB, a stall the budget was meant to
+// rule out. Checked between segments, so a pass always gets at least one.
+const defaultColumnarPassBytes = 2 << 30
+
+// columnarPassBytes resolves the per-pass byte bound: Collection.colPassBytes when a test set it,
+// else defaultColumnarPassBytes.
+func (c *Collection) columnarPassBytes() int64 {
+	if c.colPassBytes > 0 {
+		return c.colPassBytes
+	}
+	return defaultColumnarPassBytes
+}
 
 // columnarBudget resolves Options.ColumnarSegmentBudget: 0 takes the default, negative disables.
 //
