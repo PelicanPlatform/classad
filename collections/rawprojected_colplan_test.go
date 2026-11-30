@@ -119,6 +119,13 @@ func colPlanArchive(t testing.TB) *Collection {
 		t.Fatal("no columnar schema derived")
 	}
 	app(colPlanN*3/4, colPlanN)
+	// The appends above seal segments under a committed schema, and each is columnarized by the
+	// background seal-time worker, which is usually still rewriting the last of them when this
+	// returns. A segment that flips from row form to columns between the reference scan and the
+	// projected one changes the attribute order its records reassemble in (sorted in row form,
+	// column order from the columns), and the byte-for-byte comparison reports every row of that
+	// segment as differing. Settle the worker so both scans read the same layout.
+	a.c.waitColSeal()
 	checkColPlanFixture(t, a.c)
 	return a.c
 }
