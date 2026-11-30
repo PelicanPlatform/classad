@@ -384,8 +384,8 @@ func nextGroup(runs []*seqRun, s0, minSeq uint64, buf []groupRec) []groupRec {
 // are the same, and its order within a segment is the arena's.
 //
 // A zone map summarizes each record's own bytes, which for a delta record lack
-// what it inherits -- but only an append-only collection keeps zone maps, and
-// it writes no delta records, so the two never meet.
+// what it inherits; the zone walk therefore gives an attribute no zone in a
+// segment where some delta does not carry it (computeSegZonesProfiled).
 func (c *Collection) shardRuns(sh *shard, s0 uint64, after SeqCursor, qp queryPlan, rp readPlan) ([]*seqRun, func()) {
 	// Each segment's newest sequence, read under the lock that guards it: the
 	// active segment's moves with every write.

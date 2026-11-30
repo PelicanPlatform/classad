@@ -216,6 +216,12 @@ func computeSegZonesProfiled(c *Collection, seg *segment, upto int, attrs []zone
 		}
 		buf = w
 		ad := wire.Ad(w)
+		// A delta record holds only what its write changed; every other attribute it has is
+		// inherited from its base, in this segment or another. Its own bytes cannot bound those,
+		// so an attribute a delta does not carry gets no zone here -- leaving it out as absent
+		// would prune the segment for any read that sees the delta as its key's version (a read
+		// at a snapshot from before the seal's collapse superseded it).
+		delta := recIsDelta(data, o)
 		if prof != nil {
 			v, ok := 0.0, false
 			if node, has := lookupZoneNode(ad, attrs[profIdx], dict, inline); has {
@@ -243,7 +249,11 @@ func computeSegZonesProfiled(c *Collection, seg *segment, upto int, attrs []zone
 				node, ok = ad.Lookup(za.id)
 			}
 			if !ok {
-				a.sparse = true
+				if delta {
+					a.opaque = true
+				} else {
+					a.sparse = true
+				}
 				continue
 			}
 			f, cell := zoneValue(node)
