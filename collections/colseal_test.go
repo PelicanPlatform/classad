@@ -2,6 +2,7 @@ package collections
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -1431,5 +1432,118 @@ func TestSealColumnarizeRefusedRewriteGetsSidecar(t *testing.T) {
 	}
 	if refused.colblk.Load() == nil {
 		t.Error("the refused segment has no sidecar columnar block")
+	}
+}
+
+// TestSealColumnarizeSidecarWriteExcludesReindex: the worker's sidecar write for the segment it has
+// just swapped in does not overlap a Reindex writing the same file. The swapped-in segment is sealed,
+// carries an in-RAM key index and has no sidecar yet, so a Reindex that runs meanwhile (the archive's
+// per-seal one, or any other) picks it up and writes snapshotPath for it too. writeFileAtomic stages
+// through one fixed path+".tmp", so two writers at once share the staging file: one truncates the inode
+// the other has just renamed into place and mapped, and the next read of that mapping faults (SIGBUS).
+//
+// The worker is held at the start of its sidecar write; a Reindex is started; a write of the same
+// path arriving while the worker is held is the overlap.
+func TestSealColumnarizeSidecarWriteExcludesReindex(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 14, GroupSchemaCount: -1,
+		CategoricalAttrs: []string{"Owner"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := range 800 {
+		if err := c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFixtureSchema(t, c)
+	c.Reindex() // every segment sealed so far gets its sidecar now, so the Reindex below has only the worker's to find
+
+	inWorkerSidecarWrite := func() bool {
+		pcs := make([]uintptr, 64)
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+		for {
+			f, more := frames.Next()
+			if strings.HasSuffix(f.Function, ".persistColumnarizedSidecar") {
+				return true
+			}
+			if !more {
+				return false
+			}
+		}
+	}
+	var (
+		mu         sync.Mutex
+		workerPath string
+		workerHeld bool
+		overlaps   int
+	)
+	var once sync.Once
+	reached, overlapped := make(chan struct{}), make(chan struct{})
+	writeFaultHook = func(p string) error {
+		if !strings.HasSuffix(p, ".idx") {
+			return nil
+		}
+		if inWorkerSidecarWrite() {
+			once.Do(func() {
+				mu.Lock()
+				workerPath, workerHeld = p, true
+				mu.Unlock()
+				close(reached)
+				select {
+				case <-overlapped:
+				case <-time.After(500 * time.Millisecond):
+				}
+				mu.Lock()
+				workerHeld = false
+				mu.Unlock()
+			})
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if workerHeld && p == workerPath {
+			overlaps++
+			if overlaps == 1 {
+				close(overlapped)
+			}
+		}
+		return nil
+	}
+	defer func() { writeFaultHook = nil }()
+
+	for i := 800; ; i++ {
+		select {
+		case <-reached:
+		default:
+			if i > 20000 {
+				t.Fatal("no segment reached the worker's sidecar write")
+			}
+			if err := c.Put([]byte(fmt.Sprintf("%d.0", i)), colsealAd(t, i)); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		break
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Reindex()
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Reindex never returned")
+	}
+	c.waitColSeal()
+	writeFaultHook = nil
+	mu.Lock()
+	defer mu.Unlock()
+	if overlaps != 0 {
+		t.Fatalf("a Reindex wrote %s while the seal-time worker was writing it", workerPath)
 	}
 }

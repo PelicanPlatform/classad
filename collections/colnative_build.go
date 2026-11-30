@@ -875,6 +875,13 @@ func (c *Collection) columnarizeSealedSegment(sh *shard, src *segment, s *adSche
 // in-RAM one published at commit. Best-effort and off the shard lock (installSidecar takes it for the
 // publish): on any failure dst keeps its in-RAM key index, so by-key resolution stays correct and the
 // only cost is rebuilding the sidecar on the next open.
+//
+// Holds reindexMu, which serializes sidecar rewrites (as persistColSeg does). From the swap until
+// this installs, dst is sealed with an in-RAM key index and no sidecar, which is exactly what a
+// Reindex looks for (reindexSealedFile), and the seal-time worker runs this right after a seal, when
+// an archive's per-seal Reindex is also running. Both write snapshotPath(dst) through the one staging
+// file writeFileAtomic uses, so unserialized, one writer truncated the file the other had just
+// renamed into place and mapped, and parsing that mapping faulted (SIGBUS).
 func (c *Collection) persistColumnarizedSidecar(sh *shard, dst *segment) {
 	path := snapshotPath(dst)
 	if path == "" {
@@ -888,6 +895,10 @@ func (c *Collection) persistColumnarizedSidecar(sh *shard, dst *segment) {
 			}
 		}
 	}
+	// Taken after the index build, which reads only dst's immutable records, so a per-seal Reindex
+	// on the append path does not wait out that build too.
+	c.reindexMu.Lock()
+	defer c.reindexMu.Unlock()
 	container := buildSegmentSidecarProfiled(attrBlob, c.segKeyIndex(dst),
 		c.colBlobForSeg(dst), buildZoneBlob(dst.zones, c.intern.Name), buildProfileBlob(dst.profile),
 		dst.used, dst.dictRecOff(), dst.colRecOff(), encodeDamage(dst.damaged()))
