@@ -99,7 +99,7 @@ func TestArchiveMaintenanceBackfillsIndexes(t *testing.T) {
 		t.Fatalf("fixture: %d segments pending", pending)
 	}
 	// Merging would fold the very segments being counted; keep it out of the way.
-	noMerge := db.MergeOptions{TriggerSegments: 1 << 20, TargetSegments: 1 << 19}
+	noMerge := db.MergeOptions{TargetSegmentBytes: -1, TriggerSegments: 1 << 20, TargetSegments: 1 << 19}
 
 	srv.maintainArchives(db.MaintainOptions{ArchiveMerge: noMerge, ArchiveIndexBackfillBytes: -1}, nil)
 	if got, _ := backfillPending(t, c); got != pending {
