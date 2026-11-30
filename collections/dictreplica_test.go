@@ -131,17 +131,37 @@ func TestEnsureDictReplicasPrefersTheNewestSegments(t *testing.T) {
 		name string
 		rank uint64
 	}
+	c.dicts.mu.Lock()
+	pin := c.dicts.pins[1]
+	c.dicts.mu.Unlock()
+	if pin == nil {
+		t.Fatal("fixture has no dictionary 1")
+	}
+	dictLen := int64(len(pin.loaded()))
 	var sealed []seg
 	sh := c.shards[0]
 	sh.mu.RLock()
 	for _, s := range sh.segs {
-		if s != nil && s != sh.act && s.path != "" && s.used > 0 {
-			sealed = append(sealed, seg{filepath.Base(s.path), s.maxSeq})
+		if s == nil || s == sh.act || s.path == "" || s.used == 0 {
+			continue
 		}
+		// Only a segment that can take a copy: one the ratio rule admits, with the walk guard's
+		// worth of zero fill after its last record. A segment whose last record ended within
+		// that of the arena's end is refused (addDictReplica), and the copy goes to the next
+		// newest. How full the newest segments end up depends on the trained dictionary, so a
+		// few builds in a hundred leave one of them with no room.
+		end, err := segArenaEnd(s.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dictLen*replicaSizeRatio > end || int64(s.used)+trailerWalkGuard > end {
+			continue
+		}
+		sealed = append(sealed, seg{filepath.Base(s.path), s.maxSeq})
 	}
 	sh.mu.RUnlock()
 	if len(sealed) <= dictReplicaTarget {
-		t.Skipf("fixture has only %d sealed segments", len(sealed))
+		t.Skipf("fixture has only %d sealed segments that can carry a copy", len(sealed))
 	}
 	sort.Slice(sealed, func(a, b int) bool { return sealed[a].rank > sealed[b].rank })
 	wantNames := []string{}

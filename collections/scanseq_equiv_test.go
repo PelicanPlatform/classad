@@ -529,13 +529,22 @@ func columnarSegmentsForTest(c *Collection) int {
 	return n
 }
 
-// clearSegmentSeqBounds zeroes every segment's sequence bounds and dead-byte counters, as a reopen
-// from the directory snapshot leaves them.
+// clearSegmentSeqBounds zeroes the sealed segments' sequence bounds and dead-byte counters: the
+// "not walked" state the read paths treat as unknown (visibleAt never skips such a segment, and
+// neither does the maxSeq skip).
+//
+// The write target is left alone. Appends keep minSeq as the smallest sequence they have seen, so a
+// zeroed write target that takes one more write claims the new record's sequence as its lowest:
+// visibleAt then drops it, and every older record in it, from any snapshot below that write. No
+// reopen produces that state -- a version 2 directory snapshot restores every segment's counters,
+// a version 1 snapshot walks them -- but it made this test fail whenever the seal-time worker
+// rewrote that segment (recomputing its bounds) between the paged read and the reference, which
+// share the windowing and otherwise agreed on the same short answer.
 func clearSegmentSeqBounds(c *Collection) {
 	for _, sh := range c.shards {
 		sh.mu.Lock()
 		for _, seg := range sh.segs {
-			if seg != nil {
+			if seg != nil && seg != sh.act {
 				seg.minSeq, seg.maxSeq, seg.maxSup, seg.dead = 0, 0, 0, 0
 			}
 		}

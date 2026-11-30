@@ -96,6 +96,9 @@ func planCostUsable(c *Collection, q *vm.Query) (all []usableProbe, groups [][]u
 // estimate of all of them together, and planFrac are bit-identical to the per-probe reference.
 func checkEstimatesMatchReference(t *testing.T, c *Collection, records int) (priced int) {
 	t.Helper()
+	// The estimate and its reference are taken one after the other, so no segment may be swapped
+	// in between: let the seal-time worker finish rewriting whatever has sealed.
+	c.waitColSeal()
 	for _, expr := range planCostShapes(records) {
 		q, err := vm.Parse(expr)
 		if err != nil {
@@ -137,9 +140,12 @@ func checkEstimatesMatchReference(t *testing.T, c *Collection, records int) (pri
 }
 
 // checkNoPinsHeld asserts every segment's pin count is back to zero: the estimate pins what it
-// reads and must release all of it, or a retired segment is never reaped.
+// reads and must release all of it, or a retired segment is never reaped. The seal-time worker pins
+// the segment it is rewriting for the length of the rewrite, so it is settled first: that pin is the
+// worker's, not one the planning leaked.
 func checkNoPinsHeld(t *testing.T, c *Collection) {
 	t.Helper()
+	c.waitColSeal()
 	for _, sh := range c.shards {
 		sh.mu.RLock()
 		for _, seg := range sh.segs {
@@ -182,6 +188,9 @@ func TestPlanEstimatesMatchPerProbeReferenceArchive(t *testing.T) {
 		}
 	}
 	records += 400
+	// The tail sealed segments under the committed schema; let the seal-time worker replace them
+	// before the coverage census below, so it counts the segments the estimates will read.
+	a.c.waitColSeal()
 	runCatchUpPass(a.c) // bring the unsealed tail's index up to date, as background catch-up would
 	memQ, err := vm.Parse(`MemoryUsage == 950`)
 	if err != nil {

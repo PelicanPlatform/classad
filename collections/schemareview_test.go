@@ -887,7 +887,13 @@ func TestSchemaReviewGate(t *testing.T) {
 }
 
 // driftBudget is the per-mechanism segment budget TestBaseSchemaDriftConvergesSidecars runs under.
-const driftBudget = 1
+//
+// Every segment sealed after the first enable is columnarized at seal under the schema without Y, so
+// adopting Y leaves roughly 500 of them stale. At a budget of 1 that took 500 passes, each of which
+// re-samples the schema and runs three counts: 23s of CI time became over 500s and pushed a shard
+// past its timeout. At 16 it converges in about 32 passes, and a pass that ignored the budget
+// would still rebuild far more than the 3*16 the loop allows.
+const driftBudget = 16
 
 // TestBaseSchemaDriftConvergesSidecars: an in-memory table takes in an attribute that has become
 // common, brings its sealed segments onto the new schema a budget at a time, and answers exactly at
@@ -928,6 +934,9 @@ func TestBaseSchemaDriftConvergesSidecars(t *testing.T) {
 	for i := 400; i < 14400; i++ {
 		put(i, reviewShape(100, 10, 100, 0)(i))
 	}
+	// Settled before the passes: a segment the seal-time worker replaces during one would count
+	// against that pass's budget.
+	c.waitColSeal()
 	q, err := vm.Parse("Y > 3")
 	if err != nil {
 		t.Fatal(err)

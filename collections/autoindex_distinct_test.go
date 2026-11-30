@@ -31,7 +31,10 @@ import (
 //   - Arch: one value, which is the case the low-cardinality drop rule turns on.
 //   - Rare: present in a handful of ads only, each with its own value. Short for the same
 //     reason as Unique and from a tiny population, which is the case a half-sample
-//     comparison has least to work with.
+//     comparison has least to work with. The sampler draws at random, so "a handful" has
+//     to be enough for a 4,096-ad draw to hit at least one: one ad in 331 is about 60 of
+//     20,000, which a draw misses with probability ~1e-6. One in 997 (21 ads) was missed
+//     about one run in 120, and the case then failed as "not profiled".
 //   - RareConst: present in a small fraction of ads, all agreeing on one value. Single-
 //     valued and sparse at once, which is the pair the drop rule has to keep telling apart
 //     from a sparse attribute whose values are all different.
@@ -42,7 +45,7 @@ func distinctCorpus(t *testing.T, c *Collection, n int) {
 		var b strings.Builder
 		fmt.Fprintf(&b, `[ Unique="slot%d@host%d.example"; Machine="host%d.example"; Mid="m%d"; `, i, i, i%250, i%600)
 		fmt.Fprintf(&b, `State=%q; Arch="X86_64"; Idx=%d; `, []string{"Unclaimed", "Claimed"}[i%2], i)
-		if i%997 == 0 {
+		if i%331 == 0 {
 			fmt.Fprintf(&b, `Rare="r%d"; `, i)
 		}
 		if i%50 == 0 {
