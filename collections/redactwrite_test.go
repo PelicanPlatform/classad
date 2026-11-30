@@ -437,6 +437,10 @@ func TestRedactedWriteOpensOnlyToReseal(t *testing.T) {
 	for _, lay := range sealedLayouts {
 		t.Run(lay.name, func(t *testing.T) {
 			c := openSealedLayout(t, lay)
+			// The columnar layout seals segments under a committed schema, so the seal-time worker
+			// may still be rewriting them: it reads c.sealer (the swap below would race it) and
+			// opens sealed values outside the re-seal step, which this counts.
+			quiesceColSeal(c)
 			c.deltaMax = 0 // every patch takes the whole-record path
 			ctr := &resealSealer{inner: c.sealer}
 			c.sealer = ctr

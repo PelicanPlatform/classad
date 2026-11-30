@@ -96,6 +96,7 @@ func (s *failingSealer) Open(nonce, ct []byte) ([]byte, error) { return s.real.O
 
 // injectSealFailure installs a failingSealer on c (initially failing) and returns it.
 func injectSealFailure(c *Collection) *failingSealer {
+	c.waitColSeal() // the seal-time worker reads c.sealer; let it finish before the swap
 	fs := &failingSealer{real: c.sealer}
 	fs.failing.Store(true)
 	c.sealer = fs
