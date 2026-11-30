@@ -649,7 +649,7 @@ func (c *Collection) adoptPersistedSchemaScan() {
 	if s, hot, ok := c.loadCommittedBaseSchema(); ok {
 		c.baseCommitted.Store(true)
 		c.adoptCanonSchema(s) // see installSchemaScanLocked
-		c.schemaScan.Store(&schemaScanState{schema: s, hot: hot, cache: c.sharedColCache()})
+		c.schemaScan.Store(&schemaScanState{schema: s, hot: hot, cache: c.sharedColCache(), groups: c.persistedGroupSet(s)})
 		return
 	}
 	var adopt *colSegment
@@ -684,7 +684,57 @@ func (c *Collection) adoptPersistedSchemaScan() {
 	// The seed is adopted as canonical too: it came from one segment, and the segments loaded after
 	// it describe the same schema and should share its object. See schemacanon.go.
 	schema = c.canonSchema(schema)
-	c.schemaScan.Store(&schemaScanState{schema: schema, hot: hot, cache: c.sharedColCache()})
+	c.schemaScan.Store(&schemaScanState{schema: schema, hot: hot, cache: c.sharedColCache(), groups: c.persistedGroupSet(schema)})
+}
+
+// persistedGroupSet recovers the committed group set at reopen from the newest sealed segment whose
+// payload was built under base schema s, or nil when no segment was.
+//
+// The group set is committed in memory only, so a reopen used to start with none. Every segment
+// carrying groups then compared stale against the empty set, and convergence rewrote them without
+// their groups -- until auto-promotion re-derived the same set from the persisted history and
+// convergence rewrote them all back. Twice the archive per restart, for nothing, and seals in between
+// were built without the group columns.
+//
+// The newest matching payload is the committed set as of the last segment built: convergence works
+// newest first and every seal builds under the committed state. If a group change was adopted and
+// nothing was built under it before the restart, this recovers the set before it, which is what every
+// segment on disk carries anyway; the next refresh adopts the change again.
+func (c *Collection) persistedGroupSet(s *adSchema) []*colGroup {
+	if s == nil || c.groupSchemaCountOrDefault() <= 0 {
+		return nil
+	}
+	var newest *colSegment
+	var newestSeq uint64
+	for _, sh := range c.shards {
+		sh.mu.RLock()
+		for _, seg := range sh.segs {
+			if seg == nil || seg == sh.act || seg.used == 0 || seg.colDamaged.Load() {
+				continue
+			}
+			cs := seg.colblk.Load()
+			if cs == nil || !sameSchemaLayout(cs.schema(), s) {
+				continue
+			}
+			if newest == nil || seg.maxSeq > newestSeq {
+				newest, newestSeq = cs, seg.maxSeq
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	if newest == nil {
+		return nil
+	}
+	out := make([]*colGroup, 0, len(newest.groups))
+	for _, g := range newest.groups {
+		if g == nil || g.schema == nil || len(g.ids) == 0 {
+			continue
+		}
+		// The schema and members only: the blocks are that segment's selections, not the set's.
+		c.adoptCanonSchema(g.schema)
+		out = append(out, &colGroup{schema: g.schema, ids: g.ids})
+	}
+	return out
 }
 
 // BuildAndEnableSchemaScan samples the collection, builds an adschema, chooses the hot numeric
