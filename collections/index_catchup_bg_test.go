@@ -278,7 +278,8 @@ func TestBackgroundCatchUpCoalesced(t *testing.T) {
 		// The table is written every millisecond, so it is never quiet for 50ms: only the
 		// maximum delay can start a pass.
 		c.catchUp.quiet, c.catchUp.maxDelay = 50*time.Millisecond, 60*time.Millisecond
-		deadline := time.Now().Add(600 * time.Millisecond)
+		start := time.Now()
+		deadline := start.Add(600 * time.Millisecond)
 		commits := 0
 		for i := 0; time.Now().Before(deadline); i++ {
 			if err := c.Put(bgKey(i%50), bgQueueAd(i%50, i%10, i%3, pad)); err != nil {
@@ -288,11 +289,17 @@ func TestBackgroundCatchUpCoalesced(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 		n := c.catchUp.runs.Load()
+		elapsed := time.Since(start)
 		if n == 0 {
 			t.Fatalf("%d commits over 600ms, never quiet, and no pass ran: the maximum delay does not bound it", commits)
 		}
-		if n > int64(commits)/5 {
-			t.Fatalf("%d passes for %d commits: not coalesced", n, commits)
+		// Coalescing promises at most one pass per maximum delay, whatever the commit rate. The old
+		// bound, a fifth of the commits, assumed a commit took about the 1ms sleep. On a loaded CI
+		// runner a commit took ~25ms, so 24 commits allowed 4 passes while the 600ms legitimately
+		// held 7 ("7 passes for 24 commits: not coalesced"). A pass per commit still fails this.
+		if limit := int64(elapsed/c.catchUp.maxDelay) + 1; n > limit {
+			t.Fatalf("%d passes in %v for %d commits: more than one per %v maximum delay, not coalesced",
+				n, elapsed, commits, c.catchUp.maxDelay)
 		}
 	})
 }
