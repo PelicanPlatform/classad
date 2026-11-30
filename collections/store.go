@@ -798,6 +798,9 @@ type Collection struct {
 	// superset of what the current segments hold. See installColblk.
 	computedIDs   atomic.Pointer[computedIDSet]
 	computedIDsMu sync.Mutex
+	// sealMarkerMu orders writes of the seal-migration marker against SetEncryptedAttrs, so a pass
+	// that started under a wider policy cannot certify it after a narrowing let clear values in.
+	sealMarkerMu sync.Mutex
 	// listHint holds the global ids of the attributes some columnarized block keeps a list column of
 	// (collist.go), so a block columnarized later carries a column of each even where none of its records
 	// holds a list of it. Only ever grown; an id here that no record holds costs a block a column of

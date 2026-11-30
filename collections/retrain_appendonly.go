@@ -459,6 +459,11 @@ func (c *Collection) rewriteProfile(sh *shard, srcs []*segment, out *segment) *s
 	if attr == "" {
 		return nil
 	}
+	if sh.sealsName != nil && sh.sealsName(attr) {
+		// The sources' profiles are breakpoints of the attribute's clear values, taken before the
+		// policy sealed it; the rewrite seals them, so it carries no profile of them either.
+		return nil
+	}
 	sh.mu.RLock()
 	ps := make([]*segProfile, len(srcs))
 	for i, s := range srcs {
