@@ -35,6 +35,11 @@ import (
 //     transport carries, so the request failed instead of answering short. The connection
 //     is healthy. Deterministic for the same data; narrow the request (fewer attributes, a
 //     smaller value) rather than retry it.
+//   - ErrStreamIncomplete: a streamed reply did not arrive whole -- the server stopped it
+//     before its last frame (closing, or its handler ended early), or the client received
+//     fewer frames than the server counted into the terminator. The rows already yielded are
+//     a prefix of the answer, not the answer. Transient: replay an idempotent read, on a
+//     fresh connection if the connection has also failed.
 //   - context.Canceled / context.DeadlineExceeded: the caller's context ended while
 //     waiting. Surface it; do not retry against the caller's wishes.
 //
@@ -44,6 +49,12 @@ import (
 // underlying transport cause, so errors.Is(err, ErrConnClosed) identifies the class
 // while errors.Unwrap reaches the specific I/O error.
 var ErrConnClosed = errors.New("dbrpc: connection closed")
+
+// ErrStreamIncomplete reports a streamed reply that ended short of its answer: the server
+// ended the stream with an error saying it stopped before its last frame, or the stream's
+// terminator counted more frames than arrived. Either way the rows a caller has seen are not
+// the whole result and must not be presented as one.
+var ErrStreamIncomplete = errors.New("dbrpc: stream ended before its last frame")
 
 // ErrServerClosed is returned by ServeConn/ServeConnOpts when the Server has been closed:
 // either the connection was handed to a server that was already closing, or a frame
@@ -76,6 +87,8 @@ func (e *ServerError) Is(target error) bool {
 		return strings.HasPrefix(e.Msg, tooDeepPrefix)
 	case ErrFrameTooLarge:
 		return strings.HasPrefix(e.Msg, frameTooLargePrefix)
+	case ErrStreamIncomplete:
+		return strings.HasPrefix(e.Msg, streamIncompletePrefix)
 	case db.ErrNoSuchAggregate:
 		return strings.HasPrefix(e.Msg, noSuchAggregatePrefix)
 	}
