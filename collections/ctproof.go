@@ -117,6 +117,18 @@ func (s *segment) ctDictProof(used int) bool {
 	return true
 }
 
+// ctInherit gives s, a rewrite holding exactly src's records, src's CurrentTime state. Called before
+// s is visible, so nothing races the stores.
+func (s *segment) ctInherit(src *segment) {
+	if src.ct.defines.Load() {
+		s.ct.defines.Store(true)
+		return
+	}
+	if src.ctProven(src.used) {
+		s.ctAdvance(s.used)
+	}
+}
+
 // ctAdvance records that [0, to) was checked and found clean.
 func (s *segment) ctAdvance(to int) {
 	for {
