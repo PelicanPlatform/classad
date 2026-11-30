@@ -737,6 +737,12 @@ func Open(opts Options) (*Collection, error) {
 	// columnarized from here on can derive from one until the policy is widened (see computedTrusted).
 	if c.storeHoldsNoRecords() {
 		c.sealCleanGen.Store(int64(c.sealGen.Load()))
+	} else if c.SealsValues() && c.sealMarkerCertifies(c.sealMigrationStamp()) {
+		// A seal migration (MigrateSealedAttrs, or an archive's SealMigratePass) certified the store
+		// clean under this policy or a wider one, and nothing since has written a clear value it names:
+		// a widen invalidates the marker, and a narrowing rewrites it (SetEncryptedAttrs). So the store
+		// is trusted from the open, without a rescan.
+		c.sealCleanGen.Store(int64(c.sealGen.Load()))
 	}
 	// Every phase that walks records has run by now, so the walk count is final.
 	c.openIdxDiag.Timing.RecordsWalked = int(c.recWalked.Load())

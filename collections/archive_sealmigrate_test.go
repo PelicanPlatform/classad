@@ -554,3 +554,83 @@ func TestArchiveSealMigrateNarrowedMidway(t *testing.T) {
 		t.Fatalf("Salary in the clear for %d records in files, %d in records", files, records)
 	}
 }
+
+// TestArchiveSealMigrateCertifies: computedTrusted is false after a widen until the migration
+// completes, true once it has, and true at the next open from the marker alone, before any pass. An
+// existing archive with records and no marker -- written before it had a key, say -- is untrusted at
+// open and certified by its first complete pass.
+func TestArchiveSealMigrateCertifies(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	a := sealMigFixture(t, dir)
+	// Opened empty, so every record it holds was encoded under the policy it opened with.
+	if !a.c.computedTrusted() {
+		t.Fatal("an archive opened empty and never widened is not trusted")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopened with records and no marker: nothing vouches for them until a pass has read them.
+	a, err := OpenArchive(sealMigOpts(dir, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { a.Close() }()
+	if a.c.computedTrusted() {
+		t.Fatal("an archive with records and no marker is trusted at open")
+	}
+	sealMigRun(t, a, SealMigrateOptions{}, 50)
+	if !a.c.computedTrusted() {
+		t.Fatal("not trusted after the first complete pass")
+	}
+	if err = a.SetEncryptedAttrs(sealMigWidened); err != nil {
+		t.Fatal(err)
+	}
+	if a.c.computedTrusted() {
+		t.Fatal("trusted right after a widen")
+	}
+	if r := a.SealMigratePass(SealMigrateOptions{MaxSegments: 2}); r.Done {
+		t.Fatal("done after one pass")
+	}
+	if a.c.computedTrusted() {
+		t.Fatal("trusted with the migration only part way")
+	}
+	// Restart mid-migration: the marker names the old policy, so the open does not certify.
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a, err = OpenArchive(sealMigOpts(dir, true)); err != nil {
+		t.Fatal(err)
+	}
+	if a.c.computedTrusted() {
+		t.Fatal("trusted at open with the migration unfinished")
+	}
+	sealMigRun(t, a, SealMigrateOptions{MaxSegments: 2}, 200)
+	if !a.c.computedTrusted() {
+		t.Fatal("not trusted after the migration finished")
+	}
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a, err = OpenArchive(sealMigOpts(dir, true)); err != nil {
+		t.Fatal(err)
+	}
+	if !a.c.computedTrusted() {
+		t.Fatal("a reopened migrated archive is not trusted before any pass")
+	}
+	// A narrower policy at open is covered by the marker too.
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	o := sealMigOpts(dir, true)
+	o.EncryptedAttrs = []string{"SecretNum"}
+	if a, err = OpenArchive(o); err != nil {
+		t.Fatal(err)
+	}
+	if !a.c.computedTrusted() {
+		t.Fatal("a reopen under a narrower policy is not trusted")
+	}
+	if !a.c.sealMigrationDone() {
+		t.Fatal("the marker was not narrowed to the policy the archive opened with")
+	}
+}
