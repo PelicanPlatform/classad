@@ -355,7 +355,7 @@ func TestCancelStopsTheServer(t *testing.T) {
 	if tr.Status != TraceCancelled {
 		t.Errorf("the trace says %v, want cancelled", tr.Status)
 	}
-	endBytes := int64(len(respHead(id, stStreamEnd)))
+	endBytes := int64(len(respHead(id, stStreamEnd))) + 4 // the terminator carries its frame count
 	if tr.Frames != frames || tr.Bytes != sent-endBytes {
 		t.Errorf("the trace counts %d frames / %d bytes; the transport carried %d row frames / %d bytes before the end",
 			tr.Frames, tr.Bytes, frames, sent-endBytes)

@@ -2,6 +2,7 @@ package dbrpc
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -98,6 +99,23 @@ type pending struct {
 	broken error
 	// recv is the caller's per-request byte count (WithRecvStats), nil when none was asked for.
 	recv *RecvStats
+	// frames counts the frames a stream has delivered before its terminator, for checkCount.
+	// Guarded by Client.mu.
+	frames uint32
+}
+
+// checkCount compares a stream's terminator against what arrived. A server that counts writes
+// into the terminator the number of frames it sent before it; fewer arriving means a frame was
+// lost on the way, and the stream is reported as ErrStreamIncomplete instead of complete. A
+// terminator with no count (an older server) is not checked. Called under Client.mu.
+func (p *pending) checkCount(frame []byte) {
+	if len(frame) < respHeadLen+4 || p.broken != nil {
+		return
+	}
+	sent := binary.LittleEndian.Uint32(frame[respHeadLen:])
+	if sent != p.frames {
+		p.broken = fmt.Errorf("%w: the server sent %d frames before its terminator, %d arrived", ErrStreamIncomplete, sent, p.frames)
+	}
 }
 
 // NewClient runs the mux over conn. Close (or a transport error) fails all in-flight
@@ -142,15 +160,23 @@ func (c *Client) readLoop() {
 		}
 		c.mu.Lock()
 		p := c.pending[id]
-		if p != nil && (!p.stream || frameStatus(frame) == stStreamEnd) {
+		end := p != nil && p.stream && frameStatus(frame) == stStreamEnd
+		if p != nil && (!p.stream || end) {
 			delete(c.pending, id) // unary call, or the stream's terminator
+		}
+		if p != nil && p.stream {
+			if end {
+				p.checkCount(frame)
+			} else {
+				p.frames++
+			}
 		}
 		c.mu.Unlock()
 		if p == nil {
 			continue
 		}
 		p.recv.add(len(frame))
-		if p.stream && frameStatus(frame) == stStreamEnd {
+		if end {
 			close(p.ch)
 			continue
 		}
@@ -184,10 +210,11 @@ func (c *Client) Close() error { return c.conn.Close() }
 // is no implicit timeout -- the deadline is exactly whatever ctx carries.
 func (c *Client) callCtx(ctx context.Context, build func(reqID uint64) []byte) (int32, *reader, error) {
 	id := c.nextReq.Add(1)
-	ch, st, err := c.sendIDTimed(ctx, id, build, false)
+	p, st, err := c.sendIDTimed(ctx, id, build, false)
 	if err != nil {
 		return 0, nil, err
 	}
+	ch := p.ch
 	sentAt := time.Now()
 	select {
 	case <-ctx.Done():
@@ -221,21 +248,25 @@ func (c *Client) cancelPending(id uint64) {
 // callStream issues a streaming request; the returned channel yields each result
 // frame and is closed at the stream's end (or on connection failure). The reqID is
 // returned so the caller can cancel a long-lived stream (opWatchStop).
+//
+// The pending entry returned is the one sendIDTimed registered, not a lookup in c.pending
+// after the send. By then the read loop may already have reaped it -- a server that drops the
+// connection as soon as it reads the request (a refusal, a shutdown) makes failAll close the
+// channel and delete the entry first -- and a nil entry made streamEnd report the closed
+// channel as the stream's terminator: 0 rows and no error.
 func (c *Client) callStream(ctx context.Context, build func(reqID uint64) []byte) (uint64, <-chan []byte, *pending, error) {
 	id := c.nextReq.Add(1)
-	ch, err := c.sendID(ctx, id, build, true)
+	p, _, err := c.sendIDTimed(ctx, id, build, true)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	c.mu.Lock()
-	p := c.pending[id]
-	c.mu.Unlock()
-	return id, ch, p, nil
+	return id, p.ch, p, nil
 }
 
 // streamEnd reports why a stream's channel closed: nil when the server sent the
 // stream terminator, and the transport failure when the connection died under the
-// stream. p may be nil when the stream had already finished and been reaped.
+// stream. p may be nil only for a caller that holds no entry; every stream opened by
+// callStream holds its own.
 func (c *Client) streamEnd(p *pending) error {
 	if p == nil {
 		return nil
@@ -246,8 +277,11 @@ func (c *Client) streamEnd(p *pending) error {
 }
 
 func (c *Client) sendID(ctx context.Context, id uint64, build func(reqID uint64) []byte, stream bool) (chan []byte, error) {
-	ch, _, err := c.sendIDTimed(ctx, id, build, stream)
-	return ch, err
+	p, _, err := c.sendIDTimed(ctx, id, build, stream)
+	if err != nil {
+		return nil, err
+	}
+	return p.ch, nil
 }
 
 // sendIDTimed is sendID with a timing breakdown (write-lock wait + socket write) filled
@@ -257,19 +291,20 @@ func (c *Client) sendID(ctx context.Context, id uint64, build func(reqID uint64)
 //
 // ctx is the caller's: it is consulted only for the trace context to attach (see
 // WithTraceContext), never for cancellation, which the callers handle.
-func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID uint64) []byte, stream bool) (chan []byte, CallStats, error) {
+func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID uint64) []byte, stream bool) (*pending, CallStats, error) {
 	bufSize := 1
 	if stream {
 		bufSize = 256
 	}
 	ch := make(chan []byte, bufSize)
+	p := &pending{ch: ch, id: id, stream: stream, recv: recvStatsFrom(ctx)}
 	c.mu.Lock()
 	if c.closeErr != nil {
 		err := c.closeErr
 		c.mu.Unlock()
 		return nil, CallStats{}, err
 	}
-	c.pending[id] = &pending{ch: ch, id: id, stream: stream, recv: recvStatsFrom(ctx)}
+	c.pending[id] = p
 	c.mu.Unlock()
 	frame := build(id)
 	if c.sendExt {
@@ -287,7 +322,7 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 		c.mu.Unlock()
 		return nil, st, err
 	}
-	return ch, st, nil
+	return p, st, nil
 }
 
 // writeFrame puts one frame on the wire under writeMu. Every client-side write goes

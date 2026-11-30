@@ -764,7 +764,7 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 		// cancellation before the next frame is read: a cancel sent right behind its request
 		// must not find nothing to cancel because the goroutine had not started.
 		ctx, cancel := context.WithCancel(sc.ctx)
-		rw := &reqWriter{sc: sc, reqID: reqID, cancel: cancel}
+		rw := &reqWriter{sc: sc, reqID: reqID, cancel: cancel, stream: o.cancellable()}
 		registered := !ext.malformed && o.cancellable() && sc.register(rw)
 		go func() {
 			defer s.endRequest()
@@ -773,6 +773,11 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 				defer sc.unregister(rw)
 			}
 			sc.dispatch(ctx, rw, o, body, ext)
+			if rw.stream {
+				// Before cancel and unregister: a stream the handler left open is ended
+				// with an error rather than left for the client to read as complete.
+				rw.finish(ctx)
+			}
 		}()
 	}
 }

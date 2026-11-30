@@ -2,6 +2,7 @@ package dbrpc
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -47,6 +48,10 @@ type reqWriter struct {
 	sc     *serverConn
 	reqID  uint64
 	cancel context.CancelFunc
+	// stream marks a request whose reply is a stream ended by stStreamEnd (op.cancellable).
+	// Its terminator carries the count of frames written before it (see endFrame), and a
+	// handler that returns without one is ended by finish.
+	stream bool
 	// failed is set, under the connection's outMu, once a frame of this request could not be
 	// written. Atomic so the request's trace can read it afterwards without the lock.
 	failed atomic.Bool
@@ -69,6 +74,53 @@ type reqWriter struct {
 }
 
 func (rw *reqWriter) write(b []byte) { rw.sc.send(b, rw) }
+
+// respHeadLen is the size of a response header with no payload: [reqID u64][status i32].
+const respHeadLen = 12
+
+// endFrame is the terminator b as it goes on the wire for this request. A stream's terminator
+// carries the number of frames the request wrote before it, so the client can tell a stream
+// that lost a frame on the way from one that is complete (see Client.readLoop); anything else
+// is returned unchanged. A client that predates the count reads only the header and ignores it.
+// Called under outMu.
+func (rw *reqWriter) endFrame(b []byte) []byte {
+	if rw == nil || !rw.stream || len(b) != respHeadLen || frameStatus(b) != stStreamEnd {
+		return b
+	}
+	return binary.LittleEndian.AppendUint32(append(make([]byte, 0, respHeadLen+4), b...), uint32(rw.frames))
+}
+
+// streamIncompletePrefix opens the message of the error finish sends; the client maps it to
+// ErrStreamIncomplete.
+const streamIncompletePrefix = "stream incomplete: "
+
+// finish ends a stream whose handler has returned without writing its terminator. Without it
+// the client either waits for a terminator that never comes or, once the connection goes,
+// sees a dropped connection instead of an answer. A handler returns that way when its context
+// was cancelled -- the server closing, the connection going -- or after writing an error frame
+// and nothing else, which leaves the client's stream entry registered for good.
+//
+// A request that already reported an error gets only the terminator. One that did not gets an
+// error first: its handler stopped before its answer was complete, and a bare terminator would
+// pass the rows it did send as the whole answer.
+func (rw *reqWriter) finish(ctx context.Context) {
+	sc := rw.sc
+	sc.outMu.Lock()
+	done := rw.ended || rw.cancelled || rw.failed.Load()
+	errored := rw.firstErr != 0
+	sc.outMu.Unlock()
+	if done {
+		return
+	}
+	if !errored {
+		why := "the server ended the stream before its last frame"
+		if ctx.Err() != nil {
+			why = "the server stopped the stream before its last frame (shutting down or closing the connection)"
+		}
+		sc.send(respErr(rw.reqID, streamIncompletePrefix+why), rw)
+	}
+	sc.send(respHead(rw.reqID, stStreamEnd), rw)
+}
 
 // wrote records a frame of this request that reached the transport. Called under outMu.
 func (rw *reqWriter) wrote(b []byte) {
@@ -118,6 +170,7 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 		rw.dropped++
 		return
 	}
+	b = rw.endFrame(b)
 	if h := writeHook.Load(); h != nil {
 		(*h)(b)
 	}
@@ -139,12 +192,14 @@ func (sc *serverConn) send(b []byte, rw *reqWriter) {
 			"req", reqID, "bytes", len(b), "peer", sc.opts.Peer, "err", err)
 		msg := fmt.Sprintf("%sa %d-byte reply frame was refused by the transport (%v); the request failed rather than answer without it",
 			frameTooLargePrefix, len(b), err)
-		ef, end := respErr(reqID, msg), respHead(reqID, stStreamEnd)
+		ef := respErr(reqID, msg)
 		werr := sc.conn.WriteMsg(ef)
+		var end []byte
 		if werr == nil {
 			if rw != nil {
 				rw.wrote(ef)
 			}
+			end = rw.endFrame(respHead(reqID, stStreamEnd))
 			werr = sc.conn.WriteMsg(end)
 		}
 		if werr == nil {
@@ -191,7 +246,7 @@ func (rw *reqWriter) cancelByClient() {
 		return
 	}
 	rw.cancelled, took = true, true
-	end := respHead(rw.reqID, stStreamEnd)
+	end := rw.endFrame(respHead(rw.reqID, stStreamEnd))
 	if h := writeHook.Load(); h != nil {
 		(*h)(end)
 	}
