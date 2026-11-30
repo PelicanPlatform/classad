@@ -353,6 +353,11 @@ func TestRecordCountCacheMatchesSidecar(t *testing.T) {
 	if a.Rewrite() == 0 {
 		t.Fatal("Rewrite replaced no segment; the fixture cannot exercise sidecar replacement")
 	}
+	// An append-only Rewrite hands its resealed segments to the seal-time worker, which
+	// columnarizes them after Rewrite returns and pins each one while it does. Settle it, so the
+	// checks below see the segments and sidecars the rewrite ends with and the pin check is not
+	// racing the worker's pin on the segment it is converting.
+	a.c.waitColSeal()
 	replaced := 0
 	for _, sh := range a.c.shards {
 		sh.mu.RLock()
