@@ -792,6 +792,9 @@ type Collection struct {
 	// or -1 when it never was. See computedTrusted.
 	sealGen      atomic.Uint64
 	sealCleanGen atomic.Int64
+	// sealMarkerMu orders writes of the seal-migration marker against SetEncryptedAttrs, so a pass
+	// that started under a wider policy cannot certify it after a narrowing let clear values in.
+	sealMarkerMu sync.Mutex
 	// listHint holds the global ids of the attributes some columnarized block keeps a list column of
 	// (collist.go), so a block columnarized later carries a column of each even where none of its records
 	// holds a list of it. Only ever grown; an id here that no record holds costs a block a column of

@@ -316,8 +316,14 @@ func (c *Collection) SetEncryptedAttrs(attrs []string) error {
 		return err
 	}
 	next := foldedSet(attrs)
+	// Under the marker lock, and before the set is installed: a marker certifying a wider set is
+	// narrowed to next first, so no record written under next is ever covered by a marker naming an
+	// attribute next leaves in the clear (see narrowSealMarkerLocked).
+	c.sealMarkerMu.Lock()
+	c.narrowSealMarkerLocked(next)
 	prev := c.encryptedAttrs()
 	c.encAttrs.Store(&encSetHolder{set: next})
+	c.sealMarkerMu.Unlock()
 	for name := range next {
 		if _, had := prev[name]; !had {
 			// Widened: records written before now may hold this attribute in the clear, and a

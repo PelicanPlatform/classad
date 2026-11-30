@@ -438,6 +438,18 @@ type MaintainOptions struct {
 	// operator who wants the bounds enforced on a schedule of their own -- a quiet hour, a
 	// snapshot taken first -- turns it off here and calls ArchiveTable.Rotate themselves.
 	ArchiveRotateDisabled bool
+	// ArchiveSealMigrate bounds the step that seals what an archive still holds in the clear
+	// after its sealing policy widened -- or from before it had a key: legacy records, the
+	// columns and zone maps built from them, and compression dictionaries trained from them,
+	// with their copies in dicts/attic/, dicts/backup/ and segment trailers. See
+	// collections.Archive.SealMigratePass. The zero value takes its defaults. A pass over an
+	// archive with nothing to seal costs one file read.
+	//
+	// ArchiveSealMigrateDisabled turns the step off. It is on by default for the reason
+	// retention is: a widened policy is the operator's statement that those values must not be
+	// on disk, and nothing else in the pass acts on it.
+	ArchiveSealMigrate         SealMigrateOptions
+	ArchiveSealMigrateDisabled bool
 	// ArchiveIndexBackfillBytes is the per-pass budget, in stored segment bytes, for carrying
 	// the current index set to sealed archive segments that lack postings for an indexed
 	// attribute -- the ones beyond ArchiveConfig.IndexBackfillBytes when the index was added.
@@ -527,6 +539,12 @@ type MaintainOptions struct {
 	// Called synchronously, on the maintenance goroutine, holding nothing the callback can
 	// reach. It must not call back into the table.
 	OnRotate func(RotateResult) `json:"-"`
+
+	// OnSealMigrate, when set, is called after ArchiveTable.Maintain runs the seal migration
+	// step -- only when the step read or rewrote a segment, so an archive with nothing left to
+	// seal says nothing. Called synchronously, on the maintenance goroutine; it must not call
+	// back into the table.
+	OnSealMigrate func(SealMigrateResult) `json:"-"`
 
 	// OnAutoTune, when set, is called with what the pass's auto-tuner changed -- once per
 	// pass, only when it changed something. Nil (the default) is the previous behaviour.

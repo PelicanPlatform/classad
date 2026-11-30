@@ -1145,6 +1145,13 @@ type AttrTypeOptions = collections.AttrTypeOptions
 
 type MergeOptions = collections.MergeOptions
 
+// SealMigrateOptions bounds one pass of an archive's seal migration; see
+// collections.SealMigrateOptions and MaintainOptions.ArchiveSealMigrate.
+type SealMigrateOptions = collections.SealMigrateOptions
+
+// SealMigrateResult reports one pass of an archive's seal migration.
+type SealMigrateResult = collections.SealMigrateResult
+
 // AutoTuneOptions, AutoTuneResult and AutoTuneChange are re-exported so a caller can tune an
 // archive's indexes, and read back what a pass changed, without importing collections
 // directly. AutoTuneChange is what a result's Changes hold, so a caller handed one by
@@ -1771,6 +1778,13 @@ func (t *ArchiveTable) Maintain(opts MaintainOptions) {
 	if !opts.ArchiveRotateDisabled && !stopping() {
 		t.maybeRotate(opts)
 	}
+	// Seal what the archive still holds in the clear under its current policy, a budgeted slice
+	// per pass. After the rotation, so no segment about to be dropped is rewritten; before the
+	// merge, so the merge and everything after it work on segments already rewritten, and the
+	// merge writes under the dictionary this step rotated to rather than one it is retiring.
+	if !opts.ArchiveSealMigrateDisabled && !stopping() {
+		t.SealMigratePass(opts)
+	}
 	// ArchiveMergeDisabled gates the MERGE, and only the merge. It used to return from
 	// the whole function, which was the same statement when the pass was a merge and the
 	// reindex that follows one; every step added since -- hot-set refresh, index
@@ -1857,6 +1871,17 @@ func (t *ArchiveTable) Maintain(opts MaintainOptions) {
 	if !stopping() {
 		t.maybeRetrain(opts)
 	}
+}
+
+// SealMigratePass runs one budgeted pass of the archive's seal migration (see
+// collections.Archive.SealMigratePass), reporting through opts.OnSealMigrate when it read or
+// rewrote a segment.
+func (t *ArchiveTable) SealMigratePass(opts MaintainOptions) SealMigrateResult {
+	res := t.a.SealMigratePass(opts.ArchiveSealMigrate)
+	if (res.Examined > 0 || res.Failed > 0) && opts.OnSealMigrate != nil {
+		opts.OnSealMigrate(res)
+	}
+	return res
 }
 
 // maybeRotate drops the sealed segments that fall outside this archive's retention bounds
