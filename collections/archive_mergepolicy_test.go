@@ -19,10 +19,11 @@ func TestMergePassReachesTarget(t *testing.T) {
 	}
 
 	opts := MergeOptions{
-		TargetSegments:  8,
-		TriggerSegments: 16, // well below the current count, so this pass runs
-		MinMergeBytes:   1,  // the corpus is tiny; let run size come from the target
-		KeepRecent:      2,
+		TargetSegmentBytes: -1, // the count guard alone
+		TargetSegments:     8,
+		TriggerSegments:    16, // well below the current count, so this pass runs
+		MinMergeBytes:      1,  // the corpus is tiny; let run size come from the target
+		KeepRecent:         2,
 	}
 	n := a.MergePass(opts)
 	if n == 0 {
@@ -65,7 +66,7 @@ func TestMergePassRespectsLimits(t *testing.T) {
 		a := buildMergeArchive(t, dir, 500)
 		defer a.Close()
 		segs := a.c.Stats().Segments
-		if n := a.MergePass(MergeOptions{TargetSegments: segs + 10}); n != 0 {
+		if n := a.MergePass(MergeOptions{TargetSegmentBytes: -1, TargetSegments: segs + 10}); n != 0 {
 			t.Errorf("merged %d runs though already under target", n)
 		}
 	})
@@ -75,7 +76,7 @@ func TestMergePassRespectsLimits(t *testing.T) {
 		a := buildMergeArchive(t, dir, 4000)
 		defer a.Close()
 		newest := newestSealedSegments(t, a, 3)
-		a.MergePass(MergeOptions{TargetSegments: 4, TriggerSegments: 8, MinMergeBytes: 1, KeepRecent: 3})
+		a.MergePass(MergeOptions{TargetSegmentBytes: -1, TargetSegments: 4, TriggerSegments: 8, MinMergeBytes: 1, KeepRecent: 3})
 		live := map[*segment]bool{}
 		for _, s := range policySegments(t, a) {
 			live[s] = true
@@ -92,7 +93,7 @@ func TestMergePassRespectsLimits(t *testing.T) {
 		a := buildMergeArchive(t, dir, 4000)
 		defer a.Close()
 		const capBytes = 24 << 10
-		a.MergePass(MergeOptions{TargetSegments: 1, TriggerSegments: 2, MinMergeBytes: 1, MaxSegmentBytes: capBytes, KeepRecent: 0})
+		a.MergePass(MergeOptions{TargetSegmentBytes: -1, TargetSegments: 1, TriggerSegments: 2, MinMergeBytes: 1, MaxSegmentBytes: capBytes, KeepRecent: 0})
 		for _, s := range policySegments(t, a) {
 			if int64(s.used) > capBytes*2 {
 				t.Errorf("segment holds %d bytes, well past the %d cap", s.used, capBytes)
@@ -116,7 +117,7 @@ func TestMergePassHysteresis(t *testing.T) {
 
 	// Between the watermarks: over target, under trigger -> nothing happens.
 	if n := a.MergePass(MergeOptions{
-		TargetSegments: segs - 10, TriggerSegments: segs + 50, MinMergeBytes: 1, KeepRecent: 0,
+		TargetSegmentBytes: -1, TargetSegments: segs - 10, TriggerSegments: segs + 50, MinMergeBytes: 1, KeepRecent: 0,
 	}); n != 0 {
 		t.Errorf("merged %d runs while below the trigger", n)
 	}
@@ -129,7 +130,7 @@ func TestMergePassHysteresis(t *testing.T) {
 	// below the total rather than exactly it.)
 	target := 8
 	if n := a.MergePass(MergeOptions{
-		TargetSegments: target, TriggerSegments: 20, MinMergeBytes: 1, KeepRecent: 0,
+		TargetSegmentBytes: -1, TargetSegments: target, TriggerSegments: 20, MinMergeBytes: 1, KeepRecent: 0,
 	}); n == 0 {
 		t.Fatal("no merges though the trigger was reached")
 	}
@@ -184,7 +185,7 @@ func TestMergePassByteBudget(t *testing.T) {
 	before := MergedBytes()
 	const budget = 40 << 10
 	a.MergePass(MergeOptions{
-		TargetSegments: 1, TriggerSegments: 2, MinMergeBytes: 1,
+		TargetSegmentBytes: -1, TargetSegments: 1, TriggerSegments: 2, MinMergeBytes: 1,
 		KeepRecent: 0, MaxBytesPerPass: budget,
 	})
 	moved := MergedBytes() - before
@@ -199,5 +200,222 @@ func TestMergePassByteBudget(t *testing.T) {
 	}
 	if a.c.Stats().Segments <= 2 {
 		t.Error("pass reached the target despite the byte budget")
+	}
+}
+
+// tierOpts is a size-tier-only pass over a buildMergeArchive corpus (4 KiB segments): the count
+// guard's trigger is far out of reach, so every merge these tests see is the tier's.
+func tierOpts(target int64) MergeOptions {
+	return MergeOptions{TargetSegmentBytes: target, TargetSegments: 1 << 19, TriggerSegments: 1 << 20, KeepRecent: 2}
+}
+
+// mergeUntilSettled runs passes until one merges nothing, returning the total merged.
+func mergeUntilSettled(t *testing.T, a *Archive, opts MergeOptions) int {
+	t.Helper()
+	total := 0
+	for i := 0; i < 100; i++ {
+		n := a.MergePass(opts)
+		if n == 0 {
+			return total
+		}
+		total += n
+	}
+	t.Fatal("merge passes never settled")
+	return total
+}
+
+// TestMergeTierRunsBelowCountTrigger is the case the count-only policy could not reach: an
+// archive of many small segments, nowhere near the mapping trigger, is merged into segments of
+// about the tier's target, every record survives in order (and after a reopen), and the result
+// is stable -- a further pass finds nothing, because the tier never re-merges its own output.
+func TestMergeTierRunsBelowCountTrigger(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 4000)
+	before := allClusterIDs(t, a)
+	segsBefore := a.c.Stats().Segments
+
+	const target = 32 << 10
+	opts := tierOpts(target)
+	n := mergeUntilSettled(t, a, opts)
+	if n == 0 {
+		t.Fatal("the size tier merged nothing below the count trigger")
+	}
+	after := a.c.Stats().Segments
+	if after*3 > segsBefore {
+		t.Fatalf("segments %d -> %d: want at least a 3x reduction", segsBefore, after)
+	}
+	sealed := policySegments(t, a)
+	newest := newestSealedSegments(t, a, opts.KeepRecent)
+	keep := map[*segment]bool{}
+	for _, s := range newest {
+		keep[s] = true
+	}
+	small := 0
+	for _, s := range sealed {
+		if int64(s.used) > target+target/2+(8<<10) {
+			t.Errorf("merged segment holds %d bytes, past 1.5x the %d target", s.used, target)
+		}
+		if int64(s.used) < target/2 && !keep[s] {
+			small++
+		}
+	}
+	// What stays undersized outside KeepRecent is the open run at the boundary (under one
+	// target's worth) plus the open segment.
+	if small*4<<10 > target+(8<<10) {
+		t.Errorf("%d undersized segments left outside KeepRecent: more than one open run", small)
+	}
+	if a.MergePass(opts) != 0 {
+		t.Error("a settled archive merged again: the tier is re-merging its own output")
+	}
+	if got := allClusterIDs(t, a); !equalIDs(got, before) {
+		t.Fatalf("records changed: %d, want %d", len(got), len(before))
+	}
+	a.Close()
+
+	a2, err := OpenArchive(ArchiveOptions{Dir: dir, SegmentSize: 1 << 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a2.Close()
+	if got := allClusterIDs(t, a2); !equalIDs(got, before) {
+		t.Errorf("after reopen: %d records, want %d", len(got), len(before))
+	}
+	t.Logf("segments %d -> %d in %d merges", segsBefore, after, n)
+}
+
+// TestMergeTierLeavesTheTailAlone pins the tier's two waits: the newest KeepRecent segments are
+// never consumed, and a run that reaches the KeepRecent boundary below the target is not merged
+// -- doing so would produce an undersized segment the next pass merges again, rewriting the same
+// bytes once per seal.
+func TestMergeTierLeavesTheTailAlone(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	t.Run("open run waits", func(t *testing.T) {
+		a := buildMergeArchive(t, t.TempDir(), 500)
+		defer a.Close()
+		// The whole archive is a few tens of KiB, under one target's worth.
+		if n := a.MergePass(tierOpts(1 << 20)); n != 0 {
+			t.Errorf("merged %d runs though no run can reach the target", n)
+		}
+	})
+	t.Run("keeps the newest segments", func(t *testing.T) {
+		a := buildMergeArchive(t, t.TempDir(), 4000)
+		defer a.Close()
+		opts := tierOpts(16 << 10)
+		opts.KeepRecent = 5
+		newest := newestSealedSegments(t, a, opts.KeepRecent)
+		if mergeUntilSettled(t, a, opts) == 0 {
+			t.Fatal("no merges ran")
+		}
+		live := map[*segment]bool{}
+		for _, s := range policySegments(t, a) {
+			live[s] = true
+		}
+		for i, s := range newest {
+			if !live[s] {
+				t.Errorf("newest sealed segment %d was merged away despite KeepRecent", i)
+			}
+		}
+	})
+	t.Run("off when negative", func(t *testing.T) {
+		a := buildMergeArchive(t, t.TempDir(), 4000)
+		defer a.Close()
+		if n := a.MergePass(tierOpts(-1)); n != 0 {
+			t.Errorf("merged %d runs with the size tier off and the count trigger unreached", n)
+		}
+	})
+}
+
+// TestMergeTierSkipsRefusedSegments pins that a segment a merge failed on does not stop merging
+// behind it. The tier works oldest first, so without the mark the failed segment heads the oldest
+// run on every pass and nothing after it is ever merged.
+func TestMergeTierSkipsRefusedSegments(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	a := buildMergeArchive(t, t.TempDir(), 4000)
+	defer a.Close()
+	before := allClusterIDs(t, a)
+	oldest := sealedRun(t, a, 1)[0]
+	oldest.mergeRefused.Store(true)
+	if mergeUntilSettled(t, a, tierOpts(32<<10)) == 0 {
+		t.Fatal("no merges ran past the refused segment")
+	}
+	found := false
+	for _, s := range policySegments(t, a) {
+		if s == oldest {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the refused segment was merged")
+	}
+	if got := allClusterIDs(t, a); !equalIDs(got, before) {
+		t.Fatalf("records changed: %d, want %d", len(got), len(before))
+	}
+}
+
+// TestMergeTierTargetFollowsRetention pins the retention cap: a size-capped archive's target is
+// at most 1/retentionGranularity of its byte cap, so rotation drops a small share at a time, and
+// the tier is off when that leaves less than minTierSeals seals to merge toward.
+func TestMergeTierTargetFollowsRetention(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	t.Run("capped", func(t *testing.T) {
+		a := buildMergeArchive(t, t.TempDir(), 4000)
+		defer a.Close()
+		const maxBytes = 32 * (24 << 10) // a 24 KiB target, under the 1 MiB asked for
+		a.SetRetention(Retention{MaxBytes: maxBytes})
+		if mergeUntilSettled(t, a, tierOpts(1<<20)) == 0 {
+			t.Fatal("no merges ran under the retention-capped target")
+		}
+		for _, s := range policySegments(t, a) {
+			if s.used > 24<<10+12<<10+4<<10 {
+				t.Errorf("segment holds %d bytes, past 1.5x the retention-capped 24 KiB target", s.used)
+			}
+		}
+	})
+	t.Run("off below minTierSeals", func(t *testing.T) {
+		a := buildMergeArchive(t, t.TempDir(), 4000)
+		defer a.Close()
+		// MaxBytes/32 is three 4 KiB seals: too little to be worth merging toward.
+		a.SetRetention(Retention{MaxBytes: 32 * (3 << 12)})
+		if n := a.MergePass(tierOpts(1 << 20)); n != 0 {
+			t.Errorf("merged %d runs though the retention cap leaves the tier under %d seals", n, minTierSeals)
+		}
+	})
+}
+
+// TestMergeTierByteBudget pins that the tier stops on bytes, as the count guard does: a
+// catch-up over a large backlog is worked down over several passes rather than in one stall.
+func TestMergeTierByteBudget(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	a := buildMergeArchive(t, t.TempDir(), 4000)
+	defer a.Close()
+	opts := tierOpts(16 << 10)
+	opts.MaxBytesPerPass = 48 << 10
+	n := a.MergePass(opts)
+	if n == 0 {
+		t.Fatal("no merges ran")
+	}
+	// MergedBytes is process-wide and other tests merge in parallel, so bound the merge count
+	// rather than the byte delta: three 16 KiB runs fit the budget, a fourth does not.
+	if n > 3 {
+		t.Errorf("pass did %d merges of ~16 KiB against a 48 KiB budget", n)
+	}
+	if a.MergePass(opts) == 0 {
+		t.Error("the next pass found nothing: the budget stopped the backlog for good")
 	}
 }

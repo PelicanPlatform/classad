@@ -411,8 +411,9 @@ type MaintainOptions struct {
 	IndexBudgetLowFrac    float64
 	IndexBudgetSlackBytes int64
 	// ArchiveMerge tunes the merge pass run over each archive table. The zero value uses
-	// the policy defaults, which target a segment count well clear of the process's mapping
-	// budget.
+	// the policy defaults: undersized cold segments are merged into ones of about 128 MiB on
+	// every pass (the size tier), and the segment count is held well clear of the process's
+	// mapping budget (the count guard).
 	//
 	// ArchiveMergeDisabled turns off the MERGE, leaving the rest of the archive pass running:
 	// the stale-index reindex, the index backfill, the hot-set refresh, index auto-tune, the

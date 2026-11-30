@@ -232,6 +232,10 @@ type segment struct {
 	// and so left the shard uncompacted. Later passes skip the shard while this segment is in it:
 	// they would stop at the same record. Process-local, so a restart tries once more.
 	compactBlocked atomic.Bool
+	// mergeRefused is set when a merge that included this segment failed, so later merge passes
+	// look for runs past it instead of failing on it again. Process-local, so a restart tries
+	// once more.
+	mergeRefused atomic.Bool
 	// preservesUndecodable marks a segment compaction wrote to hold records it copied unchanged
 	// because they do not decode. Set before the segment is published and never changed. A later
 	// pass copies such a record again without reporting it a second time.

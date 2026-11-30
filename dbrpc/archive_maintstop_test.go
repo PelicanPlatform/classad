@@ -32,7 +32,7 @@ func TestArchiveMaintenanceStopsBetweenSteps(t *testing.T) {
 	opts := db.MaintainOptions{
 		SampleMax:                 2000,
 		HotTopN:                   8,
-		ArchiveMerge:              db.MergeOptions{TriggerSegments: 1 << 20, TargetSegments: 1 << 19},
+		ArchiveMerge:              db.MergeOptions{TargetSegmentBytes: -1, TriggerSegments: 1 << 20, TargetSegments: 1 << 19},
 		ArchiveIndexBackfillBytes: -1,
 	}
 

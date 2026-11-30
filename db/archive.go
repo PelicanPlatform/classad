@@ -1156,12 +1156,6 @@ type AutoTuneChange = collections.AutoTuneChange
 // IndexBackfillResult reports one index backfill pass (see collections.IndexBackfillResult).
 type IndexBackfillResult = collections.IndexBackfillResult
 
-// MergePass merges cold segment runs when the archive has reached its trigger watermark,
-// down to its target. Returns the number of merges performed.
-//
-// An append-only table never compacts, so its segment count only grows, and every sealed
-// segment costs a memory mapping at open. This is what bounds that; without it running, the
-// count climbs until the daemon cannot start.
 // Explain reports how a query against the archive would be executed (see
 // collections.Archive.ExplainQuery), so `.explain` works on a history table rather than
 // reporting it as a nonexistent table.
@@ -1192,6 +1186,15 @@ func (t *ArchiveTable) ReschemaScan(sampleMax, hotTopN int) bool {
 // SchemaScanInfo reports the archive's columnar accelerator state.
 func (t *ArchiveTable) SchemaScanInfo() SchemaScanInfo { return t.a.SchemaScanInfo() }
 
+// MergePass merges cold segment runs (see collections.Archive.MergePass): undersized
+// segments into ones of about opts.TargetSegmentBytes, and, once the archive reaches its
+// trigger watermark, larger runs down to its segment target. Returns the number of merges
+// performed.
+//
+// An append-only table never compacts, so its segment count only grows, and every sealed
+// segment costs work at open and per query plan, plus a memory mapping. This is what bounds
+// that; without it running, the count climbs until opening is slow and, eventually, the
+// daemon cannot start.
 func (t *ArchiveTable) MergePass(opts MergeOptions) int { return t.a.MergePass(opts) }
 
 // Count is the number of records currently retained (reduced by rotation).
