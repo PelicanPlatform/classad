@@ -784,6 +784,11 @@ func segDictBlob(s *segment) []byte {
 // Production leaves it nil.
 var colCommitStallHook func()
 
+// colSwapHook is a test seam: called with the replacement right after the swap makes it visible and
+// before its sidecar is written, the window in which queries already read it but the sidecar has not
+// yet given it anything. Production leaves it nil.
+var colSwapHook func(dst *segment)
+
 // columnarizeSealedSegment rewrites one sealed segment into columnar form and makes the replacement
 // durable, returning whether it happened.
 //
@@ -854,8 +859,21 @@ func (c *Collection) columnarizeSealedSegment(sh *shard, src *segment, s *adSche
 	// either. That was tolerable while only the budgeted backlog was columnarized; once every
 	// segment is columnarized at seal it would retire value-ordered eviction altogether.
 	dst.profile = c.rewriteProfile(sh, []*segment{src}, dst)
+	// The CurrentTime proof travels the same way, and for the same reason. Without it dst was
+	// unproven from the swap until persistColumnarizedSidecar below installed its sidecar: job ads
+	// name CurrentTime in their expressions, so the dictionary cannot prove the segment, and every
+	// CurrentTime query in that window walked the segment or declined its folded count path on a store
+	// that had been proven a moment before. Append-only only: in a mutable table the rewrite
+	// materializes deltas, which can take attributes from a base in another segment, so src's proof
+	// does not cover dst's records.
+	if c.appendOnly() {
+		dst.ctInherit(src)
+	}
 	if !c.commitSegmentRewrite(sh, []*segment{src}, dst, reconcile, postSwap) {
 		return false // commitSegmentRewrite already discarded the staged file
+	}
+	if colSwapHook != nil {
+		colSwapHook(dst)
 	}
 	// Persist dst's sidecar (key index, and the attribute index when one is configured) now that the
 	// swap has named its file. This is deliberately not left to reindexAfterCompaction: dst now carries
