@@ -39,7 +39,31 @@ func (c *Collection) Rotate(now float64) (int, error) { return c.rotate(now, fal
 // own (Rotate's now is the caller's), while the size rules need nothing but bytes -- so the
 // one pass that has to run without a caller is the one that can.
 func (c *Collection) EvictOverHighMark() (int, error) {
-	n, err := c.rotate(0, true)
+	c.maintMu.Lock()
+	defer c.maintMu.Unlock()
+	return c.evictOverHighMarkLocked()
+}
+
+// tryEvictOverHighMark is EvictOverHighMark for the appending goroutine: it runs the pass
+// only if maintMu is free, and reports ran=false without waiting when it is not.
+//
+// The seal hook must not wait. A merge or retrain holds maintMu for its whole pass, which on
+// an archive of small records runs to tens of minutes, and the appender behind that lock is
+// whatever feeds the archive -- for a schedd mirror, the tailer of the job queue log, which
+// then stops applying anything at all. Skipping is safe: the work only drops segments, the
+// pass holding the lock does not grow the archive, and the caller retries at its next
+// append (and the maintenance tick's Rotate enforces the same ceiling).
+func (c *Collection) tryEvictOverHighMark() (n int, ran bool, err error) {
+	if !c.maintMu.TryLock() {
+		return 0, false, nil
+	}
+	defer c.maintMu.Unlock()
+	n, err = c.evictOverHighMarkLocked()
+	return n, true, err
+}
+
+func (c *Collection) evictOverHighMarkLocked() (int, error) {
+	n, err := c.rotateLocked(0, true)
 	if n > 0 {
 		c.highMarkPasses.Add(1)
 		c.highMarkDropped.Add(int64(n))
@@ -67,6 +91,14 @@ func (c *Collection) rotate(now float64, sizeOnly bool) (int, error) {
 	// only under maintMu, so the retention check moves inside the lock.
 	c.maintMu.Lock()
 	defer c.maintMu.Unlock()
+	return c.rotateLocked(now, sizeOnly)
+}
+
+// rotateLocked is rotate's body; the caller holds maintMu.
+func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
+	if !c.appendOnly() {
+		return 0, nil
+	}
 	if c.ret == (Retention{}) {
 		return 0, nil // no bounds configured: keep everything
 	}
