@@ -244,8 +244,18 @@ func buildInternedStore(t *testing.T, dir string) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.RetrainDict(256); err != nil {
-		t.Fatal(err)
+	// RetrainDict draws its 256 samples at random, and zstd's BuildDict occasionally refuses a draw
+	// ("0 literals found": every sample is covered by the dictionary content, which here is the
+	// samples themselves). A refusal leaves the store as it was, so draw again rather than fail the
+	// fixture on the trainer's luck.
+	var terr error
+	for range 5 {
+		if _, terr = c.RetrainDict(256); terr == nil {
+			break
+		}
+	}
+	if terr != nil {
+		t.Fatal(terr)
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
