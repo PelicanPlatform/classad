@@ -300,9 +300,9 @@ jobs:
   # data race, in the tree long enough to be unremarkable, and invisible
   # because no CI had ever pointed the race detector at this module.
   #
-  # Both suites are small -- seconds to a minute or so with -race -- so
-  # they run unsharded and together. dbrpc/ is far slower and gets its
-  # own sharded job below, for the same reason collections does.
+  # changefeed's suite is small -- about a minute with -race -- so it runs
+  # unsharded here. db started here too and has outgrown it: it is sharded
+  # in its own job below, as are dbrpc and collections, for the same reason.
   #
   # wasmudf/ joins them: it is its own module so that the wazero dependency
   # is opt-in rather than reaching everyone who imports classad. Its suite is
@@ -317,7 +317,7 @@ jobs:
       # Each module reports: one failing must not hide a failure in the other.
       fail-fast: false
       matrix:
-        module: [db, changefeed, wasmudf]
+        module: [changefeed, wasmudf]
 
     steps:
     - name: Check out code
@@ -361,15 +361,11 @@ jobs:
         go build ./...
         go vet ./...
 
-    # -timeout, because `db` under -race measured 596.7s against go test's 600s DEFAULT on
-    # origin/main: a 3.3-second margin, which is not a margin. Any change costing more than a few
-    # seconds failed this job with a timeout panic rather than with whatever it actually broke, and
-    # the panic names whichever test happened to be running at the ten-minute mark -- which is not
-    # the slow one and sends the reader somewhere irrelevant. collections and dbrpc are sharded for
-    # the same reason and pass their own timeouts; this job had neither.
-    #
-    # This raises the ceiling, it does not make the suite faster. `db` is now the longest unsharded
-    # job here and should be sharded the way collections/shard-test.sh does it once it grows again.
+    # -timeout, because go test's 600s DEFAULT is a deadlock detector sized for nobody in
+    # particular, and a suite that crosses it fails with a timeout panic naming whichever test
+    # happened to be running at the ten-minute mark -- not the slow one. db, which used to run
+    # here, measured 596.7s against that default when this was added; it is now sharded in its
+    # own job below. changefeed and wasmudf finish in about a minute.
     - name: Test (race detector)
       working-directory: ${{ matrix.module }}
       run: go test -race -count=1 -timeout 25m -coverprofile=coverage.out ./...
@@ -385,6 +381,118 @@ jobs:
         name: codecov-${{ matrix.module }}
         fail_ci_if_error: false
         token: ${{ secrets.CODECOV_TOKEN }}
+
+  # db/ is SHARDED by test name across parallel jobs, the way collections is above, and with
+  # the same script (db/shard-test.sh, packing tests by db/shard-durations.txt). It ran
+  # unsharded in the modules job until the suite outgrew it. When that job was given a 25m
+  # timeout (2 November) the package took 394-540s per CI run; four weeks later it took
+  # 725-1460s on main, and exactly 1500.2s -- the timeout -- on #757's slow host. The suite
+  # had doubled, from 324 tests to 667. The new tests are 465s of its 860s, and 394s of that
+  # is 184 new join planner and executor tests. None of the old tests got slower: the
+  # fourteen slowest measure within a second of what they did on 2 November.
+  #
+  # Unlike collections, almost nothing in db calls t.Parallel(), so one runner's cores do
+  # not help and a test's recorded duration is what it actually costs: the table adds up
+  # to the package's elapsed time, and a shard's estimate predicts its run.
+  #
+  # WHY FOUR. The suite is ~860 recorded seconds. Four shards carry ~218s each, which is
+  # 3-4 minutes on GitHub's fast hosts and about 8, build included, on the slowest seen
+  # (those take 1.6-1.7x as long as the table records). That is a third of the 25m
+  # timeout, so a shard has to have a 3x bad day to fail by timing out. The slowest
+  # single test is 67s, so more shards would still help -- but each one adds ~2 minutes of
+  # checkout, toolchain and build, and four already leave the suite room to double before
+  # the script's growth alarm (SHARD_WEIGHT_BUDGET) asks for more.
+  #
+  # To change the shard count, edit the list below: the script reads the count from the
+  # matrix (strategy.job-total), so this is the only place it is written down.
+  db:
+    name: db shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      # Every shard reports: one shard failing must not hide a second failure elsewhere.
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+
+    steps:
+    - name: Check out code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        check-latest: true
+        go-version: '1.27'
+
+    - name: Install goyacc (version pinned in .github/tools)
+      # Built from .github/tools, where the version is pinned and recorded
+      # in that module's go.sum. `go install ...@latest` fetched whatever
+      # had just been published and verified it against nothing -- a parser
+      # generator running with full access to the build. Dependabot bumps
+      # it there, under the configured cooldown.
+      #
+      # GOTOOLCHAIN=auto because x/tools may require a newer Go than the
+      # matrix entry building it; the tests below still run on the matrix
+      # Go under the inherited GOTOOLCHAIN=local.
+      env:
+        GOTOOLCHAIN: auto
+      run: |
+        mkdir -p "$RUNNER_TEMP/bin"
+        (cd .github/tools && GOWORK=off go build -o "$RUNNER_TEMP/bin/goyacc" golang.org/x/tools/cmd/goyacc)
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+    # db replaces github.com/PelicanPlatform/classad with ../, so it builds against the
+    # root module in this checkout -- which has no parser until goyacc has run.
+    - name: Generate parser
+      run: |
+        export PATH=$PATH:$(go env GOPATH)/bin
+        goyacc -o parser/y.go -p yy parser/classad.y
+
+    - name: Build and vet
+      working-directory: db
+      run: |
+        go mod download
+        go build ./...
+        go vet ./...
+
+    # The script prints its shard sizes, refuses to run a partition that would drop or
+    # duplicate a test, and prints every test's duration for refreshing the table. It
+    # forwards its arguments to `go test`, so the profile comes out per shard; Codecov
+    # merges the uploads that carry the same flag, as it does for collections.
+    - name: Test (race detector)
+      working-directory: db
+      env:
+        SHARD: ${{ matrix.shard }}
+        SHARDS: ${{ strategy.job-total }}
+      run: ./shard-test.sh -coverprofile=coverage.out
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      with:
+        files: ./db/coverage.out
+        flags: db
+        name: codecov-db-${{ matrix.shard }}
+        fail_ci_if_error: false
+        token: ${{ secrets.CODECOV_TOKEN }}
+
+  # One check for the whole sharded suite, keeping the name db has always reported under
+  # ("Module (db)") now that the job itself reports once per shard -- as lint-result does
+  # for "Lint". Without it, sharding would silently retire the status check, and adding or
+  # removing a shard would change which checks exist.
+  db-result:
+    name: Module (db)
+    needs: db
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check shard results
+      env:
+        RESULT: ${{ needs.db.result }}
+      run: |
+        echo "shards: $RESULT"
+        # 'success' only when every matrix job succeeded; skipped/cancelled count as
+        # failure here, because a suite that did not run is not a suite that passed.
+        [ "$RESULT" = "success" ] || exit 1
 
   # dbrpc/ is a separate Go module, and the root module's `go test ./...` does not
   # descend into a nested one -- so the RPC server for the whole database ran in NO CI
