@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -90,7 +91,7 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 	// generation -- a widen during the pass leaves it uncertified, and the next pass runs.
 	gen := c.sealGen.Load()
 	stamp := c.sealMigrationStamp()
-	if c.sealMigrationDoneFor(stamp) {
+	if c.sealMarkerCertifies(stamp) {
 		c.sealCleanGen.Store(int64(gen))
 		return 0
 	}
@@ -146,9 +147,15 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 		// allocates a fresh segment when act is nil, so the next write is unaffected.
 		sh.act = nil
 		var srcs []*segment
+		// A segment whose trailer carries a copy of a dictionary the pass is replacing is rewritten
+		// too: the copy is that dictionary's bytes, and deleting dicts/ alone would leave them there.
+		carries := map[*segment]bool{}
 		for _, s := range sh.segs {
 			if s != nil && s.used > 0 {
 				srcs = append(srcs, s)
+				if rotated && segCarriesDictBelow(s, retiredBelow) {
+					carries[s] = true
+				}
 			}
 		}
 		horizonNeed := sh.commitSeq
@@ -178,7 +185,7 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if !c.onRetiredDict(src, rotated) && !c.segmentHasUnsealedValue(src) {
+				if !c.onRetiredDict(src, rotated) && !carries[src] && !c.segmentHasUnsealedValue(src, src.used) {
 					return
 				}
 				dst := c.resealOneSegment(sh, src, codec)
@@ -380,7 +387,12 @@ func (c *Collection) onRetiredDict(seg *segment, rotated bool) bool {
 // seals sealed. The sampler hands back an inline record's bytes as stored, which for a legacy record are
 // plaintext -- and a dictionary's content IS its samples -- so each one is decoded and encoded afresh.
 func (c *Collection) sealedSamples(n int) [][]byte {
-	raw := c.CollectSamplesRecent(n, 0, 0)
+	return c.resealSamples(c.CollectSamplesRecent(n, 0, 0))
+}
+
+// resealSamples re-encodes inline wire samples under the current sealing policy (see sealedSamples),
+// dropping any that will not decode or seal.
+func (c *Collection) resealSamples(raw [][]byte) [][]byte {
 	out := raw[:0]
 	for _, w := range raw {
 		ad, err := c.decodeWire(w)
@@ -397,12 +409,16 @@ func (c *Collection) sealedSamples(n int) [][]byte {
 }
 
 // deleteDictsBelow unlinks every dictionary file with an id below id that no registered codec still
-// uses, from dicts/ and from dicts/attic/.
+// uses, from dicts/, dicts/attic/ and dicts/backup/. It reports whether any dictionary file below id
+// is left: one still registered (a segment, or a segment file, still names it) or one whose unlink
+// failed.
 //
 // This is the one place a dictionary is deleted rather than retired to the attic. The attic keeps a
 // dictionary so a segment whose file name was mangled can still be decoded once repaired; here the
 // dictionary may itself hold the plaintext the pass exists to remove, and keeping it would keep that.
-func (c *Collection) deleteDictsBelow(id uint32) {
+// The backup directory holds content-addressed copies (<id>-<crc>.zst, see dictpreserve.go) of the
+// same dictionaries, so it is swept by the same rule.
+func (c *Collection) deleteDictsBelow(id uint32) (left bool) {
 	c.dicts.mu.Lock()
 	dir := c.dicts.dir
 	live := make(map[uint32]bool, len(c.dicts.byID))
@@ -411,21 +427,44 @@ func (c *Collection) deleteDictsBelow(id uint32) {
 	}
 	c.dicts.mu.Unlock()
 	if dir == "" {
-		return
+		return false
 	}
-	for _, d := range []string{dir, filepath.Join(dir, "attic")} {
+	for _, d := range []string{dir, filepath.Join(dir, "attic"), filepath.Join(dir, dictBackupDir)} {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			var n uint32
-			if _, err := fmt.Sscanf(e.Name(), "%d.zst", &n); err != nil || n == 0 || n >= id || live[n] {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".zst") {
 				continue
 			}
-			_ = os.Remove(filepath.Join(d, e.Name()))
+			var n uint32
+			// "%d" stops at the first non-digit, so it reads the id from "<id>.zst" and from a
+			// backup's "<id>-<crc>.zst" alike.
+			if _, err := fmt.Sscanf(e.Name(), "%d", &n); err != nil || n == 0 || n >= id {
+				continue
+			}
+			if live[n] {
+				left = true
+				continue
+			}
+			if err := os.Remove(filepath.Join(d, e.Name())); err != nil && !os.IsNotExist(err) {
+				left = true
+			}
 		}
 	}
+	return left
+}
+
+// segCarriesDictBelow reports whether seg's trailer carries a copy of a trained dictionary with an id
+// below id (see dictreplica.go). The caller holds the shard lock: the list is appended to under it.
+func segCarriesDictBelow(seg *segment, id uint32) bool {
+	for _, got := range seg.carriedDicts {
+		if got != 0 && got < id {
+			return true
+		}
+	}
+	return false
 }
 
 // segmentHasUnsealedValue reports whether seg holds any attribute this collection would seal, stored
@@ -434,10 +473,13 @@ func (c *Collection) deleteDictsBelow(id uint32) {
 //
 // It reads the segment's records directly and stops at the first hit: a store that needs migrating pays
 // almost nothing to discover it, and a store that does not pays one pass.
-func (c *Collection) segmentHasUnsealedValue(seg *segment) bool {
+//
+// upto bounds the walk: seg.used for a sealed segment, and for the active one the extent read under the
+// shard lock, since an append can extend it concurrently.
+func (c *Collection) segmentHasUnsealedValue(seg *segment, upto int) bool {
 	var buf []byte
 	found := false
-	for off := 0; off < seg.used && !found; {
+	for off := 0; off < upto && !found; {
 		o := uint32(off)
 		if end, ok := seg.damaged().skip(o); ok {
 			off = int(end)
@@ -520,15 +562,94 @@ func (c *Collection) sealMigrationPath() string { return filepath.Join(c.dir, se
 // sealMigrationStamp is the marker content for the current policy: the pass version and the explicit
 // encrypted-attribute set. The private attributes are compiled in, so the version covers them.
 func (c *Collection) sealMigrationStamp() string {
+	return sealStampFor(c.EncryptedAttrNames()) // case-folded and sorted, so the stamp is canonical
+}
+
+// sealStampFor is the marker content for an explicit set given case-folded and sorted.
+func sealStampFor(names []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "sealed v%d\n", sealMigrationVersion)
-	for _, name := range c.EncryptedAttrNames() { // case-folded and sorted, so the stamp is canonical
+	for _, name := range names {
 		b.WriteString(name)
 		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
+// sealStampCovers reports whether a store certified clean under the stamp have is also clean under
+// want: the same pass version, and every attribute want names is one have named. Clean means no value
+// of a named attribute is stored other than sealed, so a narrower set is implied by a wider one.
+func sealStampCovers(have, want string) bool {
+	hv, hs := parseSealStamp(have)
+	wv, ws := parseSealStamp(want)
+	if hv == "" || hv != wv {
+		return false
+	}
+	for n := range ws {
+		if _, ok := hs[n]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSealStamp splits a stamp into its version line and its attribute set.
+func parseSealStamp(s string) (string, map[string]struct{}) {
+	lines := strings.Split(s, "\n")
+	set := make(map[string]struct{}, len(lines))
+	for _, l := range lines[1:] {
+		if l != "" {
+			set[l] = struct{}{}
+		}
+	}
+	return lines[0], set
+}
+
+// sealMarkerCertifies reports whether the marker certifies the store clean under stamp: it names stamp,
+// or a wider set of the same version. A wider one is narrowed to the current policy on the way, so that
+// a later widen back to it is not taken as already done: records written while the set was narrower may
+// hold those attributes in the clear.
+func (c *Collection) sealMarkerCertifies(stamp string) bool {
+	if c.dir == "" {
+		return false
+	}
+	got, err := os.ReadFile(c.sealMigrationPath())
+	if err != nil {
+		return false
+	}
+	if string(got) == stamp {
+		return true
+	}
+	if !sealStampCovers(string(got), stamp) {
+		return false
+	}
+	c.markSealMigrationDone(string(got))
+	return true
+}
+
+// narrowSealMarkerLocked rewrites the marker to the stamp of next when the marker certifies a set that
+// covers next, before next is installed. Without it a narrowing followed by a widen back would find
+// the old wider marker and skip the records written in between. The caller holds sealMarkerMu.
+func (c *Collection) narrowSealMarkerLocked(next map[string]struct{}) {
+	if c.dir == "" {
+		return
+	}
+	got, err := os.ReadFile(c.sealMigrationPath())
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(next))
+	for n := range next {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	want := sealStampFor(names)
+	if string(got) != want && sealStampCovers(string(got), want) {
+		c.writeSealMarkerLocked(want)
+	}
+}
+
+// sealMigrationDone reports whether the marker names exactly the current policy.
 func (c *Collection) sealMigrationDone() bool {
 	return c.sealMigrationDoneFor(c.sealMigrationStamp())
 }
@@ -542,19 +663,33 @@ func (c *Collection) sealMigrationDoneFor(stamp string) bool {
 	return err == nil && string(got) == stamp
 }
 
-// markSealMigrationDone records a clean pass under stamp, the policy the pass ran under. A failure to
+// markSealMigrationDone records a clean pass under stamp, the policy the pass ran under. What it writes
+// is the CURRENT policy, and only when stamp covers it: a set narrowed during the pass is certified
+// (clean under the wider set is clean under the narrower), while a set widened during the pass is not,
+// and the next pass runs. It reports whether the marker now certifies the current policy. A failure to
 // write it costs a rescan next time, which is why it is not reported: the store is correct either way.
-func (c *Collection) markSealMigrationDone(stamp string) {
+func (c *Collection) markSealMigrationDone(stamp string) bool {
 	if c.dir == "" {
-		return
+		return false
 	}
+	c.sealMarkerMu.Lock()
+	defer c.sealMarkerMu.Unlock()
+	cur := c.sealMigrationStamp()
+	if !sealStampCovers(stamp, cur) {
+		return false
+	}
+	return c.writeSealMarkerLocked(cur)
+}
+
+// writeSealMarkerLocked atomically replaces the marker with stamp. The caller holds sealMarkerMu.
+func (c *Collection) writeSealMarkerLocked(stamp string) bool {
 	path := c.sealMigrationPath()
 	if got, err := os.ReadFile(path); err == nil && string(got) == stamp {
-		return
+		return true
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(stamp), 0o600); err != nil {
-		return
+		return false
 	}
-	_ = os.Rename(tmp, path) //nolint:errcheck // best effort, as the comment above says
+	return os.Rename(tmp, path) == nil
 }

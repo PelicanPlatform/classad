@@ -37,6 +37,7 @@ func (c *Collection) trimSegmentToCutoff(sh *shard, seg *segment, attr string, c
 		return 0, false
 	}
 	f := &resealFilter{attr: zoneAttr{name: attr, id: id}, cutoff: cutoff}
+	sealCap := c.captureSealRewrite()
 	out, filtered := c.resealSegmentsFiltered(sh, []*segment{seg}, c.currentCodec(), mergeTmpPrefix, f)
 	if out == nil {
 		return 0, false // damaged framing, a value that will not seal, or nothing left to write
@@ -49,8 +50,13 @@ func (c *Collection) trimSegmentToCutoff(sh *shard, seg *segment, attr string, c
 		_ = out.reapAndHook() //nolint:errcheck // best effort: the staged file is already out of service
 		return 0, false
 	}
+	out = c.columnarizeStaged(sh, out) // see rewrite_columnar.go
 	if !c.commitSegmentRewrite(sh, []*segment{seg}, out, nil, nil) {
 		return 0, false
 	}
+	if out.columnarized() {
+		c.persistColumnarizedSidecar(sh, out)
+	}
+	c.noteSealVerifiedRewrite(sh, out, sealCap) // written under the current policy (archive_sealmigrate.go)
 	return filtered, true
 }

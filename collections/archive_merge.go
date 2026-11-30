@@ -65,6 +65,7 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 	}
 
 	// Stage the merged segment under a name recovery ignores.
+	sealCap := c.captureSealRewrite()
 	merged := c.resealSegmentsAs(sh, run, c.currentCodec(), mergeTmpPrefix)
 	if merged == nil {
 		return false
@@ -74,7 +75,18 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 		moved += int64(s.used)
 	}
 	mergedBytes.Add(moved)
-	return c.commitSegmentRewrite(sh, run, merged, nil, nil)
+	// The reseal writes every record whole; columnarize the output before it is published, so a
+	// merge of columnar segments is columnar too (rewrite_columnar.go).
+	merged = c.columnarizeStaged(sh, merged)
+	if !c.commitSegmentRewrite(sh, run, merged, nil, nil) {
+		return false
+	}
+	if merged.columnarized() {
+		c.persistColumnarizedSidecar(sh, merged)
+	}
+	// Written under the current policy: a seal migration in progress need not read it back.
+	c.noteSealVerifiedRewrite(sh, merged, sealCap)
+	return true
 }
 
 // commitSegmentRewrite makes a rewritten segment durable and swaps it in for its sources.
