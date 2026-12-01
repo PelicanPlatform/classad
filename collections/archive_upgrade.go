@@ -179,14 +179,15 @@ func (c *Collection) projectRecodeGain(src *segment, target Codec, sample int) (
 		// Stored bytes on purpose: this estimates what RECODING the segment's records would gain,
 		// so it must weigh them as they are stored. A columnarized segment is not a recode
 		// candidate -- its records are remnants, and re-encoding them would measure the wrong thing.
-		stored := recAd(src.data, o)
-		raw, err := src.codec.Decompress(dbuf[:0], stored)
+		stored, codec := recBody(src.data, o, src.codec)
+		raw, err := codec.Decompress(dbuf[:0], stored)
 		if err != nil {
 			return 0, false
 		}
 		dbuf = raw
 		oldBytes += int64(len(stored))
-		newBytes += int64(len(target.Compress(nil, raw)))
+		recoded, _ := storeBody(target, nil, raw, c.rawWhole())
+		newBytes += int64(len(recoded))
 		n++
 	}
 	if n == 0 || oldBytes == 0 {

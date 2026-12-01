@@ -122,7 +122,7 @@ func decompressedRecordsContaining(t *testing.T, c *Collection, needle string) i
 					break
 				}
 				if !recIsMarker(seg.data, o) {
-					raw, err := seg.codec.Decompress(nil, recAd(seg.data, o))
+					raw, err := decompressRec(seg.data, o, seg.codec, nil)
 					if err != nil {
 						sh.mu.RUnlock()
 						t.Fatalf("segment %d record at %d: %v", seg.id, o, err)

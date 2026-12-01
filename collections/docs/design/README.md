@@ -512,16 +512,16 @@ off+8   supersededBySeq u64   commit seq at which it was overwritten/deleted; ma
 off+16  nextSeg         u32   hash-bucket chain: segment id of the next record
 off+20  nextOff         u32   hash-bucket chain: offset of the next record
 off+24  totalLen        u32   whole record length, a multiple of 8
-off+28  keyLen          u32   low 28 bits: key length;  high 4 bits: record-kind flags
+off+28  keyLen          u32   low 27 bits: key length;  high 5 bits: record flags
 off+32  key             bytes
         adLen           u32
-        ad              bytes the (usually compressed) wire ad
+        ad              bytes the wire ad, compressed unless rawFlag is set
         crc32c          u32   over the immutable bytes (excludes supersededBySeq and the chain)
         padding               to totalLen
 ```
 
-The four high bits of `keyLen` say what kind of record this is, readable without
-decompressing anything:
+The five high bits of `keyLen` say what kind of record this is and how its body is
+stored, readable without decompressing anything:
 
 | Bit | Flag | Record |
 |---|---|---|
@@ -530,8 +530,9 @@ decompressing anything:
 | 29 | `colFlag` (+ marker) | the segment's columnar payload (Chapter 9) |
 | 29 | `colFlag` (no marker) | a *remnant*: a keyed record whose schema'd values live in the columnar payload |
 | 28 | `deltaFlag` | a delta record holding only changed attributes (Chapter 15) |
+| 27 | `rawFlag` | a keyed record whose body is the wire ad as is, not compressed (see *Raw records*) |
 
-All four bits are now in use. New record kinds will need either a second header word or
+All five bits are now in use. New record kinds will need either a second header word or
 a combination of existing bits.
 
 **The directory.** A per-shard map, `keyhash → location`, points at the head of each
@@ -1084,8 +1085,9 @@ not an index over them, and losing it is data loss rather than a rebuild. That i
 it lives *inside* the segment file rather than beside it: it shares the segment's
 framing, its record CRC, its fsync, and its lifetime, so no segment can be opened and
 found to be missing its columns. The payload begins
-with an 8-byte header: the magic `COLN` and a u32 format version: 1, or 2 when its row
-groups carry remnant dictionaries. A payload without the magic is a legacy, version-0
+with an 8-byte header: the magic `COLN` and a u32 format version: 1, 2 when its row
+groups carry remnant dictionaries, 3 when its list columns hold lists moved out of the
+records, 4 when its records may be stored raw. A payload without the magic is a legacy, version-0
 payload and reads unchanged. A legacy
 payload begins with its schema's field count, whose fourth byte is always zero; the
 magic's fourth byte is not. A payload in a version this build cannot read is **not**
@@ -1141,6 +1143,38 @@ not is still version 1. A build that predates version 2 refuses a collection hol
 (`ErrUnsupportedColumnarVersion`) rather than read references as values; nothing is lost,
 and rolling forward reads every record. The option is on by default, and a negative value
 turns it off. Existing segments gain dictionaries only when columnarization rewrites them.
+
+### Raw records
+
+A record's body is compressed on its own, so a body of a few bytes comes out several times
+larger: the zstd frame alone is 13 bytes, and more with a dictionary id. After
+columnarization that is the common case. On job_metrics-shaped ads a remnant is 5 bytes
+of wire and was 21.8 bytes stored, which was 16% of the archive.
+
+So the writer tries the codec and keeps its output only when it is smaller (`storeBody`).
+Otherwise it stores the wire bytes themselves and sets `rawFlag`. A body under 16 bytes
+is stored raw without trying: no zstd frame that small can win, which
+`TestRawBodyBelowNeverWins` pins. The identity codec never sets the flag. A reader
+learns the flag from the header. Every body read goes through `recBody`, which returns
+the codec to decode it with: the segment's, or the identity-like `rawCodec` for a raw
+record. A copy that carries a body verbatim carries the flag with it (`bodyFlags`).
+`srcHdrFlags` does not carry it, because a copy that re-encodes the body decides afresh.
+
+`Options.RawRecords` decides which records may be stored raw:
+- **0 (the default):** only a columnarized segment's remnants. A segment holding a raw
+  remnant writes payload version 4, which is version 3's body. An older build refuses it
+  (`ErrUnsupportedColumnarVersion`) rather than read the raw records as damage.
+  `appendCol` refuses to write a lower version into a segment holding a raw record.
+  To roll back, run with the option negative: the schema review treats a version 4
+  payload as stale and re-columnarizes it with every remnant compressed.
+- **Positive:** every record, including whole ads, deltas, and compaction and reseal
+  output. There is no gate for these. An older build reads the flag as part of the key
+  length, finds the record does not fit, and treats it as damage. Use this only on a
+  store no older build will open.
+- **Negative:** nothing raw. Compaction then recompresses a raw record instead of
+  copying it.
+
+Fsck leaves raw records out of its dictionary probe, since they are not compressed.
 
 ### Row groups
 
@@ -2755,6 +2789,7 @@ type Options struct {
     // Columnar
     GroupSchemaCount, GroupStabilityRuns, ColumnarSegmentBudget, RowGroupBytes int
     RemnantDictionary   int   // per-row-group dictionary of repeated remnant values; on by default
+    RawRecords          int   // store a body raw when compressing does not shrink it: 0 remnants, >0 all, <0 none
     GroupMergeJaccard, GroupMaxPartialFrac float64
     MutatingBlockCacheBytes, ArchiveBlockCacheBytes int64   // process-global budgets
     // Versions and history
@@ -2887,6 +2922,7 @@ Persistent and append-only collections share one layout. Shard directories are n
 | Record | `keyLen` flags | Body |
 |---|---|---|
 | ordinary record | none | key + compressed wire ad |
+| raw record | `rawFlag`, alone or with `deltaFlag` or `colFlag` | key + the wire ad, uncompressed |
 | delta record | `deltaFlag` | key + compressed wire ad with `flagDelta`: changed attributes only |
 | remnant | `colFlag` | key + compressed wire ad holding only non-columnar values |
 | time checkpoint | `markerFlag` | 8-byte unix-millis |

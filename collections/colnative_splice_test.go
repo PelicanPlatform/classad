@@ -173,7 +173,7 @@ func TestSpliceNamesInlineRecordInInternedSegment(t *testing.T) {
 			if err != nil {
 				t.Fatalf("record %d: %v", k, err)
 			}
-			raw, err := s.codec.Decompress(nil, recAd(s.data, off))
+			raw, err := decompressRec(s.data, off, s.codec, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

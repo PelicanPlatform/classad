@@ -233,7 +233,7 @@ func measureRemnantDict(t *testing.T, c *Collection, withNested bool) remnantDic
 					off := cn.seg.offAt(k + i)
 					tl.remBytes += int(recTotalLen(seg.data, off))
 					tl.records++
-					raw, err := seg.codec.Decompress(nil, recAd(seg.data, off))
+					raw, err := decompressRec(seg.data, off, seg.codec, nil)
 					if err != nil {
 						t.Fatal(err)
 					}

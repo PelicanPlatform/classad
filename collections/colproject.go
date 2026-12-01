@@ -270,7 +270,8 @@ func (c *Collection) projectFromColumns(cn *colNative, r recRef, k int, p *projP
 	// The record half: its header (which carries MyType/TargetType) and whatever the projection asks
 	// for that the schema does not carry. Decompressing it is cheap -- it holds only what the columns
 	// do not, which is the whole point of the format.
-	raw, err := r.codec().Decompress(sc.remnant[:0], r.stored())
+	stored, codec := r.body()
+	raw, err := codec.Decompress(sc.remnant[:0], stored)
 	if err != nil {
 		return nil, false
 	}

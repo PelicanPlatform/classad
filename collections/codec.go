@@ -42,6 +42,74 @@ func (identityCodec) Decompress(dst, src []byte) ([]byte, error) { return append
 
 func (identityCodec) Name() string { return "identity" }
 
+// rawCodec decodes the body of a record stored raw (rawFlag): the stored bytes are the wire bytes.
+// recBody hands it out for such a record in place of the segment's codec, so every reader decodes a
+// raw body the way it decodes any other, without knowing the flag exists.
+//
+// It is a type of its own rather than identityCodec so that a (body, codec) pair still says how the
+// body is stored: a copy carrying the bytes across verbatim sets rawFlag on its copy from the codec
+// (bodyFlags), and an identity-codec segment's records, which are not flagged, are not confused with
+// raw ones.
+type rawCodec struct{}
+
+func (rawCodec) Compress(dst, src []byte) []byte { return append(dst, src...) }
+
+func (rawCodec) Decompress(dst, src []byte) ([]byte, error) { return append(dst, src...), nil }
+
+func (rawCodec) Name() string { return "raw" }
+
+// bodyFlags is the header flag a record must carry for a body that decodes under codec: rawFlag for
+// rawCodec, nothing otherwise. It is what a verbatim copy ORs into its record's flags, so that the
+// flag travels with the bytes it describes.
+func bodyFlags(codec Codec) uint32 {
+	if _, ok := codec.(rawCodec); ok {
+		return rawFlag
+	}
+	return 0
+}
+
+// rawBodyBelow is the body length under which a zstd frame is never smaller than the body, so
+// storeBody does not try. Measured with this package's encoder settings (content checksum on):
+// under 16 bytes the encoder emits a raw block, 13 bytes of frame around the body; from 16 the
+// best case any content has -- a run of one byte value, an RLE block -- comes out at 14 bytes with
+// no dictionary and 18 with a stamped one. TestRawBodyBelowNeverWins pins it.
+const rawBodyBelow = 16
+
+// storeBody returns w as it is to be stored under codec -- appended to dst, as Codec.Compress
+// appends -- and the header flag that records how: 0 for the codec's output, rawFlag for w itself
+// when the codec does not make it smaller. allowRaw false always stores the codec's output, which
+// is what a build without rawFlag can read.
+//
+// An identity codec's output IS w, so it never sets the flag: flagging those records would change
+// nothing but which builds can read them.
+func storeBody(codec Codec, dst, w []byte, allowRaw bool) ([]byte, uint32) {
+	if !allowRaw {
+		return codec.Compress(dst, w), 0
+	}
+	switch codec.(type) {
+	case identityCodec, rawCodec:
+		return codec.Compress(dst, w), 0
+	case *zstdCodec:
+		if len(w) < rawBodyBelow {
+			// A frame cannot win here, and trying costs an encoder reset against the dictionary.
+			return append(dst, w...), rawFlag
+		}
+	}
+	out := codec.Compress(dst, w)
+	if len(out)-len(dst) >= len(w) {
+		return append(out[:len(dst)], w...), rawFlag
+	}
+	return out, 0
+}
+
+// rawWhole reports whether a record other than a columnarized remnant may be stored raw
+// (Options.RawRecords positive).
+func (c *Collection) rawWhole() bool { return c != nil && c.rawRecs > 0 }
+
+// rawRemnants reports whether a columnarized segment's remnants may be stored raw (Options.RawRecords
+// not negative).
+func (c *Collection) rawRemnants() bool { return c != nil && c.rawRecs >= 0 }
+
 // zstdCodec compresses with ZSTD, optionally against a fixed shared dictionary.
 // EncodeAll/DecodeAll are safe for concurrent use, so a single encoder/decoder
 // pair serves all shards.

@@ -322,7 +322,8 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 				return nil, nil, nil
 			}
 		} else {
-			r, err := src.codec.Decompress(buf[:0], recAd(src.data, o))
+			body, codec := recBody(src.data, o, src.codec)
+			r, err := codec.Decompress(buf[:0], body)
 			if err != nil {
 				return nil, nil, nil
 			}
@@ -392,14 +393,16 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		}
 		remDict = cs.hasRemnantDict()
 	}
+	remFlags := make([]uint32, len(rems))
 	for i := range rems {
-		enc := src.codec.Compress(nil, rems[i].body)
-		rems[i].body = enc
+		enc, f := storeBody(src.codec, nil, rems[i].body, c.rawRemnants())
+		rems[i].body, remFlags[i] = enc, f
+		cs.rawRecords = cs.rawRecords || f != 0
 		total += recordLen(len(recKey(src.data, rems[i].off)), len(enc))
 	}
-	if (remDict || listsMoved) && !remNamed {
-		// Re-marshaled so the payload carries the dictionaries and moved lists, and the size below
-		// includes them.
+	if (remDict || listsMoved || cs.rawRecords) && !remNamed {
+		// Re-marshaled so the payload carries the dictionaries and moved lists, and the version raw
+		// remnants need, and the size below includes them.
 		if blob = marshalColPayload(cs, func(id uint32) (string, bool) { return c.intern.Name(id) }); blob == nil {
 			return nil, nil, nil
 		}
@@ -448,7 +451,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 	// visibility, ordering or watch changes.
 	newOffs := make([]uint32, 0, len(rems))
 	srcOffs := make([]uint32, 0, len(rems))
-	for _, r := range rems {
+	for i, r := range rems {
 		srcOffs = append(srcOffs, r.off)
 		// A materialized delta is no longer a delta: its record now holds the whole ad, so the
 		// header flag must NOT come across or every reader would go hunting for a chain to merge.
@@ -461,7 +464,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		// Mark it a remnant: its ad is being written without the attributes that move into the
 		// payload, and recIsStripped is how every reader learns that from the record alone rather
 		// than from the segment state, which is precisely what goes missing when this breaks.
-		flags |= colFlag
+		flags |= colFlag | remFlags[i]
 		no, ok := dst.appendRawRecordFlags(src.data, r.off, r.body, flags)
 		if !ok {
 			dst.retire()
@@ -785,7 +788,7 @@ func segDictBlob(s *segment) []byte {
 			return nil
 		}
 		if recIsDict(s.data, o) {
-			return recAd(s.data, o)
+			return recPayload(s.data, o)
 		}
 		off += int(rl)
 	}

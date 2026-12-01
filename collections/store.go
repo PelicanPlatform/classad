@@ -221,6 +221,26 @@ type Options struct {
 	// ColumnarSegmentBudget) with the lists back in their records, until fsck reports no version 3
 	// payload. A segment with no qualifying list is written as before whatever this is set to.
 	MoveListColumns int
+	// RawRecords decides which records may be stored uncompressed: a body the codec does not make
+	// smaller, or one too short for a zstd frame ever to make smaller, is stored as is and its record
+	// header says so (rawFlag), so a reader skips the decompressor too. Measured on job_metrics-shaped
+	// ads, a columnarized record's remnant is 5 bytes raw and 21.8 stored as its own zstd frame.
+	//
+	// 0 takes the default, which stores raw only the remnants of columnarized segments; a positive
+	// value also lets every other record be stored raw -- whole ads, deltas, compaction and reseal
+	// output -- and a negative value stores nothing raw. Every build from this one on reads raw
+	// records whatever this is set to.
+	//
+	// What an older build does. A columnarized segment holding a raw remnant writes payload version 4,
+	// which an older build refuses at Open (ErrUnsupportedColumnarVersion): nothing is lost or
+	// modified, and rolling forward reads every record. To roll back, run this build with the option
+	// negative: each schema review then re-columnarizes those segments (within ColumnarSegmentBudget)
+	// with every remnant compressed, until fsck reports no version 4 payload. A raw record OUTSIDE a
+	// columnarized segment, which only a positive value writes, has no such gate: an older build reads
+	// its header as a key length that does not fit and treats the record as damage, so it is skipped
+	// on reads and stops Open's walk of a segment with no recorded extent. Set it positive only on a
+	// store that will not be opened by a build that predates this option.
+	RawRecords int
 	// RowGroupBytes is the uncompressed record-bytes budget for one columnar row group. 0 uses
 	// colGroupTargetBytes (128 KiB).
 	//
@@ -638,6 +658,7 @@ type Collection struct {
 	colPassBytes     int64         // test seam: per-pass byte bound for columnarizing; 0 = default (colnative_build.go)
 	remDict          int           // Options.RemnantDictionary
 	listMoves        int           // Options.MoveListColumns
+	rawRecs          int           // Options.RawRecords
 	// rowGroupBytes is Options.RowGroupBytes, settable at runtime (SetRowGroupBytes) because it only
 	// governs row groups sealed from now on -- blocks already written record their own layout. Atomic
 	// because every scan that seals a segment reads it.
@@ -996,6 +1017,7 @@ func New(opts Options) *Collection {
 		colBudget:        opts.ColumnarSegmentBudget,
 		remDict:          opts.RemnantDictionary,
 		listMoves:        opts.MoveListColumns,
+		rawRecs:          opts.RawRecords,
 		groupMaxPart:     opts.GroupMaxPartialFrac,
 	}
 	c.rowGroupBytes.Store(int64(opts.RowGroupBytes))
@@ -1249,10 +1271,10 @@ func (c *Collection) Update(batch []AdUpdate) error {
 		if err != nil {
 			return fmt.Errorf("collections: ad %d: %w", i, err)
 		}
-		stored := codec.Compress(nil, raw)
+		stored, flags := storeBody(codec, nil, raw, c.rawWhole())
 		h := c.h.Hash(batch[i].Key)
 		si := c.shardOf(batch[i].Key, h)
-		byShard[si] = append(byShard[si], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec, ct: c.namesCurrentTime(raw)})
+		byShard[si] = append(byShard[si], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw)})
 	}
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)
@@ -1307,10 +1329,10 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	if err != nil {
 		return err // a value that would not seal: nothing is stored, rather than the value in the clear
 	}
-	stored := codec.Compress(nil, raw)
+	stored, flags := storeBody(codec, nil, raw, c.rawWhole())
 	h := c.h.Hash(key)
 	sh := c.shards[c.shardOf(key, h)]
-	p := pendingPut{hash: h, key: key, ad: stored, codec: codec, ct: c.namesCurrentTime(raw)}
+	p := pendingPut{hash: h, key: key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw)}
 	if deferred && sh.appendOnly && sh.alloc != nil {
 		sh.commitDeferred(p)
 	} else {

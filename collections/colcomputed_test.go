@@ -567,7 +567,7 @@ func TestComputedTrailerIsOptional(t *testing.T) {
 			if cn == nil || !cn.seg.hasComputed() {
 				continue
 			}
-			body, _, err := splitColPayload(recAd(seg.data, cn.rec))
+			body, _, err := splitColPayload(recPayload(seg.data, cn.rec))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -183,6 +183,7 @@ type resealEntry struct {
 	seq    uint64
 	key    []byte
 	stored []byte
+	flags  uint32 // rawFlag when stored is the wire bytes themselves
 	marker bool
 	millis uint64
 }
@@ -348,20 +349,21 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 			// A value that will not seal refuses the reseal, as a record that will not decode does:
 			// the segment is left as it is rather than rebuilt with that value in the clear.
 			var stored []byte
+			var flags uint32
 			if intern {
 				if wireBuf, err = c.encodeInterned(wireBuf[:0], ad, table, hot); err != nil {
 					return nil, 0
 				}
 				refreshHot()
-				stored = targetCodec.Compress(nil, wireBuf)
+				stored, flags = storeBody(targetCodec, nil, wireBuf, c.rawWhole())
 			} else {
 				raw, err := c.encodeAd(ad)
 				if err != nil {
 					return nil, 0
 				}
-				stored = targetCodec.Compress(nil, raw)
+				stored, flags = storeBody(targetCodec, nil, raw, c.rawWhole())
 			}
-			entries = append(entries, resealEntry{seq: seq, key: key, stored: stored})
+			entries = append(entries, resealEntry{seq: seq, key: key, stored: stored, flags: flags})
 			total += recordLen(len(key), len(stored))
 			off += int(rl)
 		}
@@ -403,7 +405,7 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 			}
 			continue
 		}
-		if _, ok := newseg.append(e.seq, noLoc, e.key, e.stored); !ok {
+		if _, ok := newseg.appendFlagged(e.seq, noLoc, e.key, e.stored, e.flags); !ok {
 			return nil, 0
 		}
 	}

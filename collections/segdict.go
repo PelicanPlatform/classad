@@ -258,7 +258,8 @@ func markSegDictNeed(seg *segment) {
 		if recIsMarker(seg.data, o) || !recVerifyCRC(seg.data, o) {
 			continue
 		}
-		raw, err := seg.codec.Decompress(nil, recAd(seg.data, o))
+		body, codec := recBody(seg.data, o, seg.codec)
+		raw, err := codec.Decompress(nil, body)
 		if err != nil {
 			continue
 		}

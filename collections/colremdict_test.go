@@ -241,7 +241,9 @@ func takeRemDictCensus(t *testing.T, c *Collection) remDictCensus {
 			}
 			r.segs++
 			r.recs += cn.seg.offsLen()
-			if _, v, err := splitColPayload(recAd(seg.data, cn.rec)); err == nil && v == colPayloadVersionRemDict {
+			// A version that carries the dictionary section: 2, or 4 (raw remnants) holding one.
+			if _, v, err := splitColPayload(recPayload(seg.data, cn.rec)); err == nil &&
+				(v == colPayloadVersionRemDict || v == colPayloadVersionRaw && cn.seg.hasRemnantDict()) {
 				r.v2++
 			}
 			k := 0
@@ -255,7 +257,7 @@ func takeRemDictCensus(t *testing.T, c *Collection) remDictCensus {
 					r.entries += b.remDictN
 				}
 				for i := 0; i < b.n; i++ {
-					raw, err := seg.codec.Decompress(nil, recAd(seg.data, cn.seg.offAt(k+i)))
+					raw, err := decompressRec(seg.data, cn.seg.offAt(k+i), seg.codec, nil)
 					if err != nil {
 						t.Fatal(err)
 					}

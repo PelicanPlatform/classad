@@ -238,7 +238,7 @@ func TestRemnantListMeasure(t *testing.T) {
 	for _, seg := range listed.c.shards[0].segs {
 		if cn := seg.colNative.Load(); seg != nil && cn != nil {
 			segs++
-			payload += len(recAd(seg.data, cn.rec))
+			payload += len(recPayload(seg.data, cn.rec))
 			if r := cn.seg.remnants; r != nil {
 				trailer += len(appendRemnantTrailer(nil, r.names))
 			}

@@ -90,7 +90,7 @@ func payloadVersions(t *testing.T, c *Collection) map[uint32]int {
 			if cn == nil {
 				continue
 			}
-			_, v, err := splitColPayload(recAd(seg.data, cn.rec))
+			_, v, err := splitColPayload(recPayload(seg.data, cn.rec))
 			if err != nil {
 				t.Errorf("%s: %v", seg.path, err)
 				continue
@@ -744,7 +744,7 @@ func TestListSectionDamageFailsReads(t *testing.T) {
 		t.Fatal("fixture: no segment with moved lists")
 	}
 	cn := seg.colNative.Load()
-	blob := bytes.Clone(recAd(seg.data, cn.rec))
+	blob := bytes.Clone(recPayload(seg.data, cn.rec))
 	intern := func(name string) uint32 { return f.c.intern.Intern(name) }
 	if _, err := unmarshalColPayload(blob, f.c.regionCodec(), intern); err != nil {
 		t.Fatalf("the intact payload does not read: %v", err)
@@ -848,7 +848,7 @@ func TestListMovesOnDiskDamage(t *testing.T) {
 				continue
 			}
 			if cn := s.colNative.Load(); cn != nil && cn.seg.hasMovedLists() {
-				blob := recAd(s.data, cn.rec)
+				blob := recPayload(s.data, cn.rec)
 				i := bytes.Index(blob, binary.LittleEndian.AppendUint32(nil, colListBodySection))
 				if i < 0 {
 					t.Fatal("no list section")
@@ -932,7 +932,7 @@ func placeholdersOf(t *testing.T, c *Collection, name string) (moved, sealed int
 			cn := seg.colNative.Load()
 			d := seg.dict.Load()
 			for k := 0; k < cn.seg.offsLen(); k++ {
-				raw, err := seg.codec.Decompress(nil, recAd(seg.data, cn.seg.offAt(k)))
+				raw, err := decompressRec(seg.data, cn.seg.offAt(k), seg.codec, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

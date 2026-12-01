@@ -48,8 +48,8 @@ func (c *Collection) CodecStats(sampleMax int) CodecStats {
 		// record and report the reassembled size as the compressed size, inverting the ratio it
 		// exists to report. A columnarized segment's columns are accounted for separately.
 		forEachVisibleRef(s0, wins, func(r recRef) bool {
-			stored := r.stored()
-			w, err := r.codec().Decompress(buf[:0], stored)
+			stored, codec := r.body()
+			w, err := codec.Decompress(buf[:0], stored)
 			if err != nil {
 				return true
 			}
