@@ -159,7 +159,7 @@ func publishColRecord(c *Collection, seg *segment, o uint32) error {
 		seg.colDamaged.Store(true)
 		return nil
 	}
-	blob := recAd(seg.data, o)
+	blob := recPayload(seg.data, o)
 	// The REGION codec, not the segment's record codec: a block's regions are
 	// compressed dictionary-less (see Collection.regionCodec), and decoding them with
 	// the segment's trained dictionary fails or, worse, succeeds into nonsense.
@@ -321,7 +321,8 @@ func (c *Collection) recordWireIn(seg *segment, data []byte, off uint32, buf []b
 	if seg.dictUnusable.Load() {
 		return nil, errSegDictUnusable
 	}
-	raw, err := seg.codec.Decompress(buf[:0], recAd(data, off))
+	body, codec := recBody(data, off, seg.codec)
+	raw, err := codec.Decompress(buf[:0], body)
 	if err != nil {
 		return nil, err
 	}

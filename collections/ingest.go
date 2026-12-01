@@ -52,10 +52,10 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 		if err != nil {
 			return fmt.Errorf("collections: ad %d: %w", i, err)
 		}
-		stored := codec.Compress(nil, wireBytes)
+		stored, flags := storeBody(codec, nil, wireBytes, c.rawWhole())
 		h := c.h.Hash(batch[i].Key)
 		byShard[int(h&c.mask)] = append(byShard[int(h&c.mask)], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec,
-			ct: c.namesCurrentTime(wireBytes)})
+			hdrFlags: flags, ct: c.namesCurrentTime(wireBytes)})
 	}
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)

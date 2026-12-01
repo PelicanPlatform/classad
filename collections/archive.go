@@ -195,6 +195,11 @@ type ArchiveOptions struct {
 	// Options.MoveListColumns). On by default; negative turns it off.
 	MoveListColumns int
 
+	// RawRecords decides which records may be stored uncompressed when compressing would not make
+	// them smaller (see Options.RawRecords). By default only columnarized remnants; positive lets
+	// every record, negative none.
+	RawRecords int
+
 	// InternAtSeal interns each segment as soon as it seals (see Options.InternAtSeal), so an
 	// archive gets the interning density/decode win immediately instead of only after a later
 	// RetrainDict/Rewrite. Optional; default off. Trades a per-seal transcode (off the write
@@ -265,6 +270,7 @@ func archiveCollectionOptions(opts ArchiveOptions) Options {
 		GroupMaxPartialFrac:       opts.GroupMaxPartialFrac,
 		RemnantDictionary:         opts.RemnantDictionary,
 		MoveListColumns:           opts.MoveListColumns,
+		RawRecords:                opts.RawRecords,
 		WatchHistory:              archiveWatchCap, // enable the append-stream watch
 		// Global shared ARCHIVE block-cache budget (0 keeps the current/default).
 		ArchiveBlockCacheBytes: opts.BlockCacheBytes,

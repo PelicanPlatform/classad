@@ -60,6 +60,11 @@ type colSegment struct {
 	// trailer that turns out not to parse must not take them with it.
 	listsInBody bool
 
+	// rawRecords records that the segment's records may be stored raw (rawFlag), which a payload says
+	// by its version (4) so that an older build refuses the segment rather than misread them. Set by
+	// the writer that stored a remnant raw, and read back from the version.
+	rawRecords bool
+
 	// For a columnarized segment's payload only (see bindNative): the collection and the arena the
 	// remnants live in, and the lazily built index of the schema-field cells those remnants still
 	// hold (colheld.go). nil on a sidecar payload, whose blocks hold every value they describe.

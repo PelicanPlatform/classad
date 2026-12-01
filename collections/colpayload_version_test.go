@@ -18,10 +18,11 @@ import (
 // payloadFixtureOpts are the options every payload-version test opens its store with. Group schemas
 // are on, so the payloads carry group blocks as well as base blocks: the version covers both.
 func payloadFixtureOpts(dir string) Options {
-	// No remnant dictionary: these cases are about versions 0 and 1, whatever the default is. A payload
-	// that carries one is version 2, covered by the remnant dictionary tests.
+	// No remnant dictionary and no raw remnants: these cases are about versions 0 and 1, whatever the
+	// defaults are. A payload that carries a dictionary is version 2, covered by the remnant dictionary
+	// tests; one whose remnants are raw is version 4, covered by the raw record tests.
 	return Options{Dir: dir, Shards: 1, SegmentSize: 1 << 16, GroupSchemaCount: 4, GroupStabilityRuns: 1,
-		RemnantDictionary: -1}
+		RemnantDictionary: -1, RawRecords: -1}
 }
 
 // payloadFixtureAds is how many ads the fixture writes: enough for several sealed segments.
@@ -220,7 +221,7 @@ func editPayloads(t *testing.T, dir string, edit func(path string, blob []byte) 
 		if !ok {
 			continue
 		}
-		nb := edit(p, recAd(data, uint32(off)))
+		nb := edit(p, recPayload(data, uint32(off)))
 		if nb == nil {
 			continue
 		}

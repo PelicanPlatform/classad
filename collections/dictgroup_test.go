@@ -336,7 +336,7 @@ func segmentRecordSamples(t *testing.T, c *Collection, segs []*segment, limit in
 				break
 			}
 			if !recIsMarker(seg.data, o) {
-				if w, err := seg.codec.Decompress(nil, recAd(seg.data, o)); err == nil {
+				if w, err := decompressRec(seg.data, o, seg.codec, nil); err == nil {
 					if iw, ok := c.recordToInternedDict(d, nil, w); ok {
 						out = append(out, iw)
 					}

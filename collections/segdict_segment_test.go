@@ -58,7 +58,7 @@ Rank=Memory*1.0`,
 	if recKeyLen(seg.data, dictOff) != 0 {
 		t.Errorf("dict record keyLen=%d, want 0", recKeyLen(seg.data, dictOff))
 	}
-	if !bytes.Equal(recAd(seg.data, dictOff), dict) {
+	if !bytes.Equal(recPayload(seg.data, dictOff), dict) {
 		t.Errorf("dict record body != serialized dict")
 	}
 
@@ -72,7 +72,7 @@ Rank=Memory*1.0`,
 		if recIsMarker(seg.data, off) {
 			t.Fatalf("data record %d wrongly reads as marker", i)
 		}
-		got, err := wire.DecodeResolve(recAd(seg.data, off), h.resolve)
+		got, err := wire.DecodeResolve(recPayload(seg.data, off), h.resolve)
 		if err != nil {
 			t.Fatalf("rec %d DecodeResolve: %v", i, err)
 		}

@@ -23,9 +23,20 @@ type pendingPut struct {
 	hash  uint64
 	key   []byte
 	ad    []byte
-	codec Codec
+	codec Codec // the segment codec: what the record is written under, and what rolls the segment
+	// hdrFlags are the record header flags the body needs: rawFlag when ad is stored as is.
+	hdrFlags uint32
 	// ct reports that the ad names CurrentTime (see Collection.namesCurrentTime).
 	ct bool
+}
+
+// bodyCodec is the codec ad decodes under, for a watcher handed the stored bytes: codec, or
+// rawCodec for a body stored raw.
+func (p *pendingPut) bodyCodec() Codec {
+	if p.hdrFlags&rawFlag != 0 {
+		return rawCodec{}
+	}
+	return p.codec
 }
 
 // commitReq is a queued writer's request (one Update's writes for one shard).
@@ -122,7 +133,7 @@ func (sh *shard) applyWrites(writes []pendingPut) {
 	acq, held := sh.lockWrite()
 	seq := sh.commitSeq + 1
 	for i := range writes {
-		sh.put(writes[i].hash, writes[i].key, writes[i].ad, seq, writes[i].codec, 0, writes[i].ct)
+		sh.put(writes[i].hash, writes[i].key, writes[i].ad, seq, writes[i].codec, writes[i].hdrFlags, writes[i].ct)
 	}
 	sh.commitSeq = seq
 	sh.trackPublishLocked(seq)
@@ -131,7 +142,7 @@ func (sh *shard) applyWrites(writes []pendingPut) {
 	sh.syncFor(seq)
 	pub := sh.beginPublish(seq)
 	for i := range writes {
-		pub.add(writes[i].key, writes[i].ad, writes[i].codec, false)
+		pub.add(writes[i].key, writes[i].ad, writes[i].bodyCodec(), false)
 	}
 	pub.end()
 }
@@ -141,14 +152,14 @@ func (sh *shard) applyWrites(writes []pendingPut) {
 func (sh *shard) applyOne(p pendingPut) {
 	acq, held := sh.lockWrite()
 	seq := sh.commitSeq + 1
-	sh.put(p.hash, p.key, p.ad, seq, p.codec, 0, p.ct)
+	sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 	sh.commitSeq = seq
 	sh.trackPublishLocked(seq)
 	sh.maybeCheckpoint(seq)
 	sh.unlockWrite(acq, held)
 	sh.syncFor(seq)
 	pub := sh.beginPublish(seq)
-	pub.add(p.key, p.ad, p.codec, false)
+	pub.add(p.key, p.ad, p.bodyCodec(), false)
 	pub.end()
 }
 
@@ -188,12 +199,12 @@ func (sh *shard) commitDeferred(p pendingPut) {
 			continue
 		}
 		seq := sh.commitSeq + 1
-		sh.put(p.hash, p.key, p.ad, seq, p.codec, 0, p.ct)
+		sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 		sh.commitSeq = seq
 		full := false
 		if sh.trackPublishLocked(seq) {
 			sh.dmu.Lock()
-			sh.deferred = append(sh.deferred, deferredEvent{seq: seq, key: p.key, ad: p.ad, codec: p.codec})
+			sh.deferred = append(sh.deferred, deferredEvent{seq: seq, key: p.key, ad: p.ad, codec: p.bodyCodec()})
 			full = sh.ndeferred.Add(1) >= maxHeldDeferred
 			sh.dmu.Unlock()
 		}
@@ -292,7 +303,7 @@ func (sh *shard) applyBatch(batch []*commitReq) {
 	seq := sh.commitSeq + 1
 	for _, r := range batch {
 		for i := range r.writes {
-			sh.put(r.writes[i].hash, r.writes[i].key, r.writes[i].ad, seq, r.writes[i].codec, 0, r.writes[i].ct)
+			sh.put(r.writes[i].hash, r.writes[i].key, r.writes[i].ad, seq, r.writes[i].codec, r.writes[i].hdrFlags, r.writes[i].ct)
 		}
 	}
 	sh.commitSeq = seq
@@ -303,7 +314,7 @@ func (sh *shard) applyBatch(batch []*commitReq) {
 	pub := sh.beginPublish(seq)
 	for _, r := range batch {
 		for i := range r.writes {
-			pub.add(r.writes[i].key, r.writes[i].ad, r.writes[i].codec, false)
+			pub.add(r.writes[i].key, r.writes[i].ad, r.writes[i].bodyCodec(), false)
 		}
 	}
 	pub.end()

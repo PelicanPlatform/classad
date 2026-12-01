@@ -171,7 +171,7 @@ func TestTinyCacheColnativeUnchanged(t *testing.T) {
 		if recIsMarker(src.data, o) {
 			continue
 		}
-		raw, err := src.codec.Decompress(buf[:0], recAd(src.data, o))
+		raw, err := decompressRec(src.data, o, src.codec, buf[:0])
 		if err != nil {
 			sh.mu.Unlock()
 			t.Fatal(err)

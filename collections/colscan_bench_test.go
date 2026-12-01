@@ -63,7 +63,7 @@ func allSegmentWiresB(b *testing.B, c *Collection) [][]byte {
 					break
 				}
 				if !recIsMarker(seg.data, o) {
-					if w, err := seg.codec.Decompress(buf[:0], recAd(seg.data, o)); err == nil {
+					if w, err := decompressRec(seg.data, o, seg.codec, buf[:0]); err == nil {
 						buf = w
 						ws = append(ws, append([]byte(nil), w...))
 					}

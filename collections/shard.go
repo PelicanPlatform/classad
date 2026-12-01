@@ -1086,12 +1086,14 @@ func (sh *shard) forgetEvictions() {
 // the write watermark captured under the read lock, and the codec its records
 // were compressed with.
 type segWindow struct {
-	data  []byte
-	used  int
-	codec Codec
-	seg   *segment             // for reindex-on-demand and the per-segment index (idx)
-	zones map[uint32]zoneRange // sealed segment's zone map (nil ⇒ never prunable)
-	dmg   *damageSet           // the segment's damaged records, which every walk skips (nil: none)
+	data []byte
+	used int
+	// segCodec is the segment's codec. A record body is read with recBody (recRef.body), which
+	// substitutes rawCodec for a record stored raw; this is only what it substitutes for.
+	segCodec Codec
+	seg      *segment             // for reindex-on-demand and the per-segment index (idx)
+	zones    map[uint32]zoneRange // sealed segment's zone map (nil ⇒ never prunable)
+	dmg      *damageSet           // the segment's damaged records, which every walk skips (nil: none)
 	// ctFree reports that no record visible through this window, nor anything its ad inherits,
 	// names CurrentTime, so a query's CurrentTime-folded form is exact here (ctproof.go). Captured
 	// under the shard lock with used, so a write that adds such a record is either beyond used or
@@ -1179,7 +1181,7 @@ func (sh *shard) buildWindowsFromLocked(s0 uint64, from int) []segWindow {
 			continue
 		}
 		seg.pin() // no-op for RAM segments
-		wins = append(wins, segWindow{data: seg.data, used: seg.used, codec: seg.codec, seg: seg, zones: seg.zones, dmg: seg.damaged(),
+		wins = append(wins, segWindow{data: seg.data, used: seg.used, segCodec: seg.codec, seg: seg, zones: seg.zones, dmg: seg.damaged(),
 			ctFree: shardFree && seg.ctProven(seg.used), active: seg == sh.act, idx: seg.readIdx()})
 	}
 	return wins

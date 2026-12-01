@@ -247,7 +247,7 @@ func recoverPastDamage(data []byte, stop int) (used int, spans []damageSpan, ok 
 	if end+recHeaderSize <= len(data) && recTotalLen(data, uint32(end)) != 0 {
 		return 0, nil, false // something is written after the payload: it is not the segment's end
 	}
-	cs, err := unmarshalColPayload(recAd(data, uint32(p.off)), identityCodec{}, fsckInterner())
+	cs, err := unmarshalColPayload(recPayload(data, uint32(p.off)), identityCodec{}, fsckInterner())
 	if err != nil || cs.offsLen() == 0 {
 		return 0, nil, false
 	}

@@ -390,7 +390,7 @@ func TestRecoverPastDamage(t *testing.T) {
 				t.Fatal(err)
 			}
 			pay, _ := payloadOffset(b)
-			blob := append([]byte(nil), recAd(b, uint32(pay))...)
+			blob := append([]byte(nil), recPayload(b, uint32(pay))...)
 			cs, err := unmarshalColPayload(blob, identityCodec{}, fsckInterner())
 			if err != nil {
 				t.Fatal(err)
