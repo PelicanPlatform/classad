@@ -1,5 +1,7 @@
 package collections
 
+import "time"
+
 // Which segments to merge.
 //
 // The mechanism (mergeSegments) collapses an adjacent run; this decides which runs. Two rules
@@ -163,12 +165,24 @@ func (a *Archive) MergePass(opts MergeOptions) int {
 	return a.c.mergePass(opts.withDefaults())
 }
 
+// mergeYield is how long a merge pass leaves maintMu free between merges. It is longer than the
+// seal-time columnarizer's TryLock poll (lockMaintUnlessStopping), which would otherwise never see
+// the lock free: an Unlock immediately followed by a Lock hands it back to the pass.
+const mergeYield = 10 * time.Millisecond
+
 func (c *Collection) mergePass(opts MergeOptions) int {
 	if !c.appendOnly() {
 		return 0
 	}
 	c.maintMu.Lock()
-	defer c.maintMu.Unlock()
+	// The pass drops the lock between merges (yieldMaint below), so the unlock on the way out
+	// has to know whether it still holds it.
+	locked := true
+	defer func() {
+		if locked {
+			c.maintMu.Unlock()
+		}
+	}()
 
 	tier := c.tierTarget(opts)
 	overCount := c.sealedSegmentCount() >= opts.TriggerSegments
@@ -231,6 +245,21 @@ func (c *Collection) mergePass(opts MergeOptions) int {
 		if attempts >= opts.MaxMerges || moved >= opts.MaxBytesPerPass || c.maintStopping() {
 			break
 		}
+		// Let anything waiting on maintMu in between merges. One merge of small records runs for
+		// seconds and a pass is up to MaxMerges of them, so holding the lock across the pass held
+		// off retention, seal-time columnarizing and every other maintenance for all of it.
+		// Whatever ran meanwhile may have dropped, rewritten or added segments, so the next run
+		// is found afresh. The count guard's decision stands for the whole pass (it is the
+		// hysteresis), but the size tier follows the retention now in force.
+		c.maintMu.Unlock()
+		locked = false
+		time.Sleep(mergeYield)
+		c.maintMu.Lock()
+		locked = true
+		if c.maintStopping() {
+			break
+		}
+		tier = c.tierTarget(opts)
 		run, ok = next(opts.MaxBytesPerPass - moved)
 	}
 	if merges > 0 {
