@@ -659,6 +659,9 @@ type Collection struct {
 	remDict          int           // Options.RemnantDictionary
 	listMoves        int           // Options.MoveListColumns
 	rawRecs          int           // Options.RawRecords
+	// colMergeSeams are the test seams of this collection's merges (archive_colmerge.go); nil in
+	// production.
+	colMergeSeams atomic.Pointer[colMergeSeams]
 	// rowGroupBytes is Options.RowGroupBytes, settable at runtime (SetRowGroupBytes) because it only
 	// governs row groups sealed from now on -- blocks already written record their own layout. Atomic
 	// because every scan that seals a segment reads it.
