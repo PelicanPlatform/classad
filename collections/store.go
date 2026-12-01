@@ -683,6 +683,9 @@ type Collection struct {
 	// a merge holds for minutes -- so every seal would stall behind a maintenance pass just
 	// to read a bound that is usually not set at all. Written under maintMu beside ret.
 	maxBytesHint atomic.Int64
+	// highMarkOwed records that a seal-time size eviction found maintMu held and skipped
+	// rather than wait; Archive.afterAppend retries it at each append until it runs.
+	highMarkOwed atomic.Bool
 	// highMarkPasses/highMarkDropped count the seal-time size evictions that dropped
 	// something, and the segments they dropped. Diagnostic: the ratio of passes to seals is
 	// how you see an archive pinned to its ceiling.

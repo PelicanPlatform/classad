@@ -384,7 +384,9 @@ func (a *Archive) afterAppend() {
 		a.lastSeal = seal
 		sealed = true
 	}
-	if sealed {
+	// A seal whose eviction found maintenance holding the lock left it owed; settle it at the
+	// first append after the lock frees rather than waiting for the next seal.
+	if sealed || a.c.highMarkOwed.Load() {
 		a.enforceHighMark()
 	}
 }
@@ -399,14 +401,22 @@ func (a *Archive) afterAppend() {
 // The eviction itself is bounded work -- segments are unlinked, not rewritten -- and it runs
 // on the appending goroutine rather than a goroutine of its own, as the eager intern and
 // reindex above it do.
+//
+// It never waits for maintMu. A merge or retrain holds that lock for its whole pass -- tens of
+// minutes on an archive of small records -- and blocking here stalls whatever feeds the
+// archive for all of it. When the lock is taken the eviction is left owed (highMarkOwed) and
+// retried at the next append.
 func (a *Archive) enforceHighMark() {
 	// The hint, not Retention(): this runs on the appending goroutine, and Retention() takes
 	// maintMu, which a retrain or a merge holds for minutes. An archive with no byte ceiling
 	// -- the common case -- must not touch that lock at every seal.
 	if a.c.maxBytesHint.Load() <= 0 {
+		a.c.highMarkOwed.Store(false)
 		return
 	}
-	if _, err := a.c.EvictOverHighMark(); err != nil && a.c.onHighMarkErr != nil {
+	_, ran, err := a.c.tryEvictOverHighMark()
+	a.c.highMarkOwed.Store(!ran)
+	if err != nil && a.c.onHighMarkErr != nil {
 		a.c.onHighMarkErr(err)
 	}
 }
