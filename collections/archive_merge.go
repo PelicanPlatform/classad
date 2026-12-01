@@ -64,20 +64,30 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 		}
 	}
 
-	// Stage the merged segment under a name recovery ignores.
+	// Stage the merged segment under a name recovery ignores. Columnar sources whose layouts agree
+	// are merged by concatenating their payloads (archive_colmerge.go); anything else is rewritten
+	// record by record.
 	sealCap := c.captureSealRewrite()
-	merged := c.resealSegmentsAs(sh, run, c.currentCodec(), mergeTmpPrefix)
-	if merged == nil {
+	merged := c.concatColumnarRun(sh, run, sealCap)
+	if merged != nil && colMergeStagedHook != nil && !colMergeStagedHook(merged) {
+		merged.retire()
+		merged.reapAndHook() //nolint:errcheck // best effort: the staged file is not part of the shard
 		return false
+	}
+	if merged == nil {
+		merged = c.resealSegmentsAs(sh, run, c.currentCodec(), mergeTmpPrefix)
+		if merged == nil {
+			return false
+		}
+		// The reseal writes every record whole; columnarize the output before it is published, so a
+		// merge of columnar segments is columnar too (rewrite_columnar.go).
+		merged = c.columnarizeStaged(sh, merged)
 	}
 	var moved int64
 	for _, s := range run {
 		moved += int64(s.used)
 	}
 	mergedBytes.Add(moved)
-	// The reseal writes every record whole; columnarize the output before it is published, so a
-	// merge of columnar segments is columnar too (rewrite_columnar.go).
-	merged = c.columnarizeStaged(sh, merged)
 	if !c.commitSegmentRewrite(sh, run, merged, nil, nil) {
 		return false
 	}
