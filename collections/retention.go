@@ -83,9 +83,6 @@ func (c *Collection) HighMarkStats() (passes, dropped int64) {
 // rotate is Rotate's body. sizeOnly restricts it to the MaxSegments/MaxBytes ceilings,
 // leaving MaxAge and the GC floor to a pass that has a clock.
 func (c *Collection) rotate(now float64, sizeOnly bool) (int, error) {
-	if !c.appendOnly() {
-		return 0, nil
-	}
 	// Serialize against other whole-collection maintenance (retrain/rewrite) and against
 	// SetRetention, matching Compact. Commits and queries never take maintMu. c.ret is read
 	// only under maintMu, so the retention check moves inside the lock.

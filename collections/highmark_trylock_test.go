@@ -67,4 +67,8 @@ func TestHighMarkDoesNotWaitForMaintenance(t *testing.T) {
 	if n := countMatching(t, a, fmt.Sprintf("T >= %d", newEra)); n == 0 {
 		t.Error("the owed eviction emptied the archive")
 	}
+	// The exported pass still waits for the lock and finds nothing left to drop.
+	if n, err := a.c.EvictOverHighMark(); err != nil || n != 0 {
+		t.Errorf("EvictOverHighMark under the ceiling = (%d, %v), want (0, nil)", n, err)
+	}
 }
