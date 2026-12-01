@@ -395,13 +395,14 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	total += recordLen(0, len(blob)) + recHeaderSize
 	var dictBlob []byte
 	if interned {
+		// A source whose dictionary is exactly the merged one lends its stored bytes; otherwise the
+		// dictionary is built. Equal names, not equal length: a transcoded source can hold the merged
+		// names in another order.
 		names := table.Names()
-		if slices.Equal(names, base) {
-			for _, src := range srcs {
-				if len(src.dict) == len(base) {
-					dictBlob = segDictBlob(src.seg)
-					break
-				}
+		for _, src := range srcs {
+			if slices.Equal(src.dict, names) {
+				dictBlob = segDictBlob(src.seg)
+				break
 			}
 		}
 		if dictBlob == nil {

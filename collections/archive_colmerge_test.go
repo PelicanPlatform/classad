@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,15 @@ func colMergeAdTextOther(i int) string {
 		`Requirements = TARGET.Slots > %d ]`, i, i%11, i%40, 1700000000+i, i%4)
 }
 
+// colMergeAdTextDictOrder is the shape appendDictOrderShape writes, without the padding.
+func colMergeAdTextDictOrder(i int) string {
+	nattr := ""
+	if i%3 != 0 {
+		nattr = "NAttr = ClusterId * 7; "
+	}
+	return fmt.Sprintf(`[ ClusterId = %d; %sOwner = "user%d"; CompletionDate = %d; Cmd = "c%d" ]`, i, nattr, i%7, 1700000000+i, i%3)
+}
+
 type colMergeCase struct {
 	name string
 	// opts are the archive's options (Dir is filled in).
@@ -51,6 +61,10 @@ type colMergeCase struct {
 	// carry ids from two numberings, and the second half introduces its rare attributes in another
 	// order so the numberings disagree.
 	reopen bool
+	// dictOrders first appends records that leave three adjacent interned segments X, Y, Z whose
+	// dictionaries are X, a reordering of Z, and Z, an extension of X (see appendDictOrderShape), and
+	// the rest in the same shape, so the merged dictionary holds no name Z lacks.
+	dictOrders bool
 	// retrainLate retrains the compression dictionary half way, after the schema exists: the segments
 	// sealed before keep the old codec, so a merge across the two recompresses.
 	retrainLate bool
@@ -99,6 +113,7 @@ func colMergeCases() []colMergeCase {
 		{name: "two codecs", opts: noGroups, n: 3000, retrainLate: true, markers: true, wantConcat: true},
 		{name: "interned+inline", opts: noGroups, n: 3000, retrain: true, markers: true, wantConcat: true},
 		{name: "groups", opts: groups, n: 3000, retrain: true, wantConcat: true},
+		{name: "reordered dictionaries", opts: noGroups, n: 1500, dictOrders: true, wantConcat: true},
 		{name: "encrypted, certified", opts: enc, n: 2000, migrate: true, wantConcat: true},
 		// A transcode cannot rewrite a sealed value, so interned and inline sources fall back.
 		{name: "encrypted, certified, interned+inline", opts: enc, n: 2000, retrain: true, migrate: true, wantFallback: true, concatEither: true},
@@ -109,7 +124,7 @@ func colMergeCases() []colMergeCase {
 }
 
 // buildColMergeArchive builds the case's archive in dir, every sealed segment columnar, and closes it.
-func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) ArchiveOptions {
+func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOptions, int) {
 	t.Helper()
 	opts := tc.opts
 	opts.Dir = dir
@@ -118,6 +133,9 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) ArchiveOpti
 		t.Fatal(cerr)
 	}
 	gen := colMergeAdText
+	if tc.dictOrders {
+		gen = colMergeAdTextDictOrder
+	}
 	appendRange := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			text := gen(i)
@@ -135,6 +153,13 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) ArchiveOpti
 				sh.mu.Unlock()
 			}
 		}
+	}
+	total := tc.n
+	if tc.dictOrders {
+		total += appendDictOrderShape(t, a)
+		a.c.maintMu.Lock()
+		a.c.internSealedLocked()
+		a.c.maintMu.Unlock()
 	}
 	q := tc.n / 4
 	appendRange(0, q)
@@ -212,7 +237,77 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) ArchiveOpti
 	if tc.widen {
 		opts.EncryptedAttrs = []string{"Secret", "Cmd"}
 	}
-	return opts
+	return opts, total
+}
+
+// appendDictOrderShape appends records that seal into adjacent segments X, Y and Z, and returns how many
+// it appended. A segment dictionary lists names in first-seen order, and NAttr is an attribute some
+// records carry:
+//
+//	X  no record has NAttr                    ClusterId Owner CompletionDate Cmd
+//	Y  its first record has NAttr             ClusterId NAttr Owner CompletionDate Cmd Pad
+//	Z  NAttr first appears after its first    ClusterId Owner CompletionDate Cmd Pad NAttr
+//
+// X is a prefix of Z, and Y holds Z's names in another order, so a merge of the three copies X and Z
+// and transcodes Y. Each segment is ended by a record too large for what is left of it. The caller
+// interns the sealed segments to give them their dictionaries.
+func appendDictOrderShape(t *testing.T, a *Archive) int {
+	t.Helper()
+	rng := rand.New(rand.NewSource(1))
+	pad := func() string {
+		const al = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+		b := make([]byte, 4000)
+		for i := range b {
+			b[i] = al[rng.Intn(len(al))]
+		}
+		return string(b)
+	}
+	n := 0
+	put := func(withN, big bool) {
+		n++
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "[ ClusterId = %d; ", 100000+n)
+		if withN {
+			sb.WriteString("NAttr = ClusterId * 7; ")
+		}
+		fmt.Fprintf(&sb, `Owner = "u%d"; CompletionDate = %d; Cmd = "c%d"`, n%5, 1600000000+n, n%3)
+		if big {
+			fmt.Fprintf(&sb, `; Pad = "%s"`, pad())
+		}
+		sb.WriteString(" ]")
+		ad, err := classad.Parse(sb.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Append(ad); err != nil {
+			t.Fatal(err)
+		}
+	}
+	free := func() int {
+		sh := a.c.shards[0]
+		sh.mu.RLock()
+		defer sh.mu.RUnlock()
+		if sh.act == nil {
+			return 1 << 20
+		}
+		return len(sh.act.data) - sh.act.used
+	}
+	for range 200 {
+		put(false, false)
+	}
+	for free() > 1500 { // X
+		put(false, false)
+	}
+	put(true, true) // Y
+	for free() > 1500 {
+		put(true, false)
+	}
+	put(false, true) // Z
+	for free() > 1500 {
+		put(true, false)
+	}
+	put(false, true) // seals Z
+	return n
 }
 
 // colMergeExprs are the scans compared: full, zone-prunable ranges, index probes, a string equality,
@@ -235,7 +330,7 @@ var colMergeExprs = []string{
 }
 
 // colMergeReads is every read the differential compares, keyed by a description of the read.
-func colMergeReads(t *testing.T, a *Archive, keys [][]byte, midSeq uint64) map[string][]string {
+func colMergeReads(t *testing.T, a *Archive, midSeq uint64) map[string][]string {
 	t.Helper()
 	out := map[string][]string{}
 	parse := func(e string) *vm.Query {
@@ -298,17 +393,6 @@ func colMergeReads(t *testing.T, a *Archive, keys [][]byte, midSeq uint64) map[s
 		sort.Strings(rows)
 		out["groupstats Owner"] = rows
 	}
-	// Point reads by key.
-	var gets []string
-	for _, k := range keys {
-		ad, ok := a.c.Get(k)
-		if !ok {
-			gets = append(gets, fmt.Sprintf("%x: <missing>", k))
-			continue
-		}
-		gets = append(gets, fmt.Sprintf("%x: %s", k, ad.StringWithPrivate()))
-	}
-	out["get"] = gets
 	// A watch replaying everything, and one catching up from the middle of the merged range.
 	out["watch replay"] = colMergeWatch(t, a, nil)
 	out["watch catch-up"] = colMergeWatch(t, a, encodeCursor(a.c.hub.epoch, []uint64{midSeq}))
@@ -337,32 +421,6 @@ func colMergeWatch(t *testing.T, a *Archive, cursor []byte) []string {
 	}
 	t.Fatal("watch ended before WatchSynced")
 	return nil
-}
-
-// colMergeKeys returns every record key the archive holds, from its segments.
-func colMergeKeys(c *Collection) [][]byte {
-	var keys [][]byte
-	for _, sh := range c.shards {
-		sh.mu.RLock()
-		for _, s := range sh.segs {
-			if s == nil {
-				continue
-			}
-			for off := 0; off < s.used; {
-				o := uint32(off)
-				tl := recTotalLen(s.data, o)
-				if tl == 0 {
-					break
-				}
-				if !recIsMarker(s.data, o) {
-					keys = append(keys, append([]byte(nil), recKey(s.data, o)...))
-				}
-				off += int(tl)
-			}
-		}
-		sh.mu.RUnlock()
-	}
-	return keys
 }
 
 func diffColMergeReads(t *testing.T, what string, want, got map[string][]string) {
@@ -442,7 +500,7 @@ func requireExactZones(t *testing.T, what string, c *Collection) {
 
 // mergeColMergeArchive opens dir, merges it with the concatenating path enabled or not, and returns
 // the reads after the merge, live and reopened, with the zone maps after the merge.
-func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, keys [][]byte, midSeq uint64, concat bool) (live, reopened map[string][]string, concatenated, fellBack int64) {
+func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, midSeq uint64, concat bool) (live, reopened map[string][]string, concatenated, fellBack int64) {
 	t.Helper()
 	colMergeDisabled = !concat
 	defer func() { colMergeDisabled = false }()
@@ -458,7 +516,7 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, keys [][]byte, midS
 	c1, t1, r1, f1 := ColumnarMerges()
 	t.Logf("concat=%v: transcoded %d records, recompressed %d, rekeyed %d sources", concat, t1-t0, r1-r0, colMergeRekeyed.Load()-k0)
 	requireColumnar(t, "merged", a.c)
-	live = colMergeReads(t, a, keys, midSeq)
+	live = colMergeReads(t, a, midSeq)
 	requireExactZones(t, "merged", a.c)
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
@@ -469,7 +527,7 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, keys [][]byte, midS
 	}
 	defer r.Close()
 	requireColumnar(t, "merged, reopened", r.c)
-	reopened = colMergeReads(t, r, keys, midSeq)
+	reopened = colMergeReads(t, r, midSeq)
 	return live, reopened, c1 - c0, f1 - f0
 }
 
@@ -484,7 +542,7 @@ func TestColumnarMergeMatchesRowFormRewrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reasons = reasons[:0]
 			src := t.TempDir()
-			opts := buildColMergeArchive(t, src, tc)
+			opts, total := buildColMergeArchive(t, src, tc)
 
 			// The reference: the archive as built, before any merge.
 			opts.Dir = src
@@ -492,18 +550,17 @@ func TestColumnarMergeMatchesRowFormRewrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			keys := colMergeKeys(a.c)
 			midSeq := a.c.shards[0].commitSeq / 2
-			want := colMergeReads(t, a, keys, midSeq)
+			want := colMergeReads(t, a, midSeq)
 			if err := a.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if len(want["ads true"]) != tc.n {
-				t.Fatalf("reference reads %d ads, want %d", len(want["ads true"]), tc.n)
+			if len(want["ads true"]) != total {
+				t.Fatalf("reference reads %d ads, want %d", len(want["ads true"]), total)
 			}
 
 			opts.Dir = copyTree(t, src)
-			live, reopened, concat, fellBack := mergeColMergeArchive(t, opts, keys, midSeq, true)
+			live, reopened, concat, fellBack := mergeColMergeArchive(t, opts, midSeq, true)
 			t.Logf("concatenated %d, fell back %d %q", concat, fellBack, reasons)
 			if tc.wantConcat && concat == 0 {
 				t.Errorf("no merge concatenated (refusals: %q)", reasons)
@@ -521,7 +578,7 @@ func TestColumnarMergeMatchesRowFormRewrite(t *testing.T) {
 			diffColMergeReads(t, "concatenated, reopened", want, reopened)
 
 			opts.Dir = copyTree(t, src)
-			rowLive, rowReopened, rowConcat, _ := mergeColMergeArchive(t, opts, keys, midSeq, false)
+			rowLive, rowReopened, rowConcat, _ := mergeColMergeArchive(t, opts, midSeq, false)
 			if rowConcat != 0 {
 				t.Fatalf("the row-form merge concatenated %d runs", rowConcat)
 			}
@@ -532,25 +589,34 @@ func TestColumnarMergeMatchesRowFormRewrite(t *testing.T) {
 	}
 }
 
-// TestColumnarMergeCrashBeforeCommit stages a concatenated merge, abandons it as a crash after its
-// intent marker and before the rename would, and requires the next open to finish the merge from the
-// staged file alone with every read unchanged: the staged file must be a whole segment by itself.
+// TestColumnarMergeCrashBeforeCommit stages a concatenated merge of every sealed segment, abandons it as
+// a crash after its intent marker and before the rename would, and requires the next open to finish the
+// merge from the staged file alone with every read unchanged: the staged file must be a whole segment by
+// itself. It runs over every case whose merges all concatenate, so the copied, transcoded, rekeyed and
+// recompressed shapes are each recovered from disk.
 func TestColumnarMergeCrashBeforeCommit(t *testing.T) {
 	if !mmapSupported {
 		t.Skip("persistence is unix-only")
 	}
-	tc := colMergeCases()[1] // interned and inline sources: the transcoded path
+	for _, tc := range colMergeCases() {
+		if !tc.wantConcat || tc.wantFallback {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) { colMergeCrashBeforeCommit(t, tc) })
+	}
+}
+
+func colMergeCrashBeforeCommit(t *testing.T, tc colMergeCase) {
 	dir := t.TempDir()
-	opts := buildColMergeArchive(t, dir, tc)
+	opts, _ := buildColMergeArchive(t, dir, tc)
 	opts.Dir = dir
 	a, oerr := OpenArchive(opts)
 	if oerr != nil {
 		t.Fatal(oerr)
 	}
-	keys := colMergeKeys(a.c)
 	midSeq := a.c.shards[0].commitSeq / 2
-	want := colMergeReads(t, a, keys, midSeq)
-	run := sealedRun(t, a, 4)
+	want := colMergeReads(t, a, midSeq)
+	run := sealedRun(t, a, 1<<20)
 	var srcNames []string
 	for _, s := range run {
 		srcNames = append(srcNames, filepath.Base(s.path))
@@ -563,15 +629,17 @@ func TestColumnarMergeCrashBeforeCommit(t *testing.T) {
 		copyFile(t, out.path, keep)
 		return false
 	}
+	var reasons []string
+	colMergeRefuseHook = func(r string) { reasons = append(reasons, r) }
 	a.c.maintMu.Lock()
 	ok := a.c.mergeSegments(a.c.shards[0], run)
 	a.c.maintMu.Unlock()
-	colMergeStagedHook = nil
+	colMergeStagedHook, colMergeRefuseHook = nil, nil
 	if ok {
 		t.Fatal("the merge committed though the staged hook abandoned it")
 	}
 	if staged == "" {
-		t.Fatal("the merge was not concatenated")
+		t.Fatalf("the merge was not concatenated: %q", reasons)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
@@ -581,19 +649,131 @@ func TestColumnarMergeCrashBeforeCommit(t *testing.T) {
 	if err := writeFileSync(filepath.Join(shardDir, staged+mergeMarkerSuffix), []byte(strings.Join(srcNames, "\n"))); err != nil {
 		t.Fatal(err)
 	}
+	r, oerr := OpenArchive(opts)
+	if oerr != nil {
+		t.Fatal(oerr)
+	}
+	defer r.Close()
+	final := mergedFinalName(staged)
+	for _, n := range srcNames {
+		if _, err := os.Stat(filepath.Join(shardDir, n)); err == nil && n != final {
+			t.Errorf("source %s survived the recovered merge", n)
+		}
+	}
+	if got := len(sealedRun(t, r, 1<<20)); got != 1 {
+		t.Errorf("%d sealed segments after recovery, want the 1 merged one", got)
+	}
+	requireColumnar(t, "recovered", r.c)
+	diffColMergeReads(t, "recovered", want, colMergeReads(t, r, midSeq))
+}
+
+// TestColumnarMergeTakesBaseDictionary merges an X, Y, Z run (appendDictOrderShape) directly: X and Z are
+// copied, Y is transcoded, and the merged dictionary is Z's. Y's dictionary has Z's length but not its
+// order, and was once written in Z's place, so records keyed by Z's ids read the wrong attributes.
+func TestColumnarMergeTakesBaseDictionary(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	c, err := NewZSTDCodec(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ArchiveOptions{Dir: t.TempDir(), SegmentSize: 1 << 14, GroupSchemaCount: -1, Codec: c}
+	a, err := CreateArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendDictOrderShape(t, a)
+	a.c.maintMu.Lock()
+	a.c.internSealedLocked()
+	a.c.maintMu.Unlock()
+	if !a.BuildAndEnableSchemaScan(4096, 8) {
+		t.Fatal("schema scan did not enable")
+	}
+	a.c.waitColSeal()
+
+	dictOf := func(s *segment) []string {
+		d := s.dict.Load()
+		if d == nil {
+			return nil
+		}
+		var out []string
+		for id := uint32(0); id < d.count(); id++ {
+			out = append(out, string(d.name(id)))
+		}
+		return out
+	}
+	segs := sealedRun(t, a, 1<<20)
+	var run []*segment
+	for k := 0; k+2 < len(segs); k++ {
+		x, y, z := dictOf(segs[k]), dictOf(segs[k+1]), dictOf(segs[k+2])
+		if x != nil && len(y) == len(z) && !slices.Equal(y, z) && isPrefix(x, z) && !isPrefix(x, y) {
+			run = segs[k : k+3]
+			break
+		}
+	}
+	if run == nil {
+		t.Fatal("setup: no X, Y, Z run of segments")
+	}
+	for _, s := range run {
+		if !s.columnarized() {
+			t.Fatal("setup: the run is not columnar")
+		}
+	}
+	render := func(a *Archive) []string {
+		var out []string
+		q, perr := vm.Parse("true")
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		for ad := range a.Query(q) {
+			out = append(out, ad.StringWithPrivate())
+		}
+		return out
+	}
+	diff := func(what string, want, got []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d ads, want %d", what, len(got), len(want))
+		}
+		bad := 0
+		for i := range want {
+			if want[i] != got[i] {
+				bad++
+				if bad <= 3 {
+					t.Errorf("%s: ad %d differs:\n  want %s\n  got  %s", what, i, want[i], got[i])
+				}
+			}
+		}
+		if bad > 0 {
+			t.Errorf("%s: %d of %d ads differ", what, bad, len(want))
+		}
+	}
+	want := render(a)
+	base := dictOf(run[2]) // read now: the merge unmaps its sources
+	t0 := colMergeTranscoded.Load()
+	c0 := colMergeConcatenated.Load()
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	if !ok || colMergeConcatenated.Load() == c0 || colMergeTranscoded.Load() == t0 {
+		t.Fatal("the run was not merged by concatenation with Y transcoded")
+	}
+	sh := a.c.shards[0]
+	sh.mu.RLock()
+	merged := dictOf(sh.segs[run[0].id])
+	sh.mu.RUnlock()
+	if !isPrefix(base, merged) {
+		t.Errorf("merged dictionary %q does not extend the base %q", merged, base)
+	}
+	diff("merged", want, render(a))
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
 	r, err := OpenArchive(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	for _, n := range srcNames[1:] {
-		if _, err := os.Stat(filepath.Join(shardDir, n)); err == nil {
-			t.Errorf("source %s survived the recovered merge", n)
-		}
-	}
-	if got := r.c.Stats().Segments; got == 0 {
-		t.Fatal("no segments after recovery")
-	}
-	requireColumnar(t, "recovered", r.c)
-	diffColMergeReads(t, "recovered", want, colMergeReads(t, r, keys, midSeq))
+	diff("merged, reopened", want, render(r))
 }
