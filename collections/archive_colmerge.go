@@ -68,8 +68,6 @@ var (
 	// than copied.
 	colMergeTranscoded   atomic.Int64
 	colMergeRecompressed atomic.Int64
-	// colMergeRekeyed counts sources whose cold tails a concatenated merge rekeyed.
-	colMergeRekeyed atomic.Int64
 )
 
 // ColumnarMerges reports, since the process started, how many merges were built by concatenating
@@ -80,17 +78,27 @@ func ColumnarMerges() (concatenated, transcoded, recompressed, fellBack int64) {
 	return colMergeConcatenated.Load(), colMergeTranscoded.Load(), colMergeRecompressed.Load(), colMergeFellBack.Load()
 }
 
-// colMergeDisabled is a test seam: true sends every merge to the row-form rewrite, so a test can build
-// the same merge both ways and compare them. Production leaves it false.
-var colMergeDisabled bool
+// colMergeSeams are test seams for one collection's merges (Collection.colMergeSeams), per collection so
+// that tests merging different archives can run in parallel. Production leaves them unset.
+type colMergeSeams struct {
+	// disabled sends every merge to the row-form rewrite, so a test can build the same merge both
+	// ways and compare them.
+	disabled bool
+	// refused is called with the reason a run of columnarized sources was not concatenated.
+	refused func(reason string)
+	// built is called with what a concatenated merge rebuilt rather than copied.
+	built func(colMergeStats)
+	// staged is called with the staged output of a concatenated merge after it is built and before
+	// it is committed. Returning false abandons the merge, as a crash before the commit would: the
+	// sources stay in place and the row-form rewrite does not run.
+	staged func(out *segment) bool
+}
 
-// colMergeRefuseHook is a test seam, called with the reason a run was not concatenated.
-var colMergeRefuseHook func(reason string)
-
-// colMergeStagedHook is a test seam, called with the staged output of a concatenated merge after it is
-// built and before it is committed. Returning false abandons the merge, as a crash before the commit
-// would: the sources stay in place and the row-form rewrite does not run.
-var colMergeStagedHook func(out *segment) bool
+// colMergeStats is what one concatenated merge rebuilt: records transcoded into the merged dictionary,
+// records stored afresh under the merged codec, and sources whose cold tails were rekeyed.
+type colMergeStats struct {
+	transcoded, recompressed, rekeyed int
+}
 
 // colMergeSource is one source of a concatenated merge: its parsed payload and how its records reach
 // the output.
@@ -110,7 +118,8 @@ type colMergeSource struct {
 // when the run cannot be merged that way, and the caller then runs the row-form rewrite; nil is never
 // an error. The caller holds maintMu.
 func (c *Collection) concatColumnarRun(sh *shard, run []*segment, sealCap sealRewriteStamp) *segment {
-	if colMergeDisabled || !c.appendOnly() || !c.inline || len(run) < 2 {
+	seams := c.colMergeSeams.Load()
+	if (seams != nil && seams.disabled) || !c.appendOnly() || !c.inline || len(run) < 2 {
 		return nil
 	}
 	all := true
@@ -123,19 +132,27 @@ func (c *Collection) concatColumnarRun(sh *shard, run []*segment, sealCap sealRe
 	if !all {
 		return nil // a row-form source: the rewrite columnarizes the whole run, as it did before
 	}
-	out, reason := c.concatColumnar(sh, run, sealCap)
+	var st colMergeStats
+	out, reason := c.concatColumnar(sh, run, sealCap, &st)
 	if out == nil {
 		colMergeFellBack.Add(1)
-		if colMergeRefuseHook != nil {
-			colMergeRefuseHook(reason)
+		if seams != nil && seams.refused != nil {
+			seams.refused(reason)
 		}
 		return nil
 	}
 	colMergeConcatenated.Add(1)
+	colMergeTranscoded.Add(int64(st.transcoded))
+	colMergeRecompressed.Add(int64(st.recompressed))
+	if seams != nil && seams.built != nil {
+		seams.built(st)
+	}
 	return out
 }
 
-func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewriteStamp) (*segment, string) {
+// concatColumnar is concatColumnarRun's body: the staged output, or nil and why not. st receives what the
+// merge rebuilt rather than copied.
+func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewriteStamp, st *colMergeStats) (*segment, string) {
 	if c.SealsValues() && !c.colMergeSealClean(sh, run, sealCap) {
 		return nil, "sealing policy not certified for the sources"
 	}
@@ -256,7 +273,7 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 				return nil, "a transcoded source's cold tail does not rekey"
 			}
 			if src.cs.hasColdTail() {
-				colMergeRekeyed.Add(1)
+				st.rekeyed++
 			}
 		}
 	} else if !globalRemapsAgree(c, srcs) {
@@ -283,7 +300,7 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 			}) {
 				return nil, "a cold tail does not rekey"
 			}
-			colMergeRekeyed.Add(1)
+			st.rekeyed++
 			rm := &idRemap{toStored: make(map[uint32]uint32, len(ids)), toCurrent: make(map[uint32]uint32, len(ids))}
 			for id := range ids {
 				rm.toStored[id], rm.toCurrent[id] = id, id
@@ -318,17 +335,17 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	// here and stored as columnarization stores a remnant (storeBody).
 	bodies := make([][]colMergeBody, len(srcs))
 	total := 0
-	var transcoded, recompressed int64
+	var transcoded, recompressed int
 	comp := newColMergeCompressor(codec, c.rawRemnants())
 	for si, src := range srcs {
 		var reason string
 		if src.transcode {
 			bodies[si], reason = c.transcodeBodies(src, table, comp)
-			transcoded += int64(len(src.offs))
+			transcoded += len(src.offs)
 		} else {
 			var rebuilt int
 			bodies[si], rebuilt, reason = copyBodies(src, comp)
-			recompressed += int64(rebuilt)
+			recompressed += rebuilt
 		}
 		if reason != "" {
 			return nil, reason
@@ -484,8 +501,7 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	dst.zones = c.rewriteZones(sh, run, dst)
 	dst.profile = c.rewriteProfile(sh, run, dst)
 	dst.ctInheritAll(run)
-	colMergeTranscoded.Add(transcoded)
-	colMergeRecompressed.Add(recompressed)
+	st.transcoded, st.recompressed = transcoded, recompressed
 	return dst, ""
 }
 

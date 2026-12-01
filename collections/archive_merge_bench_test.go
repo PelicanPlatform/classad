@@ -104,12 +104,13 @@ func BenchmarkMergeSmallRecords(b *testing.B) {
 	if os.Getenv("MERGE_SHAPE") == "history" {
 		n, gen = 120000, historyShapedAd
 	}
-	colMergeRefuseHook = func(reason string) { b.Logf("columnar merge refused: %s", reason) }
-	colMergeDisabled = os.Getenv("MERGE_ROWFORM") != ""
-	defer func() { colMergeRefuseHook, colMergeDisabled = nil, false }()
 	for b.Loop() {
 		b.StopTimer()
 		a := mergeBenchArchiveOf(b, n, gen)
+		a.c.colMergeSeams.Store(&colMergeSeams{
+			disabled: os.Getenv("MERGE_ROWFORM") != "",
+			refused:  func(reason string) { b.Logf("columnar merge refused: %s", reason) },
+		})
 		before := a.c.sealedSegmentCount()
 		usedBefore := a.Stats().UsedBytes
 		b.StartTimer()

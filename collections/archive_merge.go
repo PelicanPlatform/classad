@@ -69,7 +69,7 @@ func (c *Collection) mergeSegments(sh *shard, run []*segment) bool {
 	// record by record.
 	sealCap := c.captureSealRewrite()
 	merged := c.concatColumnarRun(sh, run, sealCap)
-	if merged != nil && colMergeStagedHook != nil && !colMergeStagedHook(merged) {
+	if seams := c.colMergeSeams.Load(); merged != nil && seams != nil && seams.staged != nil && !seams.staged(merged) {
 		merged.retire()
 		merged.reapAndHook() //nolint:errcheck // best effort: the staged file is not part of the shard
 		return false
