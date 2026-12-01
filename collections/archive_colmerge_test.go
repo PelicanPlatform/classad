@@ -26,6 +26,11 @@ import (
 func colMergeAdText(i int) string {
 	base := colsealAdText(i)
 	base = strings.TrimSuffix(base, " ]")
+	if i%50 == 7 {
+		// A record defining CurrentTime: its segment's proof that none does fails, and the merge must
+		// carry that across.
+		base += fmt.Sprintf("; CurrentTime = %d", 1700000000+i)
+	}
 	return base + fmt.Sprintf(`; Requirements = (TARGET.Memory >= RequestMemory) && (TARGET.Arch == "X86_64"); `+
 		`Hosts = {"h%d", "h%d"}; Nested = [ A = %d; B = "x" ]; Secret = "s%d"; Req%d = MY.ProcId + %d ]`,
 		i%5, i%3, i%4, i, i%2, i%3)
@@ -53,6 +58,19 @@ func colMergeAdTextLiteral(i int) string {
 		i, i%10, i%7, 1+i%5, 1700000000+i)
 }
 
+// colMergeGroupPair appends to ad text the optional attributes a group column takes: present together
+// in every fourth ad. other picks a second pair, for an archive whose group schema changes part way.
+func colMergeGroupPair(text string, i int, other bool) string {
+	if i%4 != 0 {
+		return text
+	}
+	a, b := "GHost", "GSite"
+	if other {
+		a, b = "GSlot", "GPool"
+	}
+	return strings.TrimSuffix(text, " ]") + fmt.Sprintf(`; %s = "slot%d@site"; %s = "site%d" ]`, a, i%7, b, i%3)
+}
+
 // Which of the sources' remnants are stored raw, for colMergeCase.raw.
 const (
 	rawAny  = iota // not checked
@@ -69,6 +87,9 @@ type colMergeCase struct {
 	// retrain resealls the archive, interned, after the first quarter of the records, before any
 	// schema exists: the merge then sees interned and inline sources together.
 	retrain bool
+	// intern interns the sealed segments after the first quarter, before any schema exists, as
+	// retrain does but without training a dictionary (which needs varied records).
+	intern bool
 	// reschema appends the second half in another shape and installs a schema derived over both shapes
 	// part way through it, so the sources carry different schemas.
 	reschema bool
@@ -83,6 +104,12 @@ type colMergeCase struct {
 	rawSwitch bool
 	// raw is what the sources' remnants must be before the merge (rawAll, rawNone, rawBoth).
 	raw int
+	// groups adds a pair of optional attributes the group schemas take (colMergeGroupPair), and
+	// requires every source of the merge to carry group columns.
+	groups bool
+	// groupsChange switches the optional pair half way and re-derives the schema, so the sources'
+	// group schemas differ.
+	groupsChange bool
 	// dictOrders first appends records that leave three adjacent interned segments X, Y, Z whose
 	// dictionaries are X, a reordering of Z, and Z, an extension of X (see appendDictOrderShape), and
 	// the rest in the same shape, so the merged dictionary holds no name Z lacks.
@@ -94,11 +121,17 @@ type colMergeCase struct {
 	markers bool
 	// migrate runs the seal migration to completion before the merge, which certifies the archive.
 	migrate bool
+	// migratePartial then widens the policy to an attribute no record holds and runs the seal
+	// migration only until every sealed segment is verified, so the store is not certified but every
+	// source of a merge is.
+	migratePartial bool
 	// widen adds an attribute to the sealing policy after the fixture is built.
 	widen bool
 	// wantConcat and wantFallback say which paths the merge pass must have taken at least once
 	// (and, for a false wantFallback, never).
 	wantConcat, wantFallback bool
+	// wantReason is a refusal at least one merge must have given.
+	wantReason string
 	// target is the merge pass's TargetSegments (default 3). One forces runs across every boundary.
 	target int
 	// maxRun is the merge pass's MaxRun (default unbounded).
@@ -133,7 +166,7 @@ func colMergeCases() []colMergeCase {
 	enc := base()
 	enc.DataKey, enc.EncryptedAttrs = colMergeKey(), []string{"Secret"}
 	groups := base()
-	groups.GroupSchemaCount = 2
+	groups.GroupSchemaCount, groups.GroupStabilityRuns = 2, 1
 	noGroups := base()
 	noGroups.GroupSchemaCount = -1
 	compressed := noGroups
@@ -142,7 +175,7 @@ func colMergeCases() []colMergeCase {
 	// path it is there for, which the case asserts.
 	return []colMergeCase{
 		{name: "inline", opts: noGroups, n: 900, markers: true, wantConcat: true},
-		{name: "inline, two numberings", opts: noGroups, n: 900, reopen: true, wantConcat: true, wantRekey: true},
+		{name: "inline, two numberings", opts: groups, n: 900, reopen: true, groups: true, wantConcat: true, wantRekey: true},
 		{name: "two codecs", opts: compressed, n: 900, retrainLate: true, markers: true, raw: rawNone, wantConcat: true,
 			wantRecompress: true},
 		{name: "raw remnants", opts: noGroups, n: 900, literal: true, raw: rawAll, wantConcat: true},
@@ -152,7 +185,11 @@ func colMergeCases() []colMergeCase {
 			raw: rawBoth, wantConcat: true, wantRecompress: true},
 		{name: "interned+inline", opts: noGroups, n: 2000, retrain: true, wantConcat: true, wantTranscode: true,
 			wantRekey: true},
-		{name: "groups", opts: groups, n: 2000, retrain: true, wantConcat: true, wantTranscode: true},
+		{name: "groups", opts: groups, n: 2000, retrain: true, groups: true, wantConcat: true, wantTranscode: true},
+		{name: "groups, raw remnants", opts: groups, n: 900, intern: true, literal: true, groups: true, raw: rawAll,
+			wantConcat: true, wantTranscode: true},
+		{name: "groups change", opts: groups, n: 900, groups: true, groupsChange: true, target: 1, maxRun: 2,
+			wantConcat: true, wantFallback: true, wantReason: "group schemas differ"},
 		{name: "reordered dictionaries", opts: noGroups, n: 300, dictOrders: true, wantConcat: true, wantTranscode: true},
 		{name: "encrypted, certified", opts: enc, n: 600, migrate: true, wantConcat: true},
 		// A transcode cannot rewrite a sealed value, so interned and inline sources fall back.
@@ -160,6 +197,7 @@ func colMergeCases() []colMergeCase {
 			concatEither: true},
 		{name: "encrypted, uncertified", opts: enc, n: 600, wantFallback: true},
 		{name: "encrypted, widened", opts: enc, n: 600, migrate: true, widen: true, wantFallback: true},
+		{name: "encrypted, migration in progress", opts: enc, n: 600, migrate: true, migratePartial: true, wantConcat: true},
 		{name: "schema change", opts: noGroups, n: 900, reschema: true, target: 1, maxRun: 2, wantConcat: true, wantFallback: true},
 	}
 }
@@ -183,6 +221,11 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 	}
 	if tc.literal {
 		gen = colMergeAdTextLiteral
+	}
+	otherPair := false
+	if tc.groups {
+		base := gen
+		gen = func(i int) string { return colMergeGroupPair(base(i), i, otherPair) }
 	}
 	appendRange := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
@@ -216,6 +259,11 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 			t.Fatal(err)
 		}
 	}
+	if tc.intern {
+		a.c.maintMu.Lock()
+		a.c.internSealedLocked()
+		a.c.maintMu.Unlock()
+	}
 	if !a.BuildAndEnableSchemaScan(4096, 8) {
 		t.Fatal("schema scan did not enable")
 	}
@@ -233,6 +281,34 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 		if a.c.schemaScan.Load().schema == before {
 			t.Fatal("setup: the reschema kept the schema")
 		}
+		appendRange(tc.n/2+q, tc.n)
+	} else if tc.groupsChange {
+		appendRange(q, tc.n/2)
+		a.c.waitColSeal()
+		otherPair = true
+		appendRange(tc.n/2, tc.n/2+q)
+		a.c.waitColSeal()
+		// Re-derived as maintenance does, without converging the sealed segments onto the new set: the
+		// segments sealed before keep the old group set, and the ones after take the new.
+		// The new pair's group, derived from the recent records and committed as maintenance commits a
+		// changed set (refreshGroupSchemas), skipping the recurrence gate a fixture cannot wait for.
+		a.c.schemaMu.Lock()
+		st := a.c.schemaScan.Load()
+		var next []*colGroup
+		for _, g := range a.c.deriveGroupSchemas(a.c.normalizeSamples(a.c.CollectSamplesRecentN(defaultSampleMax)), st.schema, 64) {
+			for _, f := range g.schema.fields {
+				if nm, _ := a.c.intern.Name(f.id); nm == "GSlot" {
+					next = append(next, &colGroup{schema: g.schema, ids: g.ids})
+					break
+				}
+			}
+		}
+		if len(next) == 0 {
+			a.c.schemaMu.Unlock()
+			t.Fatal("setup: no group derived for the second pair")
+		}
+		a.c.schemaScan.Store(&schemaScanState{schema: st.schema, hot: st.hot, cache: st.cache, groups: next})
+		a.c.schemaMu.Unlock()
 		appendRange(tc.n/2+q, tc.n)
 	} else if tc.retrainLate || tc.rawSwitch {
 		appendRange(q, tc.n/2)
@@ -274,6 +350,11 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 	if sealed, col := colsealCensus(a.c); sealed < 6 || col != sealed {
 		t.Fatalf("setup: %d of %d sealed segments columnar", col, sealed)
 	}
+	if tc.groups && !tc.groupsChange {
+		if segs, grouped := colMergeGroupCensus(a.c); grouped != segs {
+			t.Fatalf("setup: %d of %d sealed segments carry group columns", grouped, segs)
+		}
+	}
 	if raw, comp := colMergeRemnantCensus(a.c); (tc.raw == rawAll && (raw == 0 || comp != 0)) ||
 		(tc.raw == rawNone && (raw != 0 || comp == 0)) || (tc.raw == rawBoth && (raw == 0 || comp == 0)) {
 		t.Fatalf("setup: %d raw and %d compressed remnants", raw, comp)
@@ -294,11 +375,36 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 			t.Fatal(err)
 		}
 	}
+	if tc.migratePartial {
+		if err := a.SetEncryptedAttrs([]string{"Secret", "Unused"}); err != nil {
+			t.Fatal(err)
+		}
+		verified := func() bool {
+			a.c.maintMu.Lock()
+			defer a.c.maintMu.Unlock()
+			return a.c.colMergeSealClean(a.c.shards[0], sealedRun(t, a, 1<<20), a.c.captureSealRewrite())
+		}
+		for range 200 {
+			if verified() {
+				break
+			}
+			if a.SealMigratePass(SealMigrateOptions{MaxSegments: 1}).Done {
+				t.Fatal("setup: the seal migration finished before stopping part way")
+			}
+		}
+		a.c.waitColSeal()
+		if !verified() || a.c.sealMarkerCertifies(a.c.sealMigrationStamp()) {
+			t.Fatal("setup: the migration is not part way with every sealed segment verified")
+		}
+	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if tc.widen {
 		opts.EncryptedAttrs = []string{"Secret", "Cmd"}
+	}
+	if tc.migratePartial {
+		opts.EncryptedAttrs = []string{"Secret", "Unused"}
 	}
 	return opts, total
 }
@@ -390,6 +496,7 @@ var colMergeExprs = []string{
 	`member("h2", Hosts)`,
 	"Nested.A == 3",
 	`Site == "site4"`,
+	"CompletionDate < CurrentTime",
 }
 
 // colMergeProjected are the scans whose projections colMergeReads also compares: a full scan, a
@@ -494,6 +601,34 @@ func colMergeWatch(t *testing.T, a *Archive, cursor []byte) []string {
 	}
 	t.Fatal("watch ended before WatchSynced")
 	return nil
+}
+
+// colMergeGroupCensus counts the columnar sealed segments, and those whose payload carries at least one
+// group schema with a built group block.
+func colMergeGroupCensus(c *Collection) (segs, grouped int) {
+	for _, sh := range c.shards {
+		sh.mu.RLock()
+		for _, s := range sh.segs {
+			if s == nil || s == sh.act || !s.columnarized() {
+				continue
+			}
+			segs++
+			cs := s.colNative.Load().seg
+			built := false
+			for _, g := range cs.groups {
+				for _, gb := range g.blocks {
+					if gb != nil && gb.blk != nil && gb.blk.n > 0 {
+						built = true
+					}
+				}
+			}
+			if len(cs.groups) > 0 && built {
+				grouped++
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return segs, grouped
 }
 
 // colMergeRemnantCensus counts the remnants of the sealed segments stored raw and compressed.
@@ -657,6 +792,8 @@ type colMergeOutcome struct {
 	concatenated, fellBack            int
 	transcoded, recompressed, rekeyed int
 	reasons                           []string
+	// segs and grouped are colMergeGroupCensus after the merge.
+	segs, grouped int
 }
 
 // mergeColMergeArchive opens the archive at opts.Dir, runs a merge pass with the concatenating path
@@ -690,6 +827,7 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, tc colMergeCase, mi
 		concat, o.concatenated, o.transcoded, o.recompressed, o.rekeyed, o.fellBack, o.reasons)
 	requireColumnar(t, "merged", a.c)
 	requireRawPayloadVersions(t, "merged", a.c)
+	o.segs, o.grouped = colMergeGroupCensus(a.c)
 	o.live = colMergeReads(t, a, midSeq)
 	requireExactZones(t, "merged", a.c)
 	if err := a.Close(); err != nil {
@@ -757,6 +895,15 @@ func runColMergeCase(t *testing.T, name string) {
 	if !tc.wantFallback && o.fellBack != 0 {
 		t.Errorf("%d merges fell back: %q", o.fellBack, o.reasons)
 	}
+	if tc.wantReason != "" && !slices.Contains(o.reasons, tc.wantReason) {
+		t.Errorf("no merge was refused with %q: %q", tc.wantReason, o.reasons)
+	}
+	if tc.groups && !tc.groupsChange {
+		// The merged segments carry group columns as their sources did.
+		if segs, grouped := o.segs, o.grouped; grouped != segs {
+			t.Errorf("after the merge %d of %d sealed segments carry group columns", grouped, segs)
+		}
+	}
 	if tc.wantTranscode && o.transcoded == 0 {
 		t.Error("no record was transcoded")
 	}
@@ -788,9 +935,9 @@ func runColMergeCase(t *testing.T, name string) {
 // holds it to colMergeCases, so a case added to the table without a test fails.
 var colMergeCaseNames = []string{
 	"inline", "inline, two numberings", "two codecs", "raw remnants", "compressed remnants",
-	"raw and compressed remnants", "raw and compressed remnants, two codecs", "interned+inline", "groups",
+	"raw and compressed remnants", "raw and compressed remnants, two codecs", "interned+inline", "groups", "groups, raw remnants", "groups change",
 	"reordered dictionaries", "encrypted, certified", "encrypted, certified, interned+inline",
-	"encrypted, uncertified", "encrypted, widened", "schema change",
+	"encrypted, uncertified", "encrypted, widened", "encrypted, migration in progress", "schema change",
 }
 
 func TestColumnarMergeEveryCaseRuns(t *testing.T) {
@@ -820,6 +967,8 @@ func TestColumnarMerge_RawAndCompressedTwoCodecs(t *testing.T) {
 }
 func TestColumnarMerge_InternedAndInline(t *testing.T) { runColMergeCase(t, "interned+inline") }
 func TestColumnarMerge_Groups(t *testing.T)            { runColMergeCase(t, "groups") }
+func TestColumnarMerge_GroupsRawRemnants(t *testing.T) { runColMergeCase(t, "groups, raw remnants") }
+func TestColumnarMerge_GroupsChange(t *testing.T)      { runColMergeCase(t, "groups change") }
 func TestColumnarMerge_ReorderedDictionaries(t *testing.T) {
 	runColMergeCase(t, "reordered dictionaries")
 }
@@ -831,7 +980,10 @@ func TestColumnarMerge_EncryptedUncertified(t *testing.T) {
 	runColMergeCase(t, "encrypted, uncertified")
 }
 func TestColumnarMerge_EncryptedWidened(t *testing.T) { runColMergeCase(t, "encrypted, widened") }
-func TestColumnarMerge_SchemaChange(t *testing.T)     { runColMergeCase(t, "schema change") }
+func TestColumnarMerge_EncryptedMigrating(t *testing.T) {
+	runColMergeCase(t, "encrypted, migration in progress")
+}
+func TestColumnarMerge_SchemaChange(t *testing.T) { runColMergeCase(t, "schema change") }
 
 // colMergeCrashBeforeCommit stages a concatenated merge of every sealed segment of the archive at
 // opts.Dir, abandons it as a crash after its intent marker and before the rename would, and requires
@@ -988,11 +1140,17 @@ func TestColumnarMergeTakesBaseDictionary(t *testing.T) {
 	var st colMergeStats
 	built := false
 	a.c.colMergeSeams.Store(&colMergeSeams{built: func(s colMergeStats) { st, built = s, true }})
+	concat0, transcoded0, _, _ := ColumnarMerges()
 	a.c.maintMu.Lock()
 	ok := a.c.mergeSegments(a.c.shards[0], run)
 	a.c.maintMu.Unlock()
 	if !ok || !built || st.transcoded == 0 {
 		t.Fatal("the run was not merged by concatenation with Y transcoded")
+	}
+	// The process-wide counters only grow, so other tests running alongside cannot hide this merge.
+	if concat1, transcoded1, _, _ := ColumnarMerges(); concat1 <= concat0 || transcoded1-transcoded0 < int64(st.transcoded) {
+		t.Errorf("ColumnarMerges did not count the merge: concatenated %d -> %d, transcoded %d -> %d",
+			concat0, concat1, transcoded0, transcoded1)
 	}
 	sh := a.c.shards[0]
 	sh.mu.RLock()

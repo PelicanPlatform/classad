@@ -175,11 +175,13 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 		for gi, g := range src.cs.groups {
 			gb[gi] = marshalAdSchema(nil, g.schema, nameOf)
 		}
-		if i == 0 {
+		switch {
+		case i == 0:
 			schemaBytes, groupBytes, hot = sb, gb, src.cs.hotNum()
-		} else if !bytes.Equal(sb, schemaBytes) || !slices.Equal(src.cs.hotNum(), hot) ||
-			!slices.EqualFunc(gb, groupBytes, bytes.Equal) {
+		case !bytes.Equal(sb, schemaBytes) || !slices.Equal(src.cs.hotNum(), hot):
 			return nil, "schemas differ"
+		case !slices.EqualFunc(gb, groupBytes, bytes.Equal):
+			return nil, "group schemas differ"
 		}
 		srcs = append(srcs, src)
 	}
