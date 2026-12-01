@@ -510,7 +510,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		dst.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 		return nil, nil, nil
 	}
-	if _, ok := dst.appendCol(blob); !ok {
+	if !dst.appendCol(blob) {
 		dst.retire()
 		dst.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 		return nil, nil, nil

@@ -737,18 +737,17 @@ func (s *segment) appendDict(dict []byte) (uint32, bool) {
 // the same reason -- it rides the segment's own CRC, fsync and lifetime, so a segment can never be
 // present without the data its records had removed.
 //
-// Caller holds the shard lock; returns the record offset (the payload's probe base is
-// off+recKeyOff+4, as for a dict).
-func (s *segment) appendCol(blob []byte) (uint32, bool) {
+// Caller holds the shard lock; reports whether the record was written.
+func (s *segment) appendCol(blob []byte) bool {
 	if s.holdsRaw && !colPayloadAdmitsRaw(blob) {
 		// The payload is what makes an older build refuse this segment rather than read its raw
 		// records as damaged ones; a writer that forgot to mark it gets no payload at all.
-		return 0, false
+		return false
 	}
 	rl := recordLen(0, len(blob))
 	off := s.used
 	if off+rl > len(s.data) {
-		return 0, false
+		return false
 	}
 	b := s.data[off : off+rl]
 	s.used = off + rl
@@ -767,7 +766,7 @@ func (s *segment) appendCol(blob []byte) (uint32, bool) {
 	}
 	// Not live data: count as dead so dead>=used accounting is unaffected by the dict.
 	s.dead += int64(rl)
-	return uint32(off), true
+	return true
 }
 
 // supersedeRec marks the record at off superseded at seq: it stamps the field, adds

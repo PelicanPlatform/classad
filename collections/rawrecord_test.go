@@ -749,14 +749,14 @@ func TestColPayloadRefusedBesideUnmarkedRaw(t *testing.T) {
 		b := appendU32(nil, colPayloadMagic)
 		return appendU32(b, v)
 	}
-	if _, ok := s.appendCol(blob(colPayloadVersionLists)); ok {
+	if s.appendCol(blob(colPayloadVersionLists)) {
 		t.Fatal("a version 3 payload was written beside a raw record")
 	}
-	if _, ok := s.appendCol(blob(colPayloadVersionRaw)); !ok {
+	if !s.appendCol(blob(colPayloadVersionRaw)) {
 		t.Fatal("a version 4 payload was refused")
 	}
 	plain := newSegment(0, 1<<12, identityCodec{})
-	if _, ok := plain.appendCol(blob(colPayloadVersionLists)); !ok {
+	if !plain.appendCol(blob(colPayloadVersionLists)) {
 		t.Fatal("a segment with no raw record refused a version 3 payload")
 	}
 }
