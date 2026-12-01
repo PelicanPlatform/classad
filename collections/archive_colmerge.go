@@ -47,8 +47,10 @@ import (
 //     the merged payload carries once, so the sources' id-to-name assignments must agree both ways.
 //     When they do not (the sources were written by different processes), their cold tails are rekeyed
 //     into this process's ids.
-//   - The codec. Records stored under the target codec are copied; the rest are decompressed and
-//     recompressed, which is where a merge across a dictionary retrain still pays per record.
+//   - The codec. Records stored raw, or under the target codec, are copied with their flag; the rest are
+//     decompressed and stored again (raw where storeBody would store a remnant raw), which is where a
+//     merge across a dictionary retrain still pays per record. A raw record is stored afresh when raw
+//     remnants are off. The payload is version 4 exactly when some record of the output is raw.
 //   - Sealing. The row-form rewrite re-seals every value under the current policy as it re-encodes it,
 //     so copying is only equivalent when the sources are known to hold no clear value the policy seals:
 //     the store's seal marker certifies the current policy, or a migration in progress has verified
@@ -310,40 +312,37 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 		src.recompress = src.seg.codec != codec
 	}
 
-	// The records' stored bytes, as they will be written. A copied record keeps its bytes; a
-	// transcoded or recompressed one is rebuilt here.
-	bodies := make([][][]byte, len(srcs))
+	cs := &colSegment{}
+	// The records' stored bodies, as they will be written, each with the header flag saying how it is
+	// stored. A copied record keeps its bytes and its flag; a transcoded or recompressed one is rebuilt
+	// here and stored as columnarization stores a remnant (storeBody).
+	bodies := make([][]colMergeBody, len(srcs))
 	total := 0
 	var transcoded, recompressed int64
-	comp := newColMergeCompressor(codec)
+	comp := newColMergeCompressor(codec, c.rawRemnants())
 	for si, src := range srcs {
 		var reason string
-		switch {
-		case src.transcode:
+		if src.transcode {
 			bodies[si], reason = c.transcodeBodies(src, table, comp)
 			transcoded += int64(len(src.offs))
-		case src.recompress:
-			bodies[si], reason = recompressBodies(src, comp)
-			recompressed += int64(len(src.offs))
-		default:
-			bodies[si] = make([][]byte, len(src.offs))
-			for i, o := range src.offs {
-				if bodies[si][i] = recAd(src.seg.data, o); bodies[si][i] == nil {
-					reason = "a record's stored length runs past its segment"
-					break
-				}
-			}
+		} else {
+			var rebuilt int
+			bodies[si], rebuilt, reason = copyBodies(src, comp)
+			recompressed += int64(rebuilt)
 		}
 		if reason != "" {
 			return nil, reason
 		}
 		for i, o := range src.offs {
-			total += recordLen(len(recKey(src.seg.data, o)), len(bodies[si][i]))
+			total += recordLen(len(recKey(src.seg.data, o)), len(bodies[si][i].b))
+			if bodies[si][i].flag&rawFlag != 0 {
+				cs.rawRecords = true
+			}
 		}
 	}
 
 	// The merged payload: every source's blocks in order, group selections likewise.
-	cs := &colSegment{dictKeyed: interned}
+	cs.dictKeyed = interned
 	if !interned {
 		cs.dictKeyed = true
 		for _, src := range srcs {
@@ -426,13 +425,9 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	newOffs := make([]uint32, 0, nrec)
 	for si, src := range srcs {
 		for i, o := range src.offs {
-			// A copied record keeps every header flag a copy may carry; a rebuilt one only says it is a
-			// remnant, since its stored form is new.
-			flags := colFlag
-			if !src.transcode && !src.recompress {
-				flags |= srcHdrFlags(src.seg.data, o)
-			}
-			no, ok := dst.appendRawRecordFlags(src.seg.data, o, bodies[si][i], flags)
+			// A remnant, stored as its body says. No other flag travels: a source holding a delta was
+			// refused.
+			no, ok := dst.appendRawRecordFlags(src.seg.data, o, bodies[si][i].b, colFlag|bodies[si][i].flag)
 			if !ok {
 				return fail("a record did not fit")
 			}
@@ -462,7 +457,7 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	if blob = marshalColPayload(cs, nameOf); len(blob) == 0 {
 		return fail("the merged payload does not marshal")
 	}
-	if _, ok := dst.appendCol(blob); !ok {
+	if !dst.appendCol(blob) {
 		return fail("the payload did not fit")
 	}
 	if err := dst.syncAll(); err != nil {
@@ -497,67 +492,92 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 // colMergeMemoMax bounds the per-source memo of rebuilt record bodies.
 const colMergeMemoMax = 1 << 14
 
-// colMergeCompressor compresses rebuilt record bodies under the merged segment's codec. Remnants repeat
-// heavily -- most records of a block often hold the same few bytes -- and a dictionary codec costs tens
-// of microseconds per call whatever the input's size, so a body already compressed is reused.
+// colMergeBody is a record body as the merged segment stores it, and the header flag saying how
+// (rawFlag, or 0 for the segment's codec).
+type colMergeBody struct {
+	b    []byte
+	flag uint32
+}
+
+// colMergeCompressor stores rebuilt record bodies under the merged segment's codec, raw where
+// columnarization would store a remnant raw (storeBody). Remnants repeat heavily -- most records of a
+// block often hold the same few bytes -- and a dictionary codec costs tens of microseconds per call
+// whatever the input's size, so a body already stored is reused.
 type colMergeCompressor struct {
-	codec Codec
-	memo  map[string][]byte
+	codec    Codec
+	allowRaw bool
+	memo     map[string]colMergeBody
 }
 
-func newColMergeCompressor(codec Codec) *colMergeCompressor {
-	return &colMergeCompressor{codec: codec, memo: map[string][]byte{}}
+func newColMergeCompressor(codec Codec, allowRaw bool) *colMergeCompressor {
+	return &colMergeCompressor{codec: codec, allowRaw: allowRaw, memo: map[string]colMergeBody{}}
 }
 
-func (m *colMergeCompressor) compress(raw []byte) []byte {
+func (m *colMergeCompressor) store(raw []byte) colMergeBody {
 	if out, ok := m.memo[string(raw)]; ok {
 		return out
 	}
-	out := m.codec.Compress(nil, raw)
+	b, flag := storeBody(m.codec, nil, raw, m.allowRaw)
+	out := colMergeBody{b: b, flag: flag}
 	if len(m.memo) < colMergeMemoMax {
 		m.memo[string(raw)] = out
 	}
 	return out
 }
 
-// colMergeDecompressor decompresses a source's stored bodies, reusing the result for a stored form it
-// has already seen. Decompression is a function of the stored bytes and the source's codec alone.
+// colMergeDecompressor decodes a source's stored bodies, raw or compressed, reusing the result for a
+// stored form it has already seen. Decoding is a function of the stored bytes and how they are stored.
 type colMergeDecompressor struct {
 	seg  *segment
 	memo map[string][]byte
 }
 
 func (d *colMergeDecompressor) raw(o uint32) ([]byte, bool) {
-	stored := recAd(d.seg.data, o)
+	stored, codec := recBody(d.seg.data, o, d.seg.codec)
 	if stored == nil {
 		return nil, false
 	}
-	if raw, ok := d.memo[string(stored)]; ok {
+	// Keyed by how the bytes are stored as well: a raw body and a compressed one are different inputs.
+	key := string(append([]byte{byte(bodyFlags(codec) >> 24)}, stored...))
+	if raw, ok := d.memo[key]; ok {
 		return raw, true
 	}
-	raw, err := storedRecordRaw(d.seg, d.seg.data, o, nil)
+	raw, err := codec.Decompress(nil, stored)
 	if err != nil {
 		return nil, false
 	}
 	if len(d.memo) < colMergeMemoMax {
-		d.memo[string(stored)] = raw
+		d.memo[key] = raw
 	}
 	return raw, true
 }
 
-// recompressBodies returns src's record bodies recompressed under comp's codec. The records keep their
-// key space and their bytes, so any block reference they hold still resolves in the same block.
-func recompressBodies(src *colMergeSource, comp *colMergeCompressor) ([][]byte, string) {
+// copyBodies returns src's record bodies as the merged segment stores them, and how many it rebuilt. A
+// raw body is copied whatever the codec, unless raw remnants are off, when it is stored afresh; a
+// compressed one is copied when src is on the merged codec and recompressed otherwise. The records keep
+// their key space and their bytes, so any block reference they hold still resolves in the same block.
+func copyBodies(src *colMergeSource, comp *colMergeCompressor) ([]colMergeBody, int, string) {
 	dec := &colMergeDecompressor{seg: src.seg, memo: map[string][]byte{}}
-	out := make([][]byte, len(src.offs))
+	out := make([]colMergeBody, len(src.offs))
+	rebuilt := 0
 	for i, o := range src.offs {
+		stored, codec := recBody(src.seg.data, o, src.seg.codec)
+		if stored == nil {
+			return nil, 0, "a record's stored length runs past its segment"
+		}
+		flag := bodyFlags(codec)
+		if (flag != 0 && comp.allowRaw) || (flag == 0 && !src.recompress) {
+			out[i] = colMergeBody{b: stored, flag: flag}
+			continue
+		}
 		raw, ok := dec.raw(o)
 		if !ok {
-			return nil, "a record does not decompress"
+			return nil, 0, "a record does not decompress"
 		}
-		out[i] = comp.compress(raw)
+		out[i] = comp.store(raw)
+		rebuilt++
 	}
-	return out, ""
+	return out, rebuilt, ""
 }
 
 // transcodeBodies returns src's record bodies rewritten into the merged dictionary (table) and
@@ -567,7 +587,7 @@ func recompressBodies(src *colMergeSource, comp *colMergeCompressor) ([][]byte, 
 // survive the transcode: each record is expanded against it first, and the block's dictionary is
 // rebuilt over the transcoded bodies, as columnarization builds one. The block is this merge's own parse
 // of the source's payload, so replacing its dictionary touches nothing published.
-func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTable, comp *colMergeCompressor) ([][]byte, string) {
+func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTable, comp *colMergeCompressor) ([]colMergeBody, string) {
 	dec := &colMergeDecompressor{seg: src.seg, memo: map[string][]byte{}}
 	var resolve func(uint32) (string, bool)
 	if src.dict != nil {
@@ -592,7 +612,7 @@ func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTabl
 		}
 		return out, true
 	}
-	out := make([][]byte, 0, len(src.offs))
+	out := make([]colMergeBody, 0, len(src.offs))
 	k := 0
 	var exp []byte
 	for _, b := range src.cs.blocks {
@@ -634,7 +654,7 @@ func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTabl
 			attachRemnantDicts([]*columnarBlock{b}, raws, c.regionCodec())
 		}
 		for _, r := range raws {
-			out = append(out, comp.compress(r))
+			out = append(out, comp.store(r))
 		}
 		k += b.n
 	}
@@ -658,7 +678,7 @@ func (c *Collection) parseColMergeSource(s *segment) (*colMergeSource, string) {
 	if cn == nil || !colRecordAt(s, cn.rec) {
 		return nil, "a source's payload record is not where it was published"
 	}
-	blob := recAd(s.data, cn.rec)
+	blob := recPayload(s.data, cn.rec)
 	cs, err := unmarshalColPayload(blob, c.regionCodec(), func(name string) uint32 { return c.intern.Intern(name) })
 	if err != nil || cs == nil || cs.schema() == nil {
 		return nil, "a source's payload does not parse"
@@ -988,12 +1008,6 @@ func (c *Collection) colMergeSealClean(sh *shard, run []*segment, sealCap sealRe
 		}
 	}
 	return true
-}
-
-// storedRecordRaw returns the record at off decompressed: its wire bytes, appended to buf. The one
-// place this file reads a record body, so a change to how bodies are stored has one place to land.
-func storedRecordRaw(seg *segment, data []byte, off uint32, buf []byte) ([]byte, error) {
-	return seg.codec.Decompress(buf, recAd(data, off))
 }
 
 // isPrefix reports whether p is a prefix of s, name for name.

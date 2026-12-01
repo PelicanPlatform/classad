@@ -46,6 +46,21 @@ func colMergeAdTextDictOrder(i int) string {
 	return fmt.Sprintf(`[ ClusterId = %d; %sOwner = "user%d"; CompletionDate = %d; Cmd = "c%d" ]`, i, nattr, i%7, 1700000000+i, i%3)
 }
 
+// colMergeAdTextLiteral is an ad every attribute of which a column takes, so each remnant is a few
+// bytes and stored raw.
+func colMergeAdTextLiteral(i int) string {
+	return fmt.Sprintf(`[ ClusterId = %d; ProcId = %d; Owner = "user%d"; JobStatus = %d; CompletionDate = %d ]`,
+		i, i%10, i%7, 1+i%5, 1700000000+i)
+}
+
+// Which of the sources' remnants are stored raw, for colMergeCase.raw.
+const (
+	rawAny  = iota // not checked
+	rawAll         // every remnant is raw
+	rawNone        // no remnant is raw
+	rawBoth        // some remnants are raw and some compressed
+)
+
 type colMergeCase struct {
 	name string
 	// opts are the archive's options (Dir is filled in).
@@ -61,6 +76,13 @@ type colMergeCase struct {
 	// carry ids from two numberings, and the second half introduces its rare attributes in another
 	// order so the numberings disagree.
 	reopen bool
+	// literal appends ads whose remnants are all tiny (colMergeAdTextLiteral).
+	literal bool
+	// rawSwitch writes the first half with RawRecords negative (every remnant compressed, payload
+	// version 3 or older) and reopens with the case's own RawRecords for the second half.
+	rawSwitch bool
+	// raw is what the sources' remnants must be before the merge (rawAll, rawNone, rawBoth).
+	raw int
 	// dictOrders first appends records that leave three adjacent interned segments X, Y, Z whose
 	// dictionaries are X, a reordering of Z, and Z, an extension of X (see appendDictOrderShape), and
 	// the rest in the same shape, so the merged dictionary holds no name Z lacks.
@@ -107,10 +129,17 @@ func colMergeCases() []colMergeCase {
 	groups.GroupSchemaCount = 2
 	noGroups := base()
 	noGroups.GroupSchemaCount = -1
+	compressed := noGroups
+	compressed.RawRecords = -1
 	return []colMergeCase{
 		{name: "inline", opts: noGroups, n: 3000, markers: true, wantConcat: true},
 		{name: "inline, two numberings", opts: noGroups, n: 3000, reopen: true, wantConcat: true},
 		{name: "two codecs", opts: noGroups, n: 3000, retrainLate: true, markers: true, wantConcat: true},
+		{name: "raw remnants", opts: noGroups, n: 3000, literal: true, raw: rawAll, wantConcat: true},
+		{name: "compressed remnants", opts: compressed, n: 3000, raw: rawNone, wantConcat: true},
+		{name: "raw and compressed remnants", opts: noGroups, n: 3000, rawSwitch: true, literal: true, raw: rawBoth, wantConcat: true},
+		{name: "raw and compressed remnants, two codecs", opts: noGroups, n: 3000, rawSwitch: true, retrainLate: true,
+			raw: rawBoth, wantConcat: true},
 		{name: "interned+inline", opts: noGroups, n: 3000, retrain: true, markers: true, wantConcat: true},
 		{name: "groups", opts: groups, n: 3000, retrain: true, wantConcat: true},
 		{name: "reordered dictionaries", opts: noGroups, n: 1500, dictOrders: true, wantConcat: true},
@@ -128,13 +157,20 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 	t.Helper()
 	opts := tc.opts
 	opts.Dir = dir
-	a, cerr := CreateArchive(opts)
+	first := opts
+	if tc.rawSwitch {
+		first.RawRecords = -1
+	}
+	a, cerr := CreateArchive(first)
 	if cerr != nil {
 		t.Fatal(cerr)
 	}
 	gen := colMergeAdText
 	if tc.dictOrders {
 		gen = colMergeAdTextDictOrder
+	}
+	if tc.literal {
+		gen = colMergeAdTextLiteral
 	}
 	appendRange := func(lo, hi int) {
 		for i := lo; i < hi; i++ {
@@ -186,11 +222,22 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 			t.Fatal("setup: the reschema kept the schema")
 		}
 		appendRange(tc.n/2+q, tc.n)
-	} else if tc.retrainLate {
+	} else if tc.retrainLate || tc.rawSwitch {
 		appendRange(q, tc.n/2)
 		a.c.waitColSeal()
-		if _, err := a.RetrainDict(0); err != nil {
-			t.Fatal(err)
+		if tc.retrainLate {
+			if _, err := a.RetrainDict(0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tc.rawSwitch {
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var oerr error
+			if a, oerr = OpenArchive(opts); oerr != nil {
+				t.Fatal(oerr)
+			}
 		}
 		appendRange(tc.n/2, tc.n)
 	} else if tc.reopen {
@@ -214,6 +261,10 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 	a.c.waitColSeal()
 	if sealed, col := colsealCensus(a.c); sealed < 6 || col != sealed {
 		t.Fatalf("setup: %d of %d sealed segments columnar", col, sealed)
+	}
+	if raw, comp := colMergeRemnantCensus(a.c); (tc.raw == rawAll && (raw == 0 || comp != 0)) ||
+		(tc.raw == rawNone && (raw != 0 || comp == 0)) || (tc.raw == rawBoth && (raw == 0 || comp == 0)) {
+		t.Fatalf("setup: %d raw and %d compressed remnants", raw, comp)
 	}
 	if tc.migrate {
 		for range 100 {
@@ -423,6 +474,86 @@ func colMergeWatch(t *testing.T, a *Archive, cursor []byte) []string {
 	return nil
 }
 
+// colMergeRemnantCensus counts the remnants of the sealed segments stored raw and compressed.
+func colMergeRemnantCensus(c *Collection) (raw, compressed int) {
+	for _, sh := range c.shards {
+		sh.mu.RLock()
+		for _, s := range sh.segs {
+			if s == nil || s == sh.act || !s.columnarized() {
+				continue
+			}
+			for off := 0; off < s.used; {
+				o := uint32(off)
+				tl := recTotalLen(s.data, o)
+				if tl == 0 {
+					break
+				}
+				if !recIsMarker(s.data, o) {
+					if recIsRaw(s.data, o) {
+						raw++
+					} else {
+						compressed++
+					}
+				}
+				off += int(tl)
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return raw, compressed
+}
+
+// requireRawPayloadVersions fails unless every columnar sealed segment's payload is version 4 exactly
+// when one of its records is stored raw: a raw record under an older payload is read as damage by a
+// build that predates raw records, and a version 4 payload with none refuses such a build for nothing.
+func requireRawPayloadVersions(t *testing.T, what string, c *Collection) {
+	t.Helper()
+	for _, sh := range c.shards {
+		sh.mu.RLock()
+		for _, s := range sh.segs {
+			cn := (*colNative)(nil)
+			if s != nil && s != sh.act {
+				cn = s.colNative.Load()
+			}
+			if cn == nil {
+				continue
+			}
+			hasRaw := false
+			for off := 0; off < s.used; {
+				o := uint32(off)
+				tl := recTotalLen(s.data, o)
+				if tl == 0 {
+					break
+				}
+				if !recIsMarker(s.data, o) && recIsRaw(s.data, o) {
+					hasRaw = true
+				}
+				off += int(tl)
+			}
+			_, v, err := splitColPayload(recPayload(s.data, cn.rec))
+			if err != nil || (v == colPayloadVersionRaw) != hasRaw {
+				t.Errorf("%s: segment %d payload version %d (err %v) with raw records %v", what, s.id, v, err, hasRaw)
+			}
+		}
+		sh.mu.RUnlock()
+	}
+}
+
+// requireCleanFsck fails unless an fsck of the closed store at dir finds nothing damaged or undecodable.
+func requireCleanFsck(t *testing.T, what, dir string) {
+	t.Helper()
+	rep, err := Fsck(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recs, runs, bad := rep.Totals(); runs != 0 || bad != 0 || recs == 0 {
+		t.Errorf("%s: fsck: %d records, %d damaged runs, %d damaged records\n%s", what, recs, runs, bad, rep)
+	}
+	if segs, recs := rep.Undecodable(); segs != 0 || recs != 0 {
+		t.Errorf("%s: fsck: %d undecodable segments, %d records\n%s", what, segs, recs, rep)
+	}
+}
+
 func diffColMergeReads(t *testing.T, what string, want, got map[string][]string) {
 	t.Helper()
 	bad := 0
@@ -516,17 +647,20 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, midSeq uint64, conc
 	c1, t1, r1, f1 := ColumnarMerges()
 	t.Logf("concat=%v: transcoded %d records, recompressed %d, rekeyed %d sources", concat, t1-t0, r1-r0, colMergeRekeyed.Load()-k0)
 	requireColumnar(t, "merged", a.c)
+	requireRawPayloadVersions(t, "merged", a.c)
 	live = colMergeReads(t, a, midSeq)
 	requireExactZones(t, "merged", a.c)
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
+	requireCleanFsck(t, "merged", opts.Dir)
 	r, err := OpenArchive(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	requireColumnar(t, "merged, reopened", r.c)
+	requireRawPayloadVersions(t, "merged, reopened", r.c)
 	reopened = colMergeReads(t, r, midSeq)
 	return live, reopened, c1 - c0, f1 - f0
 }
@@ -653,7 +787,12 @@ func colMergeCrashBeforeCommit(t *testing.T, tc colMergeCase) {
 	if oerr != nil {
 		t.Fatal(oerr)
 	}
-	defer r.Close()
+	defer func() {
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		requireCleanFsck(t, "recovered", dir)
+	}()
 	final := mergedFinalName(staged)
 	for _, n := range srcNames {
 		if _, err := os.Stat(filepath.Join(shardDir, n)); err == nil && n != final {
@@ -664,6 +803,7 @@ func colMergeCrashBeforeCommit(t *testing.T, tc colMergeCase) {
 		t.Errorf("%d sealed segments after recovery, want the 1 merged one", got)
 	}
 	requireColumnar(t, "recovered", r.c)
+	requireRawPayloadVersions(t, "recovered", r.c)
 	diffColMergeReads(t, "recovered", want, colMergeReads(t, r, midSeq))
 }
 
@@ -776,4 +916,96 @@ func TestColumnarMergeTakesBaseDictionary(t *testing.T) {
 	}
 	defer r.Close()
 	diff("merged, reopened", want, render(r))
+}
+
+// TestColumnarMergeCompressedIntoRawSource merges a segment sealed with RawRecords negative (compressed
+// remnants, a version 3 payload) with the next one, sealed by default (raw remnants, version 4). The
+// output carries both kinds of remnant as they were stored, so its payload must be version 4, every read
+// must be unchanged, and an fsck of the store must be clean.
+func TestColumnarMergeCompressedIntoRawSource(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	var tc colMergeCase
+	for _, c := range colMergeCases() {
+		if c.name == "raw and compressed remnants, two codecs" {
+			tc = c
+		}
+	}
+	if !tc.rawSwitch {
+		t.Fatal("setup: the raw-and-compressed case is gone")
+	}
+	tc.retrainLate = false // one codec, so the only difference between the two sources is raw or not
+	dir := t.TempDir()
+	opts, _ := buildColMergeArchive(t, dir, tc)
+	opts.Dir = dir
+	a, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	midSeq := a.c.shards[0].commitSeq / 2
+	want := colMergeReads(t, a, midSeq)
+	version := func(s *segment) uint32 {
+		_, v, verr := splitColPayload(recPayload(s.data, s.colNative.Load().rec))
+		if verr != nil {
+			t.Fatal(verr)
+		}
+		return v
+	}
+	segs := sealedRun(t, a, 1<<20)
+	var run []*segment
+	for k := 0; k+1 < len(segs); k++ {
+		if version(segs[k]) == colPayloadVersionLists && version(segs[k+1]) == colPayloadVersionRaw {
+			run = segs[k : k+2]
+			break
+		}
+	}
+	if run == nil {
+		t.Fatal("setup: no version 3 segment followed by a version 4 one")
+	}
+	c0 := colMergeConcatenated.Load()
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	if !ok || colMergeConcatenated.Load() == c0 {
+		t.Fatal("the pair was not merged by concatenation")
+	}
+	sh := a.c.shards[0]
+	sh.mu.RLock()
+	out := sh.segs[run[0].id]
+	sh.mu.RUnlock()
+	if v := version(out); v != colPayloadVersionRaw {
+		t.Errorf("merged payload version %d, want %d", v, colPayloadVersionRaw)
+	}
+	raw, comp := 0, 0
+	for off := 0; off < out.used; {
+		o := uint32(off)
+		tl := recTotalLen(out.data, o)
+		if tl == 0 {
+			break
+		}
+		if !recIsMarker(out.data, o) {
+			if recIsRaw(out.data, o) {
+				raw++
+			} else {
+				comp++
+			}
+		}
+		off += int(tl)
+	}
+	if raw == 0 || comp == 0 {
+		t.Errorf("merged segment holds %d raw and %d compressed remnants, want both", raw, comp)
+	}
+	requireRawPayloadVersions(t, "merged", a.c)
+	diffColMergeReads(t, "merged", want, colMergeReads(t, a, midSeq))
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireCleanFsck(t, "merged", dir)
+	r, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	diffColMergeReads(t, "merged, reopened", want, colMergeReads(t, r, midSeq))
 }
