@@ -221,6 +221,8 @@ type txnWrite struct {
 	// delta records that ad holds only what this write CHANGED, so the record's header can say
 	// so and readers can tell without decompressing it (see segment.deltaFlag).
 	delta bool
+	// raw records that ad is the wire bytes themselves rather than codec's output (rawFlag).
+	raw   bool
 	base  uint64 // snapshot S0: conflict if the key changed after this
 	adObj *classad.ClassAd
 	// buf is the originating buffered write, so ordered-index maintenance can materialize
@@ -231,10 +233,23 @@ type txnWrite struct {
 
 // hdrFlags returns the record header flag bits for this write.
 func (w *txnWrite) hdrFlags() uint32 {
+	var f uint32
 	if w.delta {
-		return deltaFlag
+		f |= deltaFlag
 	}
-	return 0
+	if w.raw {
+		f |= rawFlag
+	}
+	return f
+}
+
+// bodyCodec is the codec ad decodes under: the write's codec, or rawCodec for a body stored raw.
+// codec stays the segment's, which is what chooses the segment the record is written to.
+func (w *txnWrite) bodyCodec() Codec {
+	if w.raw {
+		return rawCodec{}
+	}
+	return w.codec
 }
 
 // applyTxn applies a shard's buffered writes under the write lock, advancing the shard's
@@ -366,7 +381,7 @@ func (sh *shard) publishTxn(c *Collection, ws []*txnWrite, seq uint64) {
 		if w.del {
 			pub.add(w.key, nil, nil, true)
 		} else {
-			ad, codec := w.ad, w.codec
+			ad, codec := w.ad, w.bodyCodec()
 			// Gated on deltaRead AND on somebody actually watching. Neither guard was here, and
 			// since every SetAttribute routes through PatchAttrs the effect was that EVERY write
 			// -- in a store with no deltas and no watchers -- paid a full chain materialization
@@ -976,7 +991,9 @@ func (tx *Txn) Commit() CommitResult {
 				encScratch = raw
 			}
 			w.ct = tx.c.namesCurrentTime(raw)
-			w.ad = w.codec.Compress(nil, raw)
+			var f uint32
+			w.ad, f = storeBody(w.codec, nil, raw, tx.c.rawWhole())
+			w.raw = f != 0
 		}
 		byShard[idx] = append(byShard[idx], w)
 	}

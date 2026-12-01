@@ -585,7 +585,8 @@ func buildColumnarFromSegmentComputed(data []byte, upto int, dm *damageSet, aren
 			break
 		}
 		if !recIsMarker(data, o) && (skip == nil || !skip(o)) {
-			if w, err := arenaCodec.Decompress(buf[:0], recAd(data, o)); err == nil {
+			body, codec := recBody(data, o, arenaCodec)
+			if w, err := codec.Decompress(buf[:0], body); err == nil {
 				buf = w
 				cb.feed(o, w)
 			}

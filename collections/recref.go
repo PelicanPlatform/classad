@@ -73,13 +73,11 @@ type recRef struct {
 // key returns the record's key: a view into the frozen window, which the caller must not retain.
 func (r recRef) key() []byte { return recKey(r.w.data, r.off) }
 
-// stored returns the record's own stored bytes, still compressed. This is the remnant for a
+// body returns the record's own stored bytes, still compressed, and the codec that decodes them --
+// the segment's, or rawCodec for a record stored raw (see recBody). This is the remnant for a
 // columnarized segment, so it is the whole ad only when the segment is not columnarized -- callers
 // wanting an ad should use Collection.wire.
-func (r recRef) stored() []byte { return recAd(r.w.data, r.off) }
-
-// codec returns the codec the record's bytes were compressed with.
-func (r recRef) codec() Codec { return r.w.codec }
+func (r recRef) body() ([]byte, Codec) { return recBody(r.w.data, r.off, r.w.segCodec) }
 
 // sealedUse is what a reader does with the sealed values in the record bytes it is handed. It decides
 // how a DELTA record is completed for that reader, and nothing else: an ordinary record's bytes are
@@ -158,7 +156,8 @@ func (c *Collection) wireAtUncounted(r recRef, s0 uint64, buf []byte, use sealed
 	if seg := r.w.seg; seg != nil && (seg.columnarized() || seg.colDamaged.Load() || recIsStripped(r.w.data, r.off)) {
 		raw, err = c.recordWireIn(seg, r.w.data, r.off, buf)
 	} else {
-		raw, err = r.w.codec.Decompress(buf[:0], r.stored())
+		stored, codec := r.body()
+		raw, err = codec.Decompress(buf[:0], stored)
 	}
 	if err != nil || !c.deltaRead {
 		return raw, err
@@ -335,7 +334,7 @@ func (c *Collection) adBytesErr(r recRef, s0 uint64, scratch *[]byte, use sealed
 	if err := c.recordRefused(seg, r.w.data, r.off); err != nil {
 		return nil, nil, err
 	}
-	stored, codec := r.stored(), r.w.codec
+	stored, codec := r.body()
 	if seg != nil && (seg.columnarized() || seg.colDamaged.Load() || recIsStripped(r.w.data, r.off)) {
 		full, err := c.recordWireIn(seg, r.w.data, r.off, *scratch)
 		if err != nil {
@@ -426,7 +425,8 @@ func segStoredOrReassembledWhy(c *Collection, seg *segment, off uint32) ([]byte,
 	}
 	rewritten := seg.columnarized() || seg.colDamaged.Load() || recIsStripped(seg.data, off)
 	if !rewritten {
-		return recAd(seg.data, off), seg.codec, true, failNone
+		stored, codec := recBody(seg.data, off, seg.codec)
+		return stored, codec, true, failNone
 	}
 	full, err := c.recordWireIn(seg, seg.data, off, nil)
 	if err != nil {

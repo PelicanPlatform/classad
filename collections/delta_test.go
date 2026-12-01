@@ -991,7 +991,7 @@ func TestDeltaModeMarkerIsLazyAndReversible(t *testing.T) {
 func deltaClassify(t *testing.T, seg *segment, off uint32) bool {
 	t.Helper()
 	hdr := recIsDelta(seg.data, off)
-	raw, err := seg.codec.Decompress(nil, recAd(seg.data, off))
+	raw, err := decompressRec(seg.data, off, seg.codec, nil)
 	if err != nil {
 		return hdr // encrypted or otherwise opaque here; the header is all we can read
 	}

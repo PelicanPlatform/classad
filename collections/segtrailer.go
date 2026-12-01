@@ -7,8 +7,8 @@ package collections
 // recovery sizes the mapping from the file. There is no header and nowhere to put a fact
 // about the segment that is not a record.
 //
-// Some facts do not belong in the record stream. The flag bits in the keyLen word are all
-// four spoken for (marker, dict, columnar, delta), and worse, a new marker kind is not
+// Some facts do not belong in the record stream. The flag bits in the keyLen word are
+// spoken for (marker, dict, columnar, delta, raw), and worse, a new marker kind is not
 // transparently skipped by an older build: recIsTimeMarker is "marker and not (dict|col)",
 // so it would read a new marker's body as a unixMillis, and recDeleteMarkerKey would read
 // it as a delete marker with a garbage key. Adding a record kind is a format break.

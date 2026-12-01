@@ -279,6 +279,12 @@ func (k *staleCheck) payloadStale(cs *colSegment) bool {
 		// build reads.
 		return true
 	}
+	if cs.rawRecords && !k.c.rawRemnants() {
+		// Remnants stored raw while raw records are off: the way back for a rollback to a build that
+		// cannot read them, as for moved lists above. Rewriting compresses every remnant and writes a
+		// payload version such a build reads.
+		return true
+	}
 	if cs.schemaOnly && cs.remnants == nil {
 		// A columnarized segment written before payloads listed their remnant names: readable, but a
 		// column reader cannot tell absence there without reading every record. Rewriting it adds the

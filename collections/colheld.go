@@ -105,7 +105,8 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 		if dm.covers(o) {
 			continue // a damaged record's row: nothing of the record can be read
 		}
-		raw, err := seg.codec.Decompress(buf[:0], recAd(seg.data, o))
+		body, codec := recBody(seg.data, o, seg.codec)
+		raw, err := codec.Decompress(buf[:0], body)
 		if err != nil {
 			return nil, false
 		}

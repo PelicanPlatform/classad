@@ -736,7 +736,11 @@ func fsckSegment(path string, dictID uint32, kit *dictProbeKit) (*FsckSegment, e
 				// Keep the largest compressed ads as probe samples. Largest first
 				// because a record that compressed well is one that leaned on the
 				// dictionary, and an incompressible record decodes under any of them.
-				probes = keepLargestProbe(probes, recAd(data, uint32(off)))
+				// A raw record is not compressed at all, so it says nothing about the
+				// dictionary and would fail the probe under every one.
+				if !recIsRaw(data, uint32(off)) {
+					probes = keepLargestProbe(probes, recPayload(data, uint32(off)))
+				}
 			}
 			off += total
 			continue
@@ -831,7 +835,7 @@ func fsckSegment(path string, dictID uint32, kit *dictProbeKit) (*FsckSegment, e
 // Keyed rather than remnant: segments columnarized before remnants carried colFlag hold unmarked
 // remnants, which read correctly.
 func fsckColOffsets(s *FsckSegment, data []byte, payloadAt int, starts map[int]bool) {
-	cs, err := unmarshalColPayload(recAd(data, uint32(payloadAt)), identityCodec{}, fsckInterner())
+	cs, err := unmarshalColPayload(recPayload(data, uint32(payloadAt)), identityCodec{}, fsckInterner())
 	if err != nil {
 		s.ColumnarMismatch = fmt.Sprintf("the payload at %d verifies but does not parse: %v", payloadAt, err)
 		s.ColumnarMismatchRows = 1
@@ -934,7 +938,7 @@ func noteColPayload(s *FsckSegment, data []byte, off int) {
 	if !recIsCol(data, uint32(off)) || !recIsMarker(data, uint32(off)) {
 		return
 	}
-	_, version, err := splitColPayload(recAd(data, uint32(off)))
+	_, version, err := splitColPayload(recPayload(data, uint32(off)))
 	s.Columnar = true
 	s.ColumnarVersion = version
 	s.ColumnarUnsupported = errors.Is(err, ErrUnsupportedColumnarVersion)

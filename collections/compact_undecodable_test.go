@@ -41,7 +41,7 @@ func preservedRecord(t *testing.T, c *Collection, key []byte) (*segment, []byte)
 				break
 			}
 			if !recIsMarker(seg.data, o) && recSuperseded(seg.data, o) == seqMax && bytes.Equal(recKey(seg.data, o), key) {
-				w, err := seg.codec.Decompress(nil, recAd(seg.data, o))
+				w, err := decompressRec(seg.data, o, seg.codec, nil)
 				if err != nil {
 					t.Fatalf("record %q does not decompress: %v", key, err)
 				}

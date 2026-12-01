@@ -23,7 +23,7 @@ func seqRunOffsets(w segWindow, s0, minSeq uint64, from uint32) []uint32 {
 
 // seqSeekWindow is a window over the whole of seg as written so far.
 func seqSeekWindow(seg *segment) segWindow {
-	return segWindow{data: seg.data, used: seg.used, codec: identityCodec{}, seg: seg, dmg: seg.damaged()}
+	return segWindow{data: seg.data, used: seg.used, segCodec: identityCodec{}, seg: seg, dmg: seg.damaged()}
 }
 
 // checkSeekMatchesWalk holds a seek to the walk it shortcuts: for every cursor sequence up to just

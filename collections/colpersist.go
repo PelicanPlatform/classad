@@ -94,6 +94,10 @@ const (
 	// 3 (colPayloadVersionLists): version 2's body, its dictionary section always present (possibly every
 	// block empty), then the list section (collistmove.go), whose columns hold lists no record does.
 	//
+	// 4 (colPayloadVersionRaw): version 3's body. The segment's records may be stored raw (rawFlag), which
+	// an older build would read as damage; the version is there only to make that build refuse the
+	// segment instead.
+	//
 	// colPayloadVersion is what a payload WITHOUT a remnant dictionary is still written as, so that a
 	// segment that needs nothing newer stays readable by a build that predates version 2. Version 2 is
 	// written only when some block carries a dictionary: its records then hold references an older
@@ -102,8 +106,9 @@ const (
 	colPayloadVersion        = 1
 	colPayloadVersionRemDict = 2
 	colPayloadVersionLists   = 3
-	colPayloadMaxVersion     = colPayloadVersionLists // the newest version this build reads
-	colPayloadHdr            = 4 + 4                  // magic u32 | version u32
+	colPayloadVersionRaw     = 4
+	colPayloadMaxVersion     = colPayloadVersionRaw // the newest version this build reads
+	colPayloadHdr            = 4 + 4                // magic u32 | version u32
 )
 
 // adSchemaMaxFields bounds a stored schema's field count. readAdSchema rejects anything larger, which
@@ -132,16 +137,25 @@ func marshalColPayload(cs *colSegment, nameOf func(uint32) (string, bool)) []byt
 	return appendColSegmentAs(hdr, cs, nameOf, v)
 }
 
-// payloadVersionFor is the oldest payload version that can hold cs: 3 when a block holds a moved list, 2
-// when one carries a remnant dictionary, 1 otherwise.
+// payloadVersionFor is the oldest payload version that can hold cs: 4 when its records may be stored
+// raw, 3 when a block holds a moved list, 2 when one carries a remnant dictionary, 1 otherwise.
 func payloadVersionFor(cs *colSegment) uint32 {
 	switch {
+	case cs.rawRecords:
+		return colPayloadVersionRaw
 	case cs.hasMovedLists():
 		return colPayloadVersionLists
 	case cs.hasRemnantDict():
 		return colPayloadVersionRemDict
 	}
 	return colPayloadVersion
+}
+
+// colPayloadAdmitsRaw reports whether a payload's version is one a build that cannot read raw records
+// refuses, so the segment it is written into may hold them.
+func colPayloadAdmitsRaw(blob []byte) bool {
+	_, v, err := splitColPayload(blob)
+	return err == nil && v >= colPayloadVersionRaw
 }
 
 // splitColPayload reads a payload's header, returning its body and version. A payload without the
@@ -777,6 +791,7 @@ func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uin
 	if v >= colPayloadVersionLists && !readListBodySection(c, cs, internName) {
 		return nil
 	}
+	cs.rawRecords = v >= colPayloadVersionRaw
 	// Anything after the group section is the remnant-name trailer or nothing: an older payload ends
 	// exactly here. A malformed trailer drops only the trailer -- the segment then reads as one that
 	// predates it, which is correct, only slower.

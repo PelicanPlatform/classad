@@ -722,28 +722,32 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 	// part of its ad: the rest is in the segment's columnar payload, which the output does not carry.
 	// Such a record is reassembled and written whole, so compaction de-columnarizes -- a later
 	// maintenance pass can columnarize the output again.
-	recompress := func(seg *segment, o uint32) ([]byte, Codec, error) {
+	//
+	// The flags it returns are the ones the body needs (rawFlag or nothing); the record's own flags
+	// come from srcHdrFlags. A body copied verbatim keeps the flag it was stored with, unless raw
+	// records are no longer allowed, when it is compressed instead.
+	recompress := func(seg *segment, o uint32) ([]byte, Codec, uint32, error) {
 		if seg.columnarized() || seg.colDamaged.Load() || recIsStripped(seg.data, o) {
 			full, err := c.recordWireIn(seg, seg.data, o, decBuf[:0])
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, 0, err
 			}
 			decBuf = full
-			out := target.Compress(encBuf[:0], full)
+			out, f := storeBody(target, encBuf[:0], full, c.rawWhole())
 			encBuf = out
-			return out, target, nil
+			return out, target, f, nil
 		}
-		ad := recAd(seg.data, o)
-		if seg.codec == target {
-			return ad, seg.codec, nil
+		ad, codec := recBody(seg.data, o, seg.codec)
+		if seg.codec == target && (bodyFlags(codec) == 0 || c.rawWhole()) {
+			return ad, seg.codec, bodyFlags(codec), nil
 		}
-		if w, err := seg.codec.Decompress(decBuf[:0], ad); err == nil {
+		if w, err := codec.Decompress(decBuf[:0], ad); err == nil {
 			decBuf = w
-			out := target.Compress(encBuf[:0], w)
+			out, f := storeBody(target, encBuf[:0], w, c.rawWhole())
 			encBuf = out
-			return out, target, nil
+			return out, target, f, nil
 		}
-		return ad, seg.codec, nil
+		return ad, seg.codec, bodyFlags(codec), nil
 	}
 
 	// Interning: on a persistent, plaintext collection each destination segment is written
@@ -867,7 +871,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			}
 			preserveStreams[h] = ps
 		}
-		body := target.Compress(nil, w)
+		body, bodyFlag := storeBody(target, nil, w, c.rawWhole())
 		rl := recordLen(len(key), len(body))
 		need := rl
 		if ps.dict != nil {
@@ -878,7 +882,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			ps.cur = newDst(&preserveSegs, need, target)
 			ps.cur.preservesUndecodable = true
 		}
-		off, ok := ps.cur.appendFlagged(seq, noLoc, key, body, srcHdrFlags(src.data, o))
+		off, ok := ps.cur.appendFlagged(seq, noLoc, key, body, srcHdrFlags(src.data, o)|bodyFlag)
 		if !ok {
 			abort = true
 			return nil, 0
@@ -945,7 +949,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 		}
 		wireBuf = out
 		refreshHot(st)
-		body := target.Compress(encBuf[:0], out)
+		body, bodyFlag := storeBody(target, encBuf[:0], out, c.rawWhole())
 		encBuf = body
 		rl := recordLen(len(key), len(body))
 		if (*curp).used+rl+reserve > len((*curp).data) {
@@ -963,12 +967,12 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			}
 			wireBuf = out
 			refreshHot(st)
-			body = target.Compress(encBuf[:0], out)
+			body, bodyFlag = storeBody(target, encBuf[:0], out, c.rawWhole())
 			encBuf = body
 			rl = recordLen(len(key), len(body))
 			*curp = newDst(streamSegs, rl+reserve, target)
 		}
-		off, ok := (*curp).append(seq, noLoc, key, body)
+		off, ok := (*curp).appendFlagged(seq, noLoc, key, body, bodyFlag)
 		if !ok {
 			// Nowhere to put it. Offset 0 is a real record's offset, so handing it back would
 			// point the directory at whatever else is there; refuse and let the ast path take it.
@@ -995,7 +999,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			return nil, 0
 		}
 		refreshHot(st) // pick up any hot names this ad interned, for later records
-		body := target.Compress(encBuf[:0], wireBuf)
+		body, bodyFlag := storeBody(target, encBuf[:0], wireBuf, c.rawWhole())
 		encBuf = body
 		rl := recordLen(len(key), len(body))
 		if (*curp).used+rl+reserve > len((*curp).data) {
@@ -1008,12 +1012,12 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 				return nil, 0
 			}
 			refreshHot(st)
-			body = target.Compress(encBuf[:0], wireBuf)
+			body, bodyFlag = storeBody(target, encBuf[:0], wireBuf, c.rawWhole())
 			encBuf = body
 			rl = recordLen(len(key), len(body))
 			*curp = newDst(streamSegs, rl+reserve, target)
 		}
-		off, ok := (*curp).append(seq, noLoc, key, body)
+		off, ok := (*curp).appendFlagged(seq, noLoc, key, body, bodyFlag)
 		if !ok {
 			// Offset 0 is a real record's offset; returning it for a record that was not
 			// written would point the directory somewhere else entirely. Leave the shard alone.
@@ -1043,7 +1047,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 				// body continues past the millis with the key it deletes, and that key is the
 				// only durable evidence the delete happened -- rebuilding the marker from its
 				// millis alone would keep the sequence and silently drop the key.
-				body := recAd(seg.data, o)
+				body := recPayload(seg.data, o)
 				_, isDelete := recDeleteMarkerKey(seg.data, o)
 				keep := seq > retain || (isDelete && seq > watchFloor)
 				if keep && recIsTimeMarker(seg.data, o) {
@@ -1114,7 +1118,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 						}
 					}
 				} else {
-					outAd, outCodec, rerr := recompress(seg, o)
+					outAd, outCodec, outFlags, rerr := recompress(seg, o)
 					if rerr != nil {
 						blockShard(seg, key, rerr)
 						break
@@ -1123,7 +1127,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 					if cur == nil || cur.codec != outCodec || cur.used+rl > len(cur.data) {
 						cur = newDst(&dstSegs, rl, outCodec)
 					}
-					dstOff, _ = cur.appendFlagged(seq, noLoc, key, outAd, srcHdrFlags(seg.data, o))
+					dstOff, _ = cur.appendFlagged(seq, noLoc, key, outAd, srcHdrFlags(seg.data, o)|outFlags)
 					dstSeg = cur
 				}
 				moved = append(moved, movedRec{
@@ -1161,7 +1165,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 					}
 					hseg.supersedeRec(hoff, sup)
 				} else {
-					outAd, outCodec, rerr := recompress(seg, o)
+					outAd, outCodec, outFlags, rerr := recompress(seg, o)
 					if rerr != nil {
 						blockShard(seg, key, rerr)
 						break
@@ -1170,7 +1174,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 					if hcur == nil || hcur.codec != outCodec || hcur.used+rl > len(hcur.data) {
 						hcur = newDst(&histSegs, rl, outCodec)
 					}
-					dstOff, _ := hcur.appendFlagged(seq, noLoc, key, outAd, srcHdrFlags(seg.data, o))
+					dstOff, _ := hcur.appendFlagged(seq, noLoc, key, outAd, srcHdrFlags(seg.data, o)|outFlags)
 					hcur.supersedeRec(dstOff, sup)
 				}
 			}

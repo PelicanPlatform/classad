@@ -134,7 +134,7 @@ func TestColumnarizeRoundTrip(t *testing.T) {
 		if recIsMarker(src.data, o) {
 			continue
 		}
-		raw, err := src.codec.Decompress(buf[:0], recAd(src.data, o))
+		raw, err := decompressRec(src.data, o, src.codec, buf[:0])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,7 +237,7 @@ func TestColumnarizeRemovesTheRowCopy(t *testing.T) {
 			continue
 		}
 		records++
-		raw, err := dst.codec.Decompress(buf[:0], recAd(dst.data, o))
+		raw, err := decompressRec(dst.data, o, dst.codec, buf[:0])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -384,7 +384,7 @@ func TestColumnarPayloadCorruptionFailsLoudly(t *testing.T) {
 	if !found {
 		t.Fatal("no columnar record")
 	}
-	payload := recAd(dst.data, colOff)
+	payload := recPayload(dst.data, colOff)
 	if len(payload) == 0 {
 		t.Fatal("empty payload")
 	}

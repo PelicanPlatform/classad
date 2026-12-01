@@ -266,7 +266,8 @@ func segRecIsDelta(seg *segment, off uint32) bool {
 	if deltaHdrDispatch {
 		return recIsDelta(seg.data, off)
 	}
-	raw, err := seg.codec.Decompress(nil, recAd(seg.data, off))
+	body, codec := recBody(seg.data, off, seg.codec)
+	raw, err := codec.Decompress(nil, body)
 	return err == nil && isDeltaRecord(raw)
 }
 

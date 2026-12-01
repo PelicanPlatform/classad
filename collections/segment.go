@@ -86,8 +86,19 @@ const (
 	// discover it was an ordinary one, which is a cost paid per record scanned on a store whose
 	// records are mostly whole. The payload flag is still written and is still what a
 	// materialize reads; this is the index that lets the common case skip the work.
-	deltaFlag  = uint32(1) << 28
-	keyLenMask = deltaFlag - 1
+	deltaFlag = uint32(1) << 28
+	// rawFlag (the next bit down) marks a data record whose body is stored AS IS -- the wire bytes
+	// themselves -- rather than compressed with its segment's codec. A writer tries the codec and
+	// keeps its output only when that is smaller (see storeBody); a body that does not shrink, and
+	// one too short for the codec ever to shrink it, is stored raw. A columnarized segment's
+	// remnants are the case it exists for: a few bytes each, which a zstd frame quadruples.
+	//
+	// Like deltaFlag it is on the header so a reader learns it without decompressing. Every
+	// reader of a record body goes through recBody, which hands back the codec the body decodes
+	// under, so no reader can see the bytes without also being told how to read them. Never set
+	// on a marker, a dictionary or a columnar payload record.
+	rawFlag    = uint32(1) << 27
+	keyLenMask = rawFlag - 1
 
 	noSeg  = ^uint32(0)
 	seqMax = ^uint64(0)
@@ -241,6 +252,10 @@ type segment struct {
 	// because they do not decode. Set before the segment is published and never changed. A later
 	// pass copies such a record again without reporting it a second time.
 	preservesUndecodable bool
+	// holdsRaw is set when a record stored raw (rawFlag) has been appended here by this process.
+	// appendCol reads it so that a columnar payload an older build would accept is never written
+	// beside records that build would misread. Guarded by whatever serializes the appends.
+	holdsRaw bool
 	// damage is the byte ranges of this segment's records known to be damaged (see damage.go), nil
 	// when there are none. Every walk skips them. Set while the segment is opened, before anything
 	// else can see it, and persisted in its sidecar.
@@ -604,6 +619,9 @@ func (s *segment) appendFlagged(seq uint64, next loc, key, ad []byte, hdrFlags u
 	}
 	b := s.data[off : off+rl]
 	s.used = off + rl
+	if hdrFlags&rawFlag != 0 {
+		s.holdsRaw = true
+	}
 	// Zero the header + padding region (buffer may be reused across a segment's
 	// life only via fresh allocation, so this is defensive for the pad bytes).
 	binary.LittleEndian.PutUint64(b[recSeqOff:], seq)
@@ -687,7 +705,7 @@ func (s *segment) appendMarkerBody(seq uint64, ad []byte) bool {
 // marker-skipping walk ignores it while recovery (recIsDict) can find it and publish the
 // segment's dict. seq is irrelevant to reads (a marker is never visible) -- 0 is used. The
 // caller holds the shard lock; returns the record offset (where the dict body's probe base is
-// recAd(off)) and false if it does not fit.
+// recPayload(off)) and false if it does not fit.
 func (s *segment) appendDict(dict []byte) (uint32, bool) {
 	rl := recordLen(0, len(dict))
 	off := s.used
@@ -719,13 +737,17 @@ func (s *segment) appendDict(dict []byte) (uint32, bool) {
 // the same reason -- it rides the segment's own CRC, fsync and lifetime, so a segment can never be
 // present without the data its records had removed.
 //
-// Caller holds the shard lock; returns the record offset (the payload's probe base is
-// off+recKeyOff+4, as for a dict).
-func (s *segment) appendCol(blob []byte) (uint32, bool) {
+// Caller holds the shard lock; reports whether the record was written.
+func (s *segment) appendCol(blob []byte) bool {
+	if s.holdsRaw && !colPayloadAdmitsRaw(blob) {
+		// The payload is what makes an older build refuse this segment rather than read its raw
+		// records as damaged ones; a writer that forgot to mark it gets no payload at all.
+		return false
+	}
 	rl := recordLen(0, len(blob))
 	off := s.used
 	if off+rl > len(s.data) {
-		return 0, false
+		return false
 	}
 	b := s.data[off : off+rl]
 	s.used = off + rl
@@ -744,7 +766,7 @@ func (s *segment) appendCol(blob []byte) (uint32, bool) {
 	}
 	// Not live data: count as dead so dead>=used accounting is unaffected by the dict.
 	s.dead += int64(rl)
-	return uint32(off), true
+	return true
 }
 
 // supersedeRec marks the record at off superseded at seq: it stamps the field, adds
@@ -832,8 +854,8 @@ func recTotalLen(b []byte, off uint32) uint32 {
 	return binary.LittleEndian.Uint32(b[off+recTotalLenOff:])
 }
 
-// recKeyLen is the true key length: the keyLen field with its four flag bits masked off, so
-// a marker (flag set, key length 0) reads as keyless and a delta reads as its real key.
+// recKeyLen is the true key length: the keyLen field with its five flag bits masked off, so
+// a marker (flag set, key length 0) reads as keyless and a delta or raw record as its real key.
 func recKeyLen(b []byte, off uint32) uint32 {
 	return binary.LittleEndian.Uint32(b[off+recKeyLenOff:]) & keyLenMask
 }
@@ -859,7 +881,7 @@ func recDeleteMarkerKey(b []byte, off uint32) ([]byte, bool) {
 	if !recIsMarker(b, off) || recIsDict(b, off) || recIsCol(b, off) {
 		return nil, false
 	}
-	body := recAd(b, off)
+	body := recPayload(b, off)
 	if len(body) <= 8 {
 		return nil, false
 	}
@@ -898,7 +920,7 @@ func forEachCarriedMarker(seg *segment, fn func(seq uint64, body []byte)) {
 			break
 		}
 		if recIsTimeMarker(seg.data, o) {
-			fn(recSeq(seg.data, o), recAd(seg.data, o))
+			fn(recSeq(seg.data, o), recPayload(seg.data, o))
 		}
 		off += int(total)
 	}
@@ -908,7 +930,7 @@ func forEachCarriedMarker(seg *segment, fn func(seq uint64, body []byte)) {
 // recIsTimeMarker(b, off): a dictionary or columnar record also sets markerFlag but carries its
 // own body, not a millis payload.
 func recMarkerMillis(b []byte, off uint32) uint64 {
-	return binary.LittleEndian.Uint64(recAd(b, off))
+	return binary.LittleEndian.Uint64(recPayload(b, off))
 }
 
 // recIsDict reports whether the record at off is an interned segment's dictionary record
@@ -992,8 +1014,11 @@ func recKey(b []byte, off uint32) []byte {
 	return b[start:end]
 }
 
-// recAd returns the record's stored ad, aliasing b; nil when a damaged length runs past b, as recKey.
-func recAd(b []byte, off uint32) []byte {
+// recPayload returns the record's stored payload, aliasing b; nil when a damaged length runs past b,
+// as recKey. It is for the records whose payload is never compressed per record: a marker, a
+// segment's dictionary, its columnar payload. A DATA record's body is read with recBody, which also
+// says what the bytes have to be decoded with.
+func recPayload(b []byte, off uint32) []byte {
 	adLenOff := uint64(off) + recKeyOff + uint64(recKeyLen(b, off))
 	if adLenOff+4 > uint64(len(b)) {
 		return nil
@@ -1004,6 +1029,26 @@ func recAd(b []byte, off uint32) []byte {
 		return nil
 	}
 	return b[start:end]
+}
+
+// recIsRaw reports whether a data record's body was stored as is rather than compressed (rawFlag).
+func recIsRaw(b []byte, off uint32) bool {
+	return binary.LittleEndian.Uint32(b[off+recKeyLenOff:])&rawFlag != 0
+}
+
+// recBody returns a data record's stored body, aliasing b, and the codec that decodes it: segCodec,
+// the codec of the segment the record is in, or rawCodec for a record stored raw.
+//
+// It is the only accessor for a record body, and that is the point of returning the codec from it:
+// a reader cannot get the bytes without being told how they are stored, so a raw record is never
+// handed to the segment's decompressor. A body that is carried across verbatim carries its flag
+// with it through bodyFlags.
+func recBody(b []byte, off uint32, segCodec Codec) ([]byte, Codec) {
+	body := recPayload(b, off)
+	if recIsRaw(b, off) {
+		return body, rawCodec{}
+	}
+	return body, segCodec
 }
 
 // appendRawRecordFlags copies a record's identity from src -- its commit seq, its supersession

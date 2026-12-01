@@ -148,7 +148,7 @@ func TestRemnantTrailerIsInvisibleToOlderParsers(t *testing.T) {
 			if cn == nil {
 				continue
 			}
-			blob := recAd(seg.data, cn.rec)
+			blob := recPayload(seg.data, cn.rec)
 			body, version, err := splitColPayload(blob)
 			if err != nil {
 				t.Fatal(err)

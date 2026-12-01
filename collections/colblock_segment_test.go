@@ -20,7 +20,7 @@ func segmentWires(t *testing.T, seg *segment) [][]byte {
 			break
 		}
 		if !recIsMarker(seg.data, o) {
-			w, err := seg.codec.Decompress(nil, recAd(seg.data, o))
+			w, err := decompressRec(seg.data, o, seg.codec, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +126,7 @@ func TestBuildColumnarFromSegmentRowGroups(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					w, _ := seg.codec.Decompress(nil, recAd(seg.data, offs[gk]))
+					w, _ := decompressRec(seg.data, offs[gk], seg.codec, nil)
 					orig := adAttrs(w)
 					dec := map[uint32][]byte{}
 					s.forEach(rec, func(id uint32, node []byte) bool { dec[id] = append([]byte(nil), node...); return true })
