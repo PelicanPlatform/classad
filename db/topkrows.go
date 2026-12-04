@@ -110,6 +110,9 @@ func (s TopKRowsSpec) validate() error {
 			return fmt.Errorf("classad-db: an ordering term must name an attribute")
 		}
 	}
+	if err := refuseGroupExpr("top-k rows", s.GroupCols); err != nil {
+		return err
+	}
 	for _, g := range s.GroupCols {
 		if g.Attr == "" || g.Attr == "*" {
 			return fmt.Errorf("classad-db: a group column must name an attribute")

@@ -252,6 +252,10 @@ type joinAggPlan struct {
 // its existing binding handles exactly: a true keeps the row, and anything else -- false,
 // undefined from a missing side, an error -- excludes it, same as everywhere else.
 func compileJoinAgg(spec JoinAggSpec) (*joinAggPlan, error) {
+	// A join's group column is already an expression, in Attr; Expr is the single-table field.
+	if err := refuseGroupExpr("a join aggregate (put the expression in Attr)", spec.GroupCols); err != nil {
+		return nil, err
+	}
 	p := &joinAggPlan{
 		aggs:      append([]AggSpec(nil), spec.Aggs...),
 		groupCol:  make([]int, len(spec.GroupCols)),

@@ -148,19 +148,26 @@ func (c *Client) AggregateBucketed(ctx context.Context, constraint string, group
 
 // AggregateBucketedTable is AggregateBucketed on the named table.
 func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint string, groups []GroupCol, aggs []AggSpec) ([]AggRow, error) {
+	groupExpr := hasGroupExpr(groups)
+	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
 	}
 	// See AggregateTable: a server that can type the group cells is asked to, which widens
-	// the request to the named frame the typed opcode carries.
-	typed := c.SupportsNewer(FeatTypedGroups)
+	// the request to the named frame the typed opcode carries. The group-expression opcode is
+	// that frame too, and always types its groups.
+	typed := groupExpr || c.SupportsNewer(FeatTypedGroups)
 	if typed {
 		form = aggSpecNamed
 	}
 	build := func(id uint64) []byte {
 		o := opAggregateBucketed
 		switch {
+		case groupExpr:
+			o = opAggregateGroupExpr // the typed frame, each group entry carrying an expression
 		case typed:
 			o = opAggregateTyped // the named request shape, with typed group cells back
 		case form >= aggSpecNamed:
@@ -172,6 +179,9 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 		b = putI32(b, int32(len(groups)))
 		for _, g := range groups {
 			b = putU64(putStr(b, g.Attr), uint64(g.BucketWidth))
+			if groupExpr {
+				b = putStr(b, g.Expr)
+			}
 		}
 		return putAggSpecs(b, aggs, form)
 	}
@@ -203,6 +213,9 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 				// caller can fall back to client-side bucketing -- but NOT for a filtered
 				// or named request, where dropping the filters or the aggregate's name
 				// would change the answer.
+				if groupExpr {
+					return nil, ErrGroupExprUnsupported
+				}
 				if form >= aggSpecNamed {
 					return nil, ErrNamedAggregateUnsupported
 				}
@@ -215,6 +228,31 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 			}
 		}
 	}
+}
+
+// ErrGroupExprUnsupported is returned when a request groups by an expression (GroupCol.Expr)
+// and the server is too old to know the opcodes that carry one. A caller may group
+// client-side instead; retrying as a group by Attr would answer a different question.
+var ErrGroupExprUnsupported = errors.New("dbrpc: server does not support grouping by an expression")
+
+// hasGroupExpr reports whether any group column groups by an expression.
+func hasGroupExpr(groups []GroupCol) bool {
+	for _, g := range groups {
+		if g.Expr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseUnservableGroupExpr stops a group-expression request to a server that advertised its
+// features without FeatGroupExpr. A silent server is probed, and refuses with the same error.
+func (c *Client) refuseUnservableGroupExpr(groups []GroupCol) error {
+	if hasGroupExpr(groups) && c.Supports(FeatGroupExpr) == SupportNo {
+		return fmt.Errorf("%w: the server advertised its features and this was not among them",
+			ErrGroupExprUnsupported)
+	}
+	return nil
 }
 
 // streamAggregate performs a server-side GROUP BY (raw group columns) and streams
@@ -242,14 +280,14 @@ func (s *Server) streamAggregate(ctx context.Context, reqID uint64, r *reader, i
 // streamAggregateBucketed is streamAggregate where each group column may carry a
 // bucket width (opAggregateBucketed).
 func (s *Server) streamAggregateBucketed(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
-	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecBase, false, write, qlog)
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecBase, false, false, write, qlog)
 }
 
 // streamAggregateFiltered is streamAggregateBucketed whose specs carry a per-aggregate
 // filter (opAggregateFiltered). The request shape is otherwise identical, so a filtered
 // plain aggregate rides the bucketed frame with every width zero.
 func (s *Server) streamAggregateFiltered(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
-	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecFiltered, false, write, qlog)
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecFiltered, false, false, write, qlog)
 }
 
 // streamAggregateNamed is streamAggregateFiltered whose specs also carry the NAME of a
@@ -258,16 +296,22 @@ func (s *Server) streamAggregateFiltered(ctx context.Context, reqID uint64, r *r
 // against this process's registry (db.RegisterAggregate) by the reduction engine, which fails
 // the query for one it does not know rather than answering that column undefined.
 func (s *Server) streamAggregateNamed(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
-	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, false, write, qlog)
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, false, false, write, qlog)
 }
 
 // streamAggregateTyped is streamAggregateNamed whose reply carries the group cells as values
 // (opAggregateTyped). The request frame is the Named one, so only the reply differs.
 func (s *Server) streamAggregateTyped(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
-	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, true, write, qlog)
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, true, false, write, qlog)
 }
 
-func (s *Server) streamAggregateWidths(ctx context.Context, reqID uint64, r *reader, includePrivate bool, form aggSpecForm, typed bool, write func([]byte), qlog func(QueryLog)) {
+// streamAggregateGroupExpr is streamAggregateTyped whose group entries also carry an
+// expression (opAggregateGroupExpr).
+func (s *Server) streamAggregateGroupExpr(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, true, true, write, qlog)
+}
+
+func (s *Server) streamAggregateWidths(ctx context.Context, reqID uint64, r *reader, includePrivate bool, form aggSpecForm, typed, groupExpr bool, write func([]byte), qlog func(QueryLog)) {
 	table := r.str()
 	constraint := r.str()
 	nGroup := int(r.i32())
@@ -279,6 +323,9 @@ func (s *Server) streamAggregateWidths(ctx context.Context, reqID uint64, r *rea
 	for i := range groups {
 		attr := r.str()
 		groups[i] = GroupCol{Attr: attr, BucketWidth: int64(r.u64())}
+		if groupExpr {
+			groups[i].Expr = r.str()
+		}
 	}
 	aggs, ok := readAggSpecs(r, reqID, write, form)
 	if !ok {
@@ -508,11 +555,8 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 		if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 			return
 		}
-		for _, g := range groupCols {
-			if classad.IsPrivateAttribute(g.Attr) {
-				write(respErr(reqID, "cannot group by private attribute "+g.Attr))
-				return
-			}
+		if refusePrivateGroups(reqID, groupCols, write) {
+			return
 		}
 		for _, a := range aggs {
 			if a.Arg != "*" && classad.IsPrivateAttribute(a.Arg) {
@@ -611,6 +655,29 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 	m := ph.Mark()
 	writeAggRows(reqID, rows, typed, write)
 	ph.Record(collections.PhaseEncode, m)
+}
+
+// refusePrivateGroups refuses, for an unprivileged reader, a group column naming a private
+// attribute or an expression reading one. An expression is checked with the authorization
+// walker, as a filter is, so a scoped or dynamic reference does not slip past it.
+func refusePrivateGroups(reqID uint64, groupCols []GroupCol, write func([]byte)) bool {
+	for _, g := range groupCols {
+		if g.Expr != "" {
+			if ref, dynamic := db.PrivateConstraintRef(g.Expr); ref != "" {
+				write(respErr(reqID, "cannot group by private attribute "+ref))
+				return true
+			} else if dynamic {
+				write(respErr(reqID, "cannot use a dynamic attribute reference in a group expression"))
+				return true
+			}
+			continue
+		}
+		if classad.IsPrivateAttribute(g.Attr) {
+			write(respErr(reqID, "cannot group by private attribute "+g.Attr))
+			return true
+		}
+	}
+	return false
 }
 
 // isScalarGroup reports whether a group value is one the value codec carries AS a value. A

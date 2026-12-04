@@ -212,16 +212,46 @@ type AggRow struct {
 // epoch-aligned bucket floor(number(Attr)/BucketWidth)*BucketWidth, and a row whose
 // Attr is not a finite number drops out of the result. This is the shared shape a
 // bucketed aggregate and a bucketed materialized view can both group by.
+//
+// Expr, when set, groups by the value of a ClassAd expression instead of an attribute:
+// `RequestMemory + 1`, `Owner == "alice"`. It is evaluated per row over the attributes it
+// reads, with the same grouping (and, with a width, the same bucketing) an attribute's value
+// gets, and Attr is not read. Only a table's reference scan evaluates it: every columnar and
+// index strategy declines such a request, as do the paths that take a GroupCol without
+// scanning a table (views, top-k rows, joins).
 type GroupCol struct {
 	Attr        string
 	BucketWidth int64
+	Expr        string
+}
+
+// hasGroupExpr reports whether any group column groups by an expression.
+func hasGroupExpr(groupCols []GroupCol) bool {
+	for _, g := range groupCols {
+		if g.Expr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseGroupExpr is the error for a GroupCol.Expr reaching a path that groups by attribute
+// only. Refused rather than ignored, because ignoring it would group by Attr.
+func refuseGroupExpr(where string, groupCols []GroupCol) error {
+	for _, g := range groupCols {
+		if g.Expr != "" {
+			return fmt.Errorf("classad-db: %s cannot group by an expression (%s)", where, g.Expr)
+		}
+	}
+	return nil
 }
 
 // AggProjection builds the deduplicated list of attributes the aggregation reads
 // (group columns then non-"*" aggregate arguments) and the index of each group
 // column / aggregate argument within that list. An aggregate whose argument is
-// "*" (COUNT(*)) gets index -1. A caller projects a scan to attrs and feeds the
-// resulting value rows, groupCol, and aggCol to AggregateValues.
+// "*" (COUNT(*)) gets index -1, and so does a group column with an Expr, whose
+// projection is the attributes the expression reads. A caller projects a scan to
+// attrs and feeds the resulting value rows, groupCol, and aggCol to AggregateValues.
 func AggProjection(groupCols []GroupCol, aggs []AggSpec) (attrs []string, groupCol, aggCol []int) {
 	idx := map[string]int{}
 	intern := func(name string) int {
@@ -235,6 +265,13 @@ func AggProjection(groupCols []GroupCol, aggs []AggSpec) (attrs []string, groupC
 	}
 	groupCol = make([]int, len(groupCols))
 	for i, g := range groupCols {
+		if g.Expr != "" {
+			groupCol[i] = -1
+			for _, ref := range filterAttrs(g.Expr) {
+				intern(ref)
+			}
+			continue
+		}
 		groupCol[i] = intern(g.Attr)
 	}
 	aggCol = make([]int, len(aggs))
@@ -273,43 +310,58 @@ func filterAttrs(filter string) []string {
 	return q.ReadAttrs()
 }
 
-// aggFilter is one compiled per-aggregate filter, bound to the projected value row: expr is
-// evaluated against a scope holding just the attributes it reads, at the positions the
-// projection put them.
-type aggFilter struct {
+// boundExpr is an expression compiled against the projected value row -- a per-aggregate
+// filter or a group expression: expr is evaluated against a scope holding just the
+// attributes it reads, at the positions the projection put them.
+type boundExpr struct {
 	expr  *classad.Expr
-	names []string // attribute names the filter reads
+	names []string // attribute names the expression reads
 	cols  []int    // their indices in the projected value row, aligned with names
+}
+
+// projectedCols maps each projected attribute, case-folded, to its index in the value row.
+func projectedCols(attrs []string) map[string]int {
+	col := make(map[string]int, len(attrs))
+	for i, a := range attrs {
+		col[strings.ToLower(a)] = i
+	}
+	return col
+}
+
+// compileBound compiles src against the projected columns. what names it in an error.
+func compileBound(col map[string]int, what, src string) (*boundExpr, error) {
+	q, err := vm.Parse(src)
+	if err != nil {
+		return nil, fmt.Errorf("%s %q: %w", what, src, err)
+	}
+	ex, err := classad.ParseExpr(src)
+	if err != nil {
+		return nil, fmt.Errorf("%s %q: %w", what, src, err)
+	}
+	f := &boundExpr{expr: ex}
+	for _, ref := range q.ReadAttrs() {
+		if c, ok := col[strings.ToLower(ref)]; ok {
+			f.names = append(f.names, ref)
+			f.cols = append(f.cols, c)
+		}
+	}
+	return f, nil
 }
 
 // compileFilters compiles each spec's filter against the projected attribute list. It
 // returns one entry per spec (nil where the spec is unfiltered) and whether any spec has
 // one, so the reduction can skip the whole mechanism for the common unfiltered query.
-func compileFilters(attrs []string, aggs []AggSpec) ([]*aggFilter, bool, error) {
-	out := make([]*aggFilter, len(aggs))
-	col := make(map[string]int, len(attrs))
-	for i, a := range attrs {
-		col[strings.ToLower(a)] = i
-	}
+func compileFilters(attrs []string, aggs []AggSpec) ([]*boundExpr, bool, error) {
+	out := make([]*boundExpr, len(aggs))
+	col := projectedCols(attrs)
 	hasFilter := false
 	for i, a := range aggs {
 		if a.Filter == "" {
 			continue
 		}
-		q, err := vm.Parse(a.Filter)
+		f, err := compileBound(col, "aggregate filter", a.Filter)
 		if err != nil {
-			return nil, false, fmt.Errorf("aggregate filter %q: %w", a.Filter, err)
-		}
-		ex, err := classad.ParseExpr(a.Filter)
-		if err != nil {
-			return nil, false, fmt.Errorf("aggregate filter %q: %w", a.Filter, err)
-		}
-		f := &aggFilter{expr: ex}
-		for _, ref := range q.ReadAttrs() {
-			if c, ok := col[strings.ToLower(ref)]; ok {
-				f.names = append(f.names, ref)
-				f.cols = append(f.cols, c)
-			}
+			return nil, false, err
 		}
 		out[i] = f
 		hasFilter = true
@@ -317,16 +369,47 @@ func compileFilters(attrs []string, aggs []AggSpec) ([]*aggFilter, bool, error) 
 	return out, hasFilter, nil
 }
 
+// compileGroupExprs compiles each group column's Expr against the projected attribute list,
+// one entry per column (nil for a column grouped by attribute), or nil when there are none.
+func compileGroupExprs(attrs []string, groupCols []GroupCol) ([]*boundExpr, error) {
+	if !hasGroupExpr(groupCols) {
+		return nil, nil
+	}
+	out := make([]*boundExpr, len(groupCols))
+	col := projectedCols(attrs)
+	for i, g := range groupCols {
+		if g.Expr == "" {
+			continue
+		}
+		f, err := compileBound(col, "group expression", g.Expr)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = f
+	}
+	return out, nil
+}
+
 // keeps reports whether a row passes this filter. The scope ad is reused across rows and
 // filters, so a filtered aggregate costs one rebind plus one evaluation per row rather than
 // an allocation. A filter that does not evaluate to true excludes the row, so undefined and
 // error behave as they do everywhere else in ClassAd.
-func (f *aggFilter) keeps(scope *classad.ClassAd, vals []classad.Value) bool {
+func (f *boundExpr) keeps(scope *classad.ClassAd, vals []classad.Value) bool {
 	for k, c := range f.cols {
 		bindValue(scope, f.names[k], vals[c])
 	}
 	b, err := f.expr.Eval(scope).BoolValue()
 	return err == nil && b
+}
+
+// value evaluates a group expression over one row. Unlike a filter it binds every kind of
+// value faithfully: a list or nested ad bound as undefined would put the row in the wrong
+// group, where a filter only leaves it out.
+func (f *boundExpr) value(scope *classad.ClassAd, vals []classad.Value) classad.Value {
+	for k, c := range f.cols {
+		scope.InsertValue(f.names[k], vals[c])
+	}
+	return f.expr.Eval(scope)
 }
 
 // bindValue binds one projected value into the reused filter scope. Every attribute the
@@ -438,6 +521,16 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 	if anyFilter {
 		scope = classad.New()
 	}
+	// A group column with an Expr is evaluated per row in a scope of its own, since it binds
+	// values differently from a filter (see boundExpr.value).
+	groupExprs, err := compileGroupExprs(attrs, groupCols)
+	if err != nil {
+		return nil, err
+	}
+	var groupScope *classad.ClassAd
+	if groupExprs != nil {
+		groupScope = classad.New()
+	}
 
 	// Hash-map aggregation: bucket by the joined group-value tuple, preserving
 	// first-seen order for stable output. scratch builds each row's key without
@@ -445,21 +538,29 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 	groups := map[string]*groupState{}
 	var order []string
 	scratch := make([]string, nGroup)
+	rowGroup := make([]classad.Value, nGroup) // this row's value of each group column
 	for vals := range seq {
 		if stop != nil && stop() {
 			break // client gone: stop the scan
 		}
+		for i := range groupCols {
+			if groupExprs != nil && groupExprs[i] != nil {
+				rowGroup[i] = groupExprs[i].value(groupScope, vals)
+			} else {
+				rowGroup[i] = vals[groupCol[i]]
+			}
+		}
 		drop := false
 		for i, g := range groupCols {
 			if g.BucketWidth > 0 {
-				kt, ok := bucketKeyText(vals[groupCol[i]], g.BucketWidth)
+				kt, ok := bucketKeyText(rowGroup[i], g.BucketWidth)
 				if !ok {
 					drop = true // non-numeric bucket attribute: row leaves the series
 					break
 				}
 				scratch[i] = kt
 			} else {
-				scratch[i] = GroupValueText(vals[groupCol[i]])
+				scratch[i] = GroupValueText(rowGroup[i])
 			}
 		}
 		if drop {
@@ -475,9 +576,9 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 				if g.BucketWidth > 0 {
 					// The row reached here, so its bucket floor exists: the text
 					// form was computed from the same value above and did not drop.
-					gvalues[i], _ = bucketKeyValue(vals[groupCol[i]], g.BucketWidth)
+					gvalues[i], _ = bucketKeyValue(rowGroup[i], g.BucketWidth)
 				} else {
-					gvalues[i] = GroupValue(vals[groupCol[i]])
+					gvalues[i] = GroupValue(rowGroup[i])
 				}
 			}
 			gs = newGroupState(append([]string(nil), scratch...), gvalues, aggs, userAggs)

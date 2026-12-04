@@ -963,6 +963,8 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateTyped:
 		sc.s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
+	case opAggregateGroupExpr:
+		sc.s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
 	case opTopKRows:
 		sc.s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
 	case opMatchTables:
@@ -985,6 +987,8 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.streamArchiveAggregateNamed(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateTyped:
 		sc.streamArchiveAggregateTyped(ctx, reqID, body, write, qlog)
+	case opArchiveAggregateGroupExpr:
+		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, write, qlog)
 	case opPrimaryKey:
 		sc.s.servePrimaryKey(reqID, body, write)
 	case opSetPrimaryKey:
