@@ -1857,6 +1857,16 @@ The threshold pass reads only column values, never a record. A heap over every
 matching row's projected values is never built. Server-side TopK in the `db` layer is
 built on this.
 
+`TopKOrderCutoff` is the threshold pass in zone order (`topk_zoneorder.go`). It visits
+the segments with no zone bound for `attr` first, then the rest best bound first: the
+largest zone max for DESC, the smallest zone min for ASC. It stops at the first segment
+whose bound cannot beat the K-th value in hand, so the newest K of a long archive read
+its newest segments. `QueryProjectZoneOrdered` is the projection walked the same way,
+for a constraint the columnar pass declines, such as string equality. It hands each row
+its position in a serial scan, and the `db` heap breaks ties on that position, so the
+rows and their order are the serial scan's. Both report the segments they never reached
+in `ScanStats.SegmentsOrderSkipped`.
+
 ### Projection checksums
 
 `ProjectionChecksum` returns a stable 64-bit digest of selected attributes per ad, the
@@ -2842,6 +2852,7 @@ func (c *Collection) NumStatsQuery(q *vm.Query, attr string) (NumStats, bool)
 func (c *Collection) GroupCountQuery(q *vm.Query, groupAttr string) ([]GroupCount, bool)
 func (c *Collection) GroupStatsQuery(q *vm.Query, groupAttr string, aggAttrs []string) ([]GroupStats, bool)
 func (c *Collection) TopKOrderThreshold(q *vm.Query, attr string, desc bool, k int, st *ScanStats) (float64, int, bool)
+func (c *Collection) TopKOrderCutoff(q *vm.Query, attr string, desc bool, k int, st *ScanStats) (float64, int, bool)
 
 // Indexes and maintenance
 func (c *Collection) Reindex()

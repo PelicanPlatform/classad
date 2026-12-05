@@ -743,8 +743,8 @@ func joinOpLeadsWithLayout(o op) bool {
 }
 
 // putScanStats appends a ScanStats trailer: counts as int32 (each well under 2^31 for any real
-// scan) -- the seven scan counts, then the four index-probe counts, then the answering tier.
-// readScanStats reverses it.
+// scan) -- the seven scan counts, then the four index-probe counts, then the answering tier, then
+// the segments an ordered top-K walk skipped. readScanStats reverses it.
 //
 // The trailer grows by APPEND ONLY, never by renumbering: it rides in its own length-delimited
 // frame, so a reader that stops early simply drops the bytes it does not know with the frame, and
@@ -758,6 +758,7 @@ func putScanStats(b []byte, s collections.ScanStats) []byte {
 		s.RecordsVisited, s.RecordsColumnDecided, s.RecordsReassembled, s.RowsMatched,
 		s.SegmentsIndexed, s.SegmentsIndexSkipped, s.SegmentsUnindexed, s.IndexCandidates,
 		int(s.Tier),
+		s.SegmentsOrderSkipped,
 	} {
 		b = putI32(b, int32(v))
 	}
@@ -787,6 +788,9 @@ func readScanStats(r *reader) collections.ScanStats {
 	}
 	if r.err == nil && len(r.b) >= 4 {
 		s.Tier = collections.AggTier(r.i32())
+	}
+	if r.err == nil && len(r.b) >= 4 {
+		s.SegmentsOrderSkipped = int(r.i32())
 	}
 	return s
 }

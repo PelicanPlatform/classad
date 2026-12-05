@@ -62,18 +62,42 @@ func (t *ArchiveTable) topKRun(constraint string, attrs []string, orderAttr stri
 // topKRunAs is topKRun for either entitlement. A redacted caller's cutoff is the redacted one, which
 // declines where the archive may hold the order attribute's sealed values in the clear (see
 // collections.Archive.TopKOrderThresholdRedacted), and its projection pass is keyless.
+//
+// The cutoff walks the segments in zone order of orderAttr and stops once no remaining segment can
+// beat the k-th value (collections.Archive.TopKOrderCutoff). Where it declines -- a constraint that
+// is not a conjunction of numeric comparisons, which a history page's string filters never are --
+// the projection itself walks in zone order and stops the same way (topKZoneOrdered), rather than
+// projecting every matching record of the archive to keep k of them.
 func (t *ArchiveTable) topKRunAs(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats, redact bool) ([][]classad.Value, error) {
 	proj, orderIdx, added := withOrderAttr(attrs, orderAttr)
-	threshold := t.a.TopKOrderThreshold
+	threshold := t.a.TopKOrderCutoff
 	project := t.a.QueryProjectStats
 	if redact {
-		threshold = t.a.TopKOrderThresholdRedacted
+		threshold = t.a.TopKOrderCutoffRedacted
 		project = t.a.QueryProjectStatsRedacted
 	}
-	c2, err := topKAugment(constraint, orderAttr, desc, k,
+	c2, served, err := topKAugment(constraint, orderAttr, desc, k,
 		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) })
 	if err != nil {
 		return nil, err
+	}
+	if !served && k > 0 && k <= topKMaxColumnar {
+		// A cutoff that declined part way counted segments it then gave up on. The stats describe
+		// the walk when it answers, and stay as they were when it cannot run.
+		var declined collections.ScanStats
+		if stats != nil {
+			declined = *stats
+			*stats = collections.ScanStats{Phases: stats.Phases}
+		}
+		walk := func(visit func(collections.ZoneBound) bool, emit func(collections.ScanPos, []classad.Value) bool) bool {
+			return t.a.QueryProjectZoneOrdered(c2, proj, orderAttr, desc, redact, stats, visit, emit)
+		}
+		if rows, ok := topKZoneOrdered(walk, orderIdx, desc, k, added); ok {
+			return rows, nil
+		}
+		if stats != nil {
+			*stats = declined
+		}
 	}
 	return topKResult(project(c2, proj, nil), orderIdx, desc, k, added), nil
 }
@@ -113,13 +137,13 @@ func (db *DB) TopKStatsRedacted(constraint string, attrs []string, orderAttr str
 // projection pass decides the rows, so it is keyless too.
 func (db *DB) topKRun(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats, redact bool) ([][]classad.Value, error) {
 	proj, orderIdx, added := withOrderAttr(attrs, orderAttr)
-	threshold := db.c.TopKOrderThreshold
+	threshold := db.c.TopKOrderCutoff
 	project := db.c.QueryProject
 	if redact {
-		threshold = db.c.TopKOrderThresholdRedacted
+		threshold = db.c.TopKOrderCutoffRedacted
 		project = db.c.QueryProjectRedacted
 	}
-	c2, err := topKAugment(constraint, orderAttr, desc, k,
+	c2, _, err := topKAugment(constraint, orderAttr, desc, k,
 		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) })
 	if err != nil {
 		return nil, err
@@ -131,23 +155,24 @@ func (db *DB) topKRun(constraint string, attrs []string, orderAttr string, desc 
 // `orderAttr {>=|<=} cutoff` appended when a columnar cutoff scan (threshold) yields a usable one
 // (available, and more than k matching rows so the cutoff is the true k-th value). Otherwise it
 // returns the original unchanged -- the plain full-scan path -- so behavior is never worse than
-// before. A blank constraint is treated as `true`.
+// before. A blank constraint is treated as `true`. served reports whether the cutoff scan ran at
+// all (whatever it found); when it did not, the caller may serve the query another way.
 //
 // The cutoff is appended to the compiled query (vm.Query.And) rather than to the text, so a
 // CurrentTime in the constraint means the same instant in both passes. Recompiling the text would
 // pin a later time, and a record that left the window in between would leave fewer than k rows
 // above a cutoff computed with it.
-func topKAugment(constraint, orderAttr string, desc bool, k int, threshold func(*vm.Query) (float64, int, bool)) (*vm.Query, error) {
+func topKAugment(constraint, orderAttr string, desc bool, k int, threshold func(*vm.Query) (float64, int, bool)) (q *vm.Query, served bool, err error) {
 	base := constraint
 	if strings.TrimSpace(base) == "" {
 		base = "true"
 	}
-	q, err := vm.Parse(base)
+	q, err = vm.Parse(base)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if k <= 0 || k > topKMaxColumnar {
-		return q, nil
+		return q, false, nil
 	}
 	// A constraint that filters nothing is asked as no constraint at all. The cutoff scan serves a
 	// conjunction of numeric comparisons, and a bare `true` is not one -- it has no comparison to be
@@ -158,7 +183,7 @@ func topKAugment(constraint, orderAttr string, desc bool, k int, threshold func(
 	}
 	cut, seen, ok := threshold(tq)
 	if !ok || seen <= k {
-		return q, nil // columnar cutoff unavailable, or <=k rows: nothing to narrow
+		return q, ok, nil // columnar cutoff unavailable, or <=k rows: nothing to narrow
 	}
 	op := ">="
 	if !desc {
@@ -166,9 +191,9 @@ func topKAugment(constraint, orderAttr string, desc bool, k int, threshold func(
 	}
 	bound, err := parser.ParseExpr(orderAttr + " " + op + " " + fmtNum(cut))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return q.And(bound), nil
+	return q.And(bound), true, nil
 }
 
 func fmtNum(v float64) string {
@@ -193,32 +218,104 @@ func withOrderAttr(attrs []string, orderAttr string) (proj []string, orderIdx in
 // topKResult drains seq into a bounded top-K by column orderIdx and returns the rows in sorted
 // order (best first: largest for desc, smallest for asc), trimming the appended order column when
 // trimOrder is set.
+//
+// Rows with equal order values keep the order seq yields them in, and where they tie for the k-th
+// place the first ones yielded are kept -- what a client that stable-sorts the match set and takes
+// the first k returns. Ties are thereby decided by the scan order alone, never by the heap's shape:
+// the columnar cutoff's projection (which never sees the rows below the cutoff), the full
+// projection and the zone-ordered walk (topKZoneOrdered) all return the same rows in the same order.
 func topKResult(seq iter.Seq[[]classad.Value], orderIdx int, desc bool, k int, trimOrder bool) [][]classad.Value {
 	if k <= 0 {
 		return nil
 	}
 	h := &valHeap{desc: desc}
+	var n int64
 	for row := range seq {
-		v, err := row[orderIdx].NumberValue()
-		if err != nil {
-			continue // order value is not a number: nothing to order it by
-		}
-		if h.Len() >= k && !h.better(v, h.rows[0].v) {
-			continue // cannot beat the worst of the kept best; skip before copying
-		}
-		// QueryProject reuses the yielded slice across iterations, so snapshot it before
-		// retaining. classad.Value is self-contained (scalar/string payloads), so a shallow
-		// copy of the slice is a full copy of the row.
-		kept := krow{v, append([]classad.Value(nil), row...)}
-		if h.Len() < k {
-			heap.Push(h, kept)
-		} else {
-			h.rows[0] = kept
-			heap.Fix(h, 0)
-		}
+		// Each row comes after every row before it, which is the position the tie order is by.
+		h.offer(row, orderIdx, collections.ScanPos{Rec: n}, k)
+		n++
 	}
-	// The heap's root is the worst of the kept set, so Pop yields worst-first; fill the result
-	// back-to-front to get best-first (the ORDER BY order).
+	return h.drain(trimOrder)
+}
+
+// topKZoneOrdered is topKResult over a projection that visits the segments in zone order (walk, a
+// collections QueryProjectZoneOrdered bound to its query): each row carries its position in a
+// serial scan, so the rows kept, and their order, are topKResult's over that serial scan. Before a
+// segment it asks whether the segment can hold a row that beats the worst of the k in hand -- a
+// better value, or the same value at an earlier position -- and ends the walk at the first that
+// cannot: the walk hands segments over best bound first, so no later one can either.
+//
+// ok=false when the walk cannot run (see QueryProjectZoneOrdered); the caller projects serially.
+func topKZoneOrdered(walk func(visit func(collections.ZoneBound) bool, emit func(collections.ScanPos, []classad.Value) bool) bool,
+	orderIdx int, desc bool, k int, trimOrder bool) ([][]classad.Value, bool) {
+	if k <= 0 {
+		return nil, false
+	}
+	h := &valHeap{desc: desc}
+	visit := func(b collections.ZoneBound) bool {
+		if h.Len() < k {
+			return true
+		}
+		root := h.rows[0]
+		return h.better(b.Bound, root.v) || (b.Bound == root.v && b.First.Before(root.pos))
+	}
+	emit := func(pos collections.ScanPos, row []classad.Value) bool {
+		h.offer(row, orderIdx, pos, k)
+		return true
+	}
+	if !walk(visit, emit) {
+		return nil, false
+	}
+	return h.drain(trimOrder), true
+}
+
+type krow struct {
+	v   float64
+	pos collections.ScanPos
+	row []classad.Value
+}
+
+// valHeap keeps the current best k rows with its ROOT being the worst of them, so a new row is
+// compared against the root and, if better, replaces it. Rows are ordered by value -- larger is
+// better for desc, smaller for asc -- and then by position, earlier being better.
+type valHeap struct {
+	rows []krow
+	desc bool
+}
+
+// worse reports whether a ranks below b.
+func (h *valHeap) worse(a, b krow) bool {
+	if a.v != b.v {
+		return h.better(b.v, a.v)
+	}
+	return b.pos.Before(a.pos)
+}
+
+// offer considers row (whose order value is row[orderIdx]) at position pos for the best k.
+func (h *valHeap) offer(row []classad.Value, orderIdx int, pos collections.ScanPos, k int) {
+	v, err := row[orderIdx].NumberValue()
+	if err != nil || v != v {
+		return // not a number, or NaN: nothing to order it by
+	}
+	if h.Len() >= k && !h.worse(h.rows[0], krow{v: v, pos: pos}) {
+		return // cannot beat the worst of the kept best; skip before copying
+	}
+	// QueryProject reuses the yielded slice across iterations, so snapshot it before
+	// retaining. classad.Value is self-contained (scalar/string payloads), so a shallow
+	// copy of the slice is a full copy of the row.
+	kept := krow{v, pos, append([]classad.Value(nil), row...)}
+	if h.Len() < k {
+		heap.Push(h, kept)
+	} else {
+		h.rows[0] = kept
+		heap.Fix(h, 0)
+	}
+}
+
+// drain empties the heap into the ORDER BY order, best first, trimming the appended order column
+// when trimOrder is set. The root is the worst of the kept set, so Pop yields worst-first; the
+// result is filled back-to-front.
+func (h *valHeap) drain(trimOrder bool) [][]classad.Value {
 	out := make([][]classad.Value, h.Len())
 	for i := len(out) - 1; i >= 0; i-- {
 		row := heap.Pop(h).(krow).row //nolint:errcheck // container/heap hands back what Push gave it
@@ -230,29 +327,11 @@ func topKResult(seq iter.Seq[[]classad.Value], orderIdx int, desc bool, k int, t
 	return out
 }
 
-type krow struct {
-	v   float64
-	row []classad.Value
-}
-
-// valHeap keeps the current best k rows with its ROOT being the worst of them, so a new row is
-// compared against the root and, if better, replaces it. For desc (want the largest k) that is a
-// min-heap; for asc (smallest k) a max-heap.
-type valHeap struct {
-	rows []krow
-	desc bool
-}
-
-func (h *valHeap) Len() int { return len(h.rows) }
-func (h *valHeap) Less(i, j int) bool {
-	if h.desc {
-		return h.rows[i].v < h.rows[j].v // min at root
-	}
-	return h.rows[i].v > h.rows[j].v // max at root
-}
-func (h *valHeap) Swap(i, j int) { h.rows[i], h.rows[j] = h.rows[j], h.rows[i] }
-func (h *valHeap) Push(x any)    { h.rows = append(h.rows, x.(krow)) } //nolint:errcheck // only this file pushes, and only krow
-func (h *valHeap) Pop() any      { n := len(h.rows); x := h.rows[n-1]; h.rows = h.rows[:n-1]; return x }
+func (h *valHeap) Len() int           { return len(h.rows) }
+func (h *valHeap) Less(i, j int) bool { return h.worse(h.rows[i], h.rows[j]) } // worst at root
+func (h *valHeap) Swap(i, j int)      { h.rows[i], h.rows[j] = h.rows[j], h.rows[i] }
+func (h *valHeap) Push(x any)         { h.rows = append(h.rows, x.(krow)) } //nolint:errcheck // only this file pushes, and only krow
+func (h *valHeap) Pop() any           { n := len(h.rows); x := h.rows[n-1]; h.rows = h.rows[:n-1]; return x }
 func (h *valHeap) better(v, worst float64) bool {
 	if h.desc {
 		return v > worst

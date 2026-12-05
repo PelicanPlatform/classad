@@ -26,10 +26,13 @@ type topKKeep struct {
 	vals []float64
 	k    int
 	desc bool
-	seen int // numeric order values offered (== matching rows with a numeric order attr)
+	seen int // numeric order values offered (== matching rows with a numeric order attr, NaN aside)
 }
 
 func (t *topKKeep) offer(v float64) {
+	if v != v {
+		return // NaN: no comparison orders it, so it has no place among the best k (nor in seen)
+	}
 	t.seen++
 	if len(t.vals) < t.k {
 		t.vals = append(t.vals, v)
@@ -75,6 +78,28 @@ func (c *Collection) TopKOrderThresholdRedacted(q *vm.Query, orderAttr string, d
 	return c.TopKOrderThreshold(q, orderAttr, desc, k, stats)
 }
 
+// TopKOrderCutoffRedacted is TopKOrderCutoff with TopKOrderThresholdRedacted's entitlement.
+func (c *Collection) TopKOrderCutoffRedacted(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats) (threshold float64, seen int, ok bool) {
+	q = c.keylessQuery(q)
+	if c.keylessHides(orderAttr) || c.keylessComputedHides(q, orderAttr) {
+		return 0, 0, false
+	}
+	return c.TopKOrderCutoff(q, orderAttr, desc, k, stats)
+}
+
+// TopKOrderCutoff is TopKOrderThreshold for a caller that needs the cutoff and not the count: it
+// visits the sealed segments in zone order of orderAttr (see topk_zoneorder.go) and stops once no
+// remaining segment's zone bound can beat the k-th value in hand, so the newest k of a long archive
+// read the newest few segments rather than all of them.
+//
+// threshold is TopKOrderThreshold's whenever ok. seen is exact when it is k or less -- the walk stops
+// early only once more than k values are in hand -- and a lower bound otherwise, which is all
+// "seen > k" (the keep filled, so threshold is the k-th value) needs. ok may be true where
+// TopKOrderThreshold's is false: a segment the walk never reaches cannot make it decline.
+func (c *Collection) TopKOrderCutoff(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats) (threshold float64, seen int, ok bool) {
+	return c.topKOrderThreshold(q, orderAttr, desc, k, stats, true)
+}
+
 // TopKOrderThreshold computes the cutoff order value for ORDER BY orderAttr {DESC|ASC} LIMIT k over
 // the records matching q: the k-th largest (desc) or k-th smallest (asc). It returns
 // (threshold, seen, ok): seen is the number of matching records with a numeric order value, and ok
@@ -88,6 +113,12 @@ func (c *Collection) TopKOrderThresholdRedacted(q *vm.Query, orderAttr string, d
 // from columns vs reassembled by the active-segment fallback, and how many matched -- the same
 // ScanStats a projected scan reports, so the top-K path is no longer invisible to the diagnostic.
 func (c *Collection) TopKOrderThreshold(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats) (threshold float64, seen int, ok bool) {
+	return c.topKOrderThreshold(q, orderAttr, desc, k, stats, false)
+}
+
+// topKOrderThreshold serves TopKOrderThreshold (ordered=false: every segment, in scan order) and
+// TopKOrderCutoff (ordered: zone order, stopping early).
+func (c *Collection) topKOrderThreshold(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats, ordered bool) (threshold float64, seen int, ok bool) {
 	if k <= 0 {
 		return 0, 0, false
 	}
@@ -142,110 +173,135 @@ func (c *Collection) TopKOrderThreshold(q *vm.Query, orderAttr string, desc bool
 	var sc predScratch
 	ct := predsNeedCT(preds)
 	zp := predZoneProbes(preds)
-	for _, sh := range c.shards {
+	// Every shard's windows, in scan order or, for the ordered walk, in zone order.
+	var zw []zoneWin
+	var pins [][]segWindow
+	defer func() {
+		for _, p := range pins {
+			releaseWindows(p)
+		}
+	}()
+	for si, sh := range c.shards {
 		s0, wins := sh.snapshot()
-		pruned := 0
-		for _, w := range wins {
-			if ct && !w.ctFree {
-				releaseWindows(wins) // a folded predicate is exact only in a proven window
+		pins = append(pins, wins)
+		for i, w := range wins {
+			b, bounded := zoneBound(w, aggID, desc)
+			zw = append(zw, zoneWin{w: w, s0: s0, shard: si, rank: c.scanRank(si, i, len(wins)), bounded: bounded && ordered, bound: b})
+		}
+	}
+	if ordered {
+		sortZoneWins(zw, desc)
+	}
+	// stopAt reports whether the ordered walk ends before window i: more than k values are in hand
+	// (so the keep is full and seen > k holds whatever the rest hold) and the window's bound cannot
+	// beat the k-th of them -- nor can any later window's, which is no better.
+	stopAt := func(i int) bool {
+		if !zw[i].bounded || tk.seen <= k {
+			return false
+		}
+		th, _ := tk.threshold()
+		return !zoneMayBeat(zw[i].bound, th, desc)
+	}
+	pruned, skipped := 0, 0
+	for i := range zw {
+		if stopAt(i) || (topKCutoffStopEarly && i+1 < len(zw) && stopAt(i+1)) {
+			skipped = len(zw) - i
+			break
+		}
+		w, s0 := zw[i].w, zw[i].s0
+		if ct && !w.ctFree {
+			return 0, 0, false // a folded predicate is exact only in a proven window
+		}
+		// No record here can match, so none offers an order value; see schemaScanCountMulti.
+		if c.segZoneExcludes(w, zp, ct) {
+			pruned++
+			continue
+		}
+		cs := w.seg.colblk.Load()
+		aggIdx, allIdxs, rok := resolveStatsFields(cs, aggID, preds)
+		if !rok {
+			if !c.bruteTopK(w, s0, aggLookup, otherPreds, lookups, selfOK, tk, stats) {
 				return 0, 0, false
 			}
-			// No record here can match, so none offers an order value; see schemaScanCountMulti.
-			if c.segZoneExcludes(w, zp, ct) {
-				pruned++
+			continue
+		}
+		otherIdxs := make([]int, 0, len(otherPreds))
+		for i, p := range preds {
+			if p.fieldID != aggID {
+				otherIdxs = append(otherIdxs, allIdxs[i])
+			}
+		}
+		base := 0
+		for _, blk := range cs.blocks {
+			if !blockMayMatch(blk, allIdxs, preds) {
+				base += blk.n
 				continue
 			}
-			cs := w.seg.colblk.Load()
-			aggIdx, allIdxs, rok := resolveStatsFields(cs, aggID, preds)
-			if !rok {
-				if !c.bruteTopK(w, s0, aggLookup, otherPreds, lookups, selfOK, tk, stats) {
-					releaseWindows(wins)
+			// A column that will not read (an unreadable cold stream): this block's records are
+			// read from the arena instead of left out of the cutoff, and counted as reassembled.
+			col, colOK := newNumCol(blk, aggIdx, aggID, st.cache)
+			if !colOK || !blk.numColsReadable(otherIdxs, st.cache) {
+				if !c.topKBlockRows(w, s0, cs, base, blk.n, aggLookup, otherPreds, lookups, selfOK, tk, stats) {
 					return 0, 0, false
 				}
+				base += blk.n
 				continue
 			}
-			otherIdxs := make([]int, 0, len(otherPreds))
-			for i, p := range preds {
-				if p.fieldID != aggID {
-					otherIdxs = append(otherIdxs, allIdxs[i])
-				}
-			}
-			base := 0
-			for _, blk := range cs.blocks {
-				if !blockMayMatch(blk, allIdxs, preds) {
-					base += blk.n
-					continue
-				}
-				// A column that will not read (an unreadable cold stream): this block's records are
-				// read from the arena instead of left out of the cutoff, and counted as reassembled.
-				col, colOK := newNumCol(blk, aggIdx, aggID, st.cache)
-				if !colOK || !blk.numColsReadable(otherIdxs, st.cache) {
-					if !c.topKBlockRows(w, s0, cs, base, blk.n, aggLookup, otherPreds, lookups, selfOK, tk, stats) {
-						releaseWindows(wins)
-						return 0, 0, false
-					}
-					base += blk.n
-					continue
-				}
-				if len(otherPreds) == 0 {
-					for j := 0; j < blk.n; j++ {
-						gk := base + j
-						if gk >= cs.offsLen() {
-							break
-						}
-						o := cs.offAt(gk)
-						if !w.visible(o, s0) {
-							continue
-						}
-						stats.visit()
-						stats.columnDecided() // the filter is answered from the columns
-						nv, cell := col.cell(j, st.cache)
-						if cell == cellExpr {
-							releaseWindows(wins)
-							return 0, 0, false
-						}
-						if cell == cellNumber && selfOK(nv.f) {
-							tk.offer(nv.f)
-							stats.matched()
-						}
-					}
-					base += blk.n
-					continue
-				}
-				sc.prepare(blk.n)
-				cand.setVisible(cs, w, s0, base, blk.n)
-				for i := range otherPreds {
-					if cand.live == 0 {
+			if len(otherPreds) == 0 {
+				for j := 0; j < blk.n; j++ {
+					gk := base + j
+					if gk >= cs.offsLen() {
 						break
 					}
-					if !narrowByField(blk, otherIdxs[i], otherPreds[i], st.cache, &cand, &sc) {
-						releaseWindows(wins)
+					o := cs.offAt(gk)
+					if !w.visible(o, s0) {
+						continue
+					}
+					stats.visit()
+					stats.columnDecided() // the filter is answered from the columns
+					nv, cell := col.cell(j, st.cache)
+					if cell == cellExpr {
 						return 0, 0, false
 					}
-				}
-				for wi, word := range cand.w {
-					for word != 0 {
-						j := wi*64 + bits.TrailingZeros64(word)
-						word &= word - 1
-						stats.visit()
-						stats.columnDecided()
-						nv, cell := col.cell(j, st.cache)
-						if cell == cellExpr {
-							releaseWindows(wins)
-							return 0, 0, false
-						}
-						if cell == cellNumber && selfOK(nv.f) {
-							tk.offer(nv.f)
-							stats.matched()
-						}
+					if cell == cellNumber && selfOK(nv.f) {
+						tk.offer(nv.f)
+						stats.matched()
 					}
 				}
 				base += blk.n
+				continue
 			}
+			sc.prepare(blk.n)
+			cand.setVisible(cs, w, s0, base, blk.n)
+			for i := range otherPreds {
+				if cand.live == 0 {
+					break
+				}
+				if !narrowByField(blk, otherIdxs[i], otherPreds[i], st.cache, &cand, &sc) {
+					return 0, 0, false
+				}
+			}
+			for wi, word := range cand.w {
+				for word != 0 {
+					j := wi*64 + bits.TrailingZeros64(word)
+					word &= word - 1
+					stats.visit()
+					stats.columnDecided()
+					nv, cell := col.cell(j, st.cache)
+					if cell == cellExpr {
+						return 0, 0, false
+					}
+					if cell == cellNumber && selfOK(nv.f) {
+						tk.offer(nv.f)
+						stats.matched()
+					}
+				}
+			}
+			base += blk.n
 		}
-		stats.segments(len(wins), pruned)
-		releaseWindows(wins)
 	}
+	stats.segments(len(zw)-skipped, pruned)
+	stats.orderSkipped(skipped)
 	th, _ := tk.threshold()
 	return th, tk.seen, true
 }
