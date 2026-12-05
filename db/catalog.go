@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/collections"
@@ -198,9 +200,12 @@ func (o catalogOpen) close() {
 // CPU quota) one long CPU-bound open would otherwise leave no slot for the others, which are mostly waiting
 // on I/O.
 //
+// Once one open fails the catalog is not opening, so entries not yet started are skipped. Ones already running
+// are waited for: an open takes no context to cancel it, and the handle it returns has to be closed.
+//
 // On failure it closes whatever it already opened, because those handles are not in the catalog's maps yet and
-// closeAll cannot reach them, and it returns the error from the LOWEST index so the message a caller sees does
-// not depend on which goroutine lost the race.
+// closeAll cannot reach them, and it returns the error from the LOWEST index that failed (rather than was
+// skipped), so the message a caller sees does not depend on which goroutine lost the race.
 func openConcurrently(entries []catalogOpen, onStep func(kind, name string, d time.Duration),
 	open func(e *catalogOpen) error) ([]catalogOpen, error) {
 	out := append([]catalogOpen(nil), entries...)
@@ -214,23 +219,38 @@ func openConcurrently(entries []catalogOpen, onStep func(kind, name string, d ti
 	}
 	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
+	var failed atomic.Bool
+	// Started in input order, each once a slot is free, so a failure stops the ones not yet started.
 	for i := range out {
+		sem <- struct{}{}
+		if failed.Load() {
+			// The catalog is not opening: do not start an open only to close it. Ones already
+			// running are waited for below -- an open takes no context, and its handle has to be
+			// closed.
+			<-sem
+			for j := i; j < len(out); j++ {
+				errs[j] = errOpenSkipped
+			}
+			break
+		}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			start := time.Now()
 			err := open(&out[i])
+			errs[i] = err
+			if err != nil {
+				failed.Store(true) // before the slot is released, so the next start sees it
+			}
 			if onStep != nil {
 				onStep(out[i].kind, out[i].name, time.Since(start))
 			}
-			errs[i] = err
 		}(i)
 	}
 	wg.Wait()
 	for i, err := range errs {
-		if err == nil {
+		if err == nil || errors.Is(err, errOpenSkipped) {
 			continue
 		}
 		for j := range out {
@@ -242,6 +262,9 @@ func openConcurrently(entries []catalogOpen, onStep func(kind, name string, d ti
 	}
 	return out, nil
 }
+
+// errOpenSkipped marks an entry openConcurrently did not open because another had already failed.
+var errOpenSkipped = errors.New("catalog: open skipped after another failed")
 
 // catalogOpenHook is a test seam, run at the start of each table's or archive's open in
 // OpenCatalogConfig. Production leaves it nil.

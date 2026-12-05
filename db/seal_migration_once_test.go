@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -283,5 +284,63 @@ func TestCatalogOpensArchivesWhileATableIsStillOpening(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Once one entry fails to open, the catalog does not start the ones still queued: it would only close
+// them again, after waiting out every one of them.
+func TestCatalogSkipsQueuedOpensAfterAFailure(t *testing.T) {
+	root := t.TempDir()
+	cat, err := OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const archives = 3 * catalogOpenMax
+	for i := range archives {
+		if _, err = cat.CreateArchiveTable(fmt.Sprintf("a%02d", i), ArchiveConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = cat.CreateTable("aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err = cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A dictionary file that is not one: the table's open fails.
+	if err = os.MkdirAll(filepath.Join(root, "tables", "aaa", "dicts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "tables", "aaa", "dicts", "1.zst"), []byte("not a dictionary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := make(chan struct{})
+	var mu sync.Mutex
+	started := 0
+	catalogOpenHook = func(kind, _ string) {
+		if kind == "archive" {
+			mu.Lock()
+			started++
+			mu.Unlock()
+			<-failed // every archive that got a slot waits for the table to have failed
+		}
+	}
+	defer func() { catalogOpenHook = nil }()
+	_, err = OpenCatalogConfig(CatalogConfig{Dir: root, OnOpenStep: func(kind, name string, _ time.Duration) {
+		if kind == "table" && name == "aaa" {
+			close(failed)
+		}
+	}})
+	if err == nil || !strings.Contains(err.Error(), `"aaa"`) {
+		t.Fatalf("open error %v, want the table aaa's", err)
+	}
+	if errors.Is(err, errOpenSkipped) {
+		t.Errorf("the error reported is a skipped entry's: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if started >= archives {
+		t.Errorf("all %d archives were opened after the table failed; the queued ones should be skipped", archives)
 	}
 }
