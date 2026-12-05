@@ -280,6 +280,11 @@ type TracedQuery struct {
 	Scan       collections.ScanStats
 	Columns    collections.ColumnScanStats
 
+	// OrderAttr and Desc are a top-K's ORDER BY (see QueryLog.OrderAttr): an attribute name,
+	// never a value.
+	OrderAttr string
+	Desc      bool
+
 	// Phases is where Duration went, phase by phase (see collections.QueryPhases): measured
 	// for traced requests only, on the ops that thread it through the store, and zero on the
 	// rest. Its Start is when the handler began, the zero Duration is measured from. Scan and
@@ -382,7 +387,8 @@ func (rt *requestTrace) logQuery(q QueryLog) {
 	rt.res.HasQuery = true
 	rt.res.Query = TracedQuery{
 		Op: q.Op, Table: q.Table, Limit: q.Limit, Rows: q.Rows, Projection: q.Projection,
-		Duration: q.Duration, Scan: q.Scan, Columns: q.Columns, Phases: q.Phases,
+		Duration: q.Duration, OrderAttr: q.OrderAttr, Desc: q.Desc, Scan: q.Scan, Columns: q.Columns,
+		Phases: q.Phases,
 	}
 	rt.mu.Unlock()
 	if rt.qlog != nil {

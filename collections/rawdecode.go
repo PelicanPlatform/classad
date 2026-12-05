@@ -41,25 +41,38 @@ func (c *Collection) QueryRawRedacted(q *vm.Query) iter.Seq[RawAd] {
 }
 
 func (c *Collection) queryRaw(q *vm.Query, redact bool) iter.Seq[RawAd] {
+	return c.QueryRawStats(q, redact, nil)
+}
+
+// QueryRawStats is QueryRaw (redact: QueryRawRedacted) that also fills stats (may be nil) with
+// the scan's work breakdown and, when stats.Phases is set, its phase timings. Iterate the
+// returned sequence before reading stats.
+func (c *Collection) QueryRawStats(q *vm.Query, redact bool, stats *ScanStats) iter.Seq[RawAd] {
 	return func(yield func(RawAd) bool) {
-		c.scanQuery(c.newQueryPlan(q, nil, nil, redact), c.yieldRaw(yield, redact))
+		c.scanQuery(c.newQueryPlan(q, nil, stats, redact), c.yieldRaw(yield, redact))
 	}
 }
 
 // ScanRaw is Scan, yielding every ad as RawAd (AST-free).
 func (c *Collection) ScanRaw() iter.Seq[RawAd] {
-	return c.scanRaw(false)
+	return c.scanRaw(false, nil)
 }
 
 // ScanRawRedacted is ScanRaw with private attributes stripped (see
 // QueryRawRedacted).
 func (c *Collection) ScanRawRedacted() iter.Seq[RawAd] {
-	return c.scanRaw(true)
+	return c.scanRaw(true, nil)
 }
 
-func (c *Collection) scanRaw(redact bool) iter.Seq[RawAd] {
+// ScanRawStats is ScanRaw (redact: ScanRawRedacted) that also fills stats (may be nil) with the
+// scan's work breakdown and, when stats.Phases is set, its phase timings.
+func (c *Collection) ScanRawStats(redact bool, stats *ScanStats) iter.Seq[RawAd] {
+	return c.scanRaw(redact, stats)
+}
+
+func (c *Collection) scanRaw(redact bool, stats *ScanStats) iter.Seq[RawAd] {
 	return func(yield func(RawAd) bool) {
-		q := queryPlan{sealed: sealedUseFor(redact)}
+		q := queryPlan{sealed: sealedUseFor(redact), stats: stats}
 		emit := c.yieldRaw(yield, redact)
 		for _, sh := range c.shards {
 			if !c.scanShard(sh, q, emit) {

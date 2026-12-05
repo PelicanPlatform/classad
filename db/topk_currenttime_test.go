@@ -33,7 +33,7 @@ func TestTopKCurrentTimeOneInstant(t *testing.T) {
 	hist.BuildAndEnableSchemaScan(4096, 8)
 	const k = 3
 	served := false
-	q, _, err := topKAugment(`CompletionDate > CurrentTime - 100`, "CompletionDate", false, k,
+	q, _, err := topKAugment(`CompletionDate > CurrentTime - 100`, "CompletionDate", false, k, nil,
 		func(q *vm.Query) (float64, int, bool) {
 			th, seen, ok := hist.a.TopKOrderThreshold(q, "CompletionDate", false, k, nil)
 			served = ok

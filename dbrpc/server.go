@@ -333,6 +333,11 @@ type QueryLog struct {
 	Rows       int           // rows streamed back
 	Duration   time.Duration // wall-clock time to run + stream the query
 
+	// OrderAttr and Desc are a top-K's ORDER BY: the attribute the rows were ranked by (Limit
+	// is its k), and whether the largest came first. Empty for every other op.
+	OrderAttr string
+	Desc      bool
+
 	// Projection is how many attributes the client asked the server to return; 0 means
 	// it asked for no projection at all, so every attribute of every matched ad crossed
 	// the wire. That is the chatty pattern this log exists to make visible, and without

@@ -180,16 +180,21 @@ func (s *Server) streamQueryRaw(ctx context.Context, reqID uint64, r *reader, in
 	limit := int(r.i32())
 	constraint := r.str()
 	n := 0
+	// A traced request's scan counts and phases; nil, and the scan unmeasured, otherwise.
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
+	stats := tracedScan(false, ph)
 	if qlog != nil {
 		defer func() {
-			qlog(QueryLog{Op: "QueryRaw", Table: table, Constraint: constraint, Limit: limit, Rows: n, Duration: time.Since(start)})
+			qlog(QueryLog{Op: "QueryRaw", Table: table, Constraint: constraint, Limit: limit, Rows: n,
+				Duration: time.Since(start), Scan: logScan(stats), Phases: logPhases(ph)})
 		}()
 	}
 	if r.err != nil {
 		write(respBad(reqID))
 		return
 	}
-	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
 	// opQueryRaw reads whole ads; a sealed view's other half is reachable here only as
@@ -207,13 +212,7 @@ func (s *Server) streamQueryRaw(ctx context.Context, reqID uint64, r *reader, in
 	// Redaction is pushed into the collection's decode walk: an unprivileged
 	// stream never renders a private value, and no per-attribute name
 	// re-classification happens here.
-	var seq iter.Seq[collections.RawAd]
-	var err error
-	if includePrivate {
-		seq, err = d.QueryRaw(constraint)
-	} else {
-		seq, err = d.QueryRawRedacted(constraint)
-	}
+	seq, err := d.QueryRawStats(constraint, !includePrivate, stats)
 	if err != nil {
 		write(respErr(reqID, err.Error()))
 		return

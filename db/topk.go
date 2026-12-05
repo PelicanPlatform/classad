@@ -38,6 +38,19 @@ func (t *ArchiveTable) TopKStats(constraint string, attrs []string, orderAttr st
 	return rows, stats, err
 }
 
+// TopKWithStats is TopKStats filling the caller's stats (may be nil) rather than returning a fresh
+// one, so a caller can hand in a phase sink (stats.Phases). With one, each pass the top-K runs is
+// recorded as a collections.Step -- the cutoff scan, the zone-ordered walk or the full projection
+// -- with the phases inside it; the counts in stats are TopKStats'.
+func (t *ArchiveTable) TopKWithStats(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
+	return t.topKRunAs(constraint, attrs, orderAttr, desc, k, stats, false)
+}
+
+// TopKWithStatsRedacted is TopKWithStats with TopKRedacted's entitlement.
+func (t *ArchiveTable) TopKWithStatsRedacted(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
+	return t.topKRunAs(constraint, attrs, orderAttr, desc, k, stats, true)
+}
+
 // TopKRedacted is TopK for a caller NOT entitled to sealed values, as DB.TopKRedacted is for a mutable
 // table: the constraint is matched, the rows ordered and the projection read with no key.
 func (t *ArchiveTable) TopKRedacted(constraint string, attrs []string, orderAttr string, desc bool, k int) ([][]classad.Value, error) {
@@ -76,8 +89,8 @@ func (t *ArchiveTable) topKRunAs(constraint string, attrs []string, orderAttr st
 		threshold = t.a.TopKOrderCutoffRedacted
 		project = t.a.QueryProjectStatsRedacted
 	}
-	c2, served, err := topKAugment(constraint, orderAttr, desc, k,
-		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) })
+	c2, served, err := topKAugment(constraint, orderAttr, desc, k, stats, timedCutoff(stats, k,
+		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) }))
 	if err != nil {
 		return nil, err
 	}
@@ -92,14 +105,19 @@ func (t *ArchiveTable) topKRunAs(constraint string, attrs []string, orderAttr st
 		walk := func(visit func(collections.ZoneBound) bool, emit func(collections.ScanPos, []classad.Value) bool) bool {
 			return t.a.QueryProjectZoneOrdered(c2, proj, orderAttr, desc, redact, stats, visit, emit)
 		}
-		if rows, ok := topKZoneOrdered(walk, orderIdx, desc, k, added); ok {
+		sm := beginStep(stats)
+		rows, ok := topKZoneOrdered(walk, orderIdx, desc, k, added)
+		endStep(stats, sm, collections.StepTopKZoneWalk, declinedUnless(ok), len(rows))
+		if ok {
 			return rows, nil
 		}
 		if stats != nil {
 			*stats = declined
 		}
 	}
-	return topKResult(project(c2, proj, nil), orderIdx, desc, k, added), nil
+	return projectStep(stats, func(ps *collections.ScanStats) [][]classad.Value {
+		return topKResult(project(c2, proj, ps), orderIdx, desc, k, added)
+	}), nil
 }
 
 // TopK is ArchiveTable.TopK for a mutable table.
@@ -113,6 +131,16 @@ func (db *DB) TopKStats(constraint string, attrs []string, orderAttr string, des
 	var stats collections.ScanStats
 	rows, err := db.topKRun(constraint, attrs, orderAttr, desc, k, &stats, false)
 	return rows, stats, err
+}
+
+// TopKWithStats is ArchiveTable.TopKWithStats for a mutable table.
+func (db *DB) TopKWithStats(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
+	return db.topKRun(constraint, attrs, orderAttr, desc, k, stats, false)
+}
+
+// TopKWithStatsRedacted is TopKWithStats with TopKRedacted's entitlement.
+func (db *DB) TopKWithStatsRedacted(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
+	return db.topKRun(constraint, attrs, orderAttr, desc, k, stats, true)
 }
 
 // TopKRedacted is TopK for a caller NOT entitled to sealed values: the constraint is matched, the rows
@@ -142,17 +170,69 @@ func (db *DB) topKRun(constraint string, attrs []string, orderAttr string, desc 
 	// rewritten), and an ordered early stop would trust them; range pruning already does, but TopK
 	// would then depend on them for every query.
 	threshold := db.c.TopKOrderThreshold
-	project := db.c.QueryProject
+	project := db.c.QueryProjectStats
 	if redact {
 		threshold = db.c.TopKOrderThresholdRedacted
-		project = db.c.QueryProjectRedacted
+		project = db.c.QueryProjectStatsRedacted
 	}
-	c2, _, err := topKAugment(constraint, orderAttr, desc, k,
-		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) })
+	c2, _, err := topKAugment(constraint, orderAttr, desc, k, stats, timedCutoff(stats, k,
+		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, stats) }))
 	if err != nil {
 		return nil, err
 	}
-	return topKResult(project(c2, proj), orderIdx, desc, k, added), nil
+	return projectStep(stats, func(ps *collections.ScanStats) [][]classad.Value {
+		return topKResult(project(c2, proj, ps), orderIdx, desc, k, added)
+	}), nil
+}
+
+// timedCutoff wraps a top-K's cutoff scan so it is recorded as collections.StepTopKCutoff when
+// the caller asked for phases, and its time, net of any phase recorded inside it, as
+// collections.PhaseColumnar: the scan reads only columns. Without a phase sink it is threshold
+// itself.
+func timedCutoff(stats *collections.ScanStats, k int, threshold func(*vm.Query) (float64, int, bool)) func(*vm.Query) (float64, int, bool) {
+	ph := phasesOf(stats)
+	if ph == nil {
+		return threshold
+	}
+	return func(q *vm.Query) (float64, int, bool) {
+		sm := beginStep(stats)
+		m := ph.Mark()
+		cut, seen, ok := threshold(q)
+		ph.Record(collections.PhaseColumnar, m)
+		outcome := collections.OutcomeNarrowed
+		switch {
+		case !ok:
+			outcome = collections.OutcomeDeclined
+		case seen <= k:
+			outcome = collections.OutcomeFew
+		}
+		endStep(stats, sm, collections.StepTopKCutoff, outcome, seen)
+		return cut, seen, ok
+	}
+}
+
+// projectStep runs a top-K's full projection pass, recorded as collections.StepTopKProject when
+// the caller asked for phases. The pass reports its phases and its own segment counts to the step
+// only: stats' counts describe the cutoff scan (or the zone-ordered walk), as TopKStats documents.
+// Without a phase sink the projection runs with no stats at all, as it always has.
+func projectStep(stats *collections.ScanStats, run func(*collections.ScanStats) [][]classad.Value) [][]classad.Value {
+	ph := phasesOf(stats)
+	if ph == nil {
+		return run(nil)
+	}
+	ps := &collections.ScanStats{Phases: ph}
+	sm := beginStep(ps)
+	rows := run(ps)
+	endStep(ps, sm, collections.StepTopKProject, collections.OutcomeNone, len(rows))
+	return rows
+}
+
+// declinedUnless is OutcomeDeclined for a pass that could not run, OutcomeNone for one that did.
+func declinedUnless(ok bool) collections.StepOutcome {
+	if ok {
+		return collections.OutcomeNone
+	}
+	return collections.OutcomeDeclined
 }
 
 // topKAugment returns the query the projection pass should use: the original with
@@ -166,12 +246,15 @@ func (db *DB) topKRun(constraint string, attrs []string, orderAttr string, desc 
 // CurrentTime in the constraint means the same instant in both passes. Recompiling the text would
 // pin a later time, and a record that left the window in between would leave fewer than k rows
 // above a cutoff computed with it.
-func topKAugment(constraint, orderAttr string, desc bool, k int, threshold func(*vm.Query) (float64, int, bool)) (q *vm.Query, served bool, err error) {
+//
+// The parse is timed into stats' phase sink, when it has one (stats may be nil).
+func topKAugment(constraint, orderAttr string, desc bool, k int, stats *collections.ScanStats,
+	threshold func(*vm.Query) (float64, int, bool)) (q *vm.Query, served bool, err error) {
 	base := constraint
 	if strings.TrimSpace(base) == "" {
 		base = "true"
 	}
-	q, err = vm.Parse(base)
+	q, err = parseTimed(base, stats)
 	if err != nil {
 		return nil, false, err
 	}
