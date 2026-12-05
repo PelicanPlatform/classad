@@ -50,7 +50,7 @@ import (
 //   - The codec. Records stored raw, or under the target codec, are copied with their flag; the rest are
 //     decompressed and stored again (raw where storeBody would store a remnant raw), which is where a
 //     merge across a dictionary retrain still pays per record. A raw record is stored afresh when raw
-//     remnants are off. The payload is version 4 exactly when some record of the output is raw.
+//     remnants are off. The payload is marked raw (colPayloadFlagRaw) exactly when some record of the output is raw.
 //   - Sealing. The row-form rewrite re-seals every value under the current policy as it re-encodes it,
 //     so copying is only equivalent when the sources are known to hold no clear value the policy seals:
 //     the store's seal marker certifies the current policy, or a migration in progress has verified
@@ -203,7 +203,7 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 	// Lists need no agreement. A version 3 payload carries its blocks' list columns in its body and an
 	// older one in a trailer, but either way each block says how many of its cells it moved out of its
 	// records (none, for an older payload), and a reader expands only those. The merged payload is
-	// written at the version its blocks need, and an older source's lists move into its body unmoved.
+	// written at the current version, and an older source's lists move into its body unmoved.
 	// The key space. Any interned source makes the output interned.
 	interned := false
 	for _, src := range srcs {

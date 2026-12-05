@@ -48,8 +48,8 @@ import (
 // payload BODY -- CRC-covered, required, a section that does not parse makes the payload malformed and
 // the segment damaged -- because they are then the only copy of those lists. An older build refuses a
 // version 3 payload at Open (ErrUnsupportedColumnarVersion) rather than read records holding
-// placeholders. A segment with no moved cell is written exactly as before (version 1 or 2, any list
-// columns a copy in the extension trailer), readable by older builds.
+// placeholders. Every payload is now written as version 5 (colPayloadVersionSortedMeta), which keeps the
+// version 3 body, so a build that predates version 5 refuses a segment whether or not it moved a cell.
 //
 // GOING BACK. With Options.MoveListColumns negative, a segment holding moved cells is stale
 // (payloadStale), and the routine schema review re-columnarizes it from its reassembled records with

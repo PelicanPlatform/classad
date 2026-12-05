@@ -692,7 +692,7 @@ func TestComputedLegacyRegionsStillRead(t *testing.T) {
 			trailer := appendComputedTrailer(nil, cn.seg.blocks)
 			back := &colSegment{blocks: make([]*columnarBlock, len(cn.seg.blocks))}
 			for i, b := range cn.seg.blocks {
-				back.blocks[i] = &columnarBlock{schema: b.schema, n: b.n, strDict: b.strDict}
+				back.blocks[i] = &columnarBlock{schema: b.schema, n: b.n, strDictB: b.strDictB}
 			}
 			if !readComputedTrailer(trailer, back) {
 				t.Fatal("a legacy computed trailer does not read back")

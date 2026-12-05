@@ -241,9 +241,9 @@ func takeRemDictCensus(t *testing.T, c *Collection) remDictCensus {
 			}
 			r.segs++
 			r.recs += cn.seg.offsLen()
-			// A version that carries the dictionary section: 2, or 4 (raw remnants) holding one.
+			// A payload that carries the dictionary section and holds a dictionary in it.
 			if _, v, err := splitColPayload(recPayload(seg.data, cn.rec)); err == nil &&
-				(v == colPayloadVersionRemDict || v == colPayloadVersionRaw && cn.seg.hasRemnantDict()) {
+				v >= colPayloadVersionRemDict && cn.seg.hasRemnantDict() {
 				r.v2++
 			}
 			k := 0

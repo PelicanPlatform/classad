@@ -274,15 +274,14 @@ func (k *staleCheck) payloadStale(cs *colSegment) bool {
 		return true
 	}
 	if cs.hasMovedLists() && !k.c.writeListMoves() {
-		// Lists stored only in their columns while moving is off: the way back for a rollback to a build
-		// that cannot read them. Rewriting puts every list back in its record and writes a payload such a
-		// build reads.
+		// Lists stored only in their columns while moving is off. Rewriting puts every list back in its
+		// record. It no longer makes the payload readable by a build that predates moved lists: every
+		// payload is written as colPayloadVersionSortedMeta, which such a build refuses.
 		return true
 	}
 	if cs.rawRecords && !k.c.rawRemnants() {
-		// Remnants stored raw while raw records are off: the way back for a rollback to a build that
-		// cannot read them, as for moved lists above. Rewriting compresses every remnant and writes a
-		// payload version such a build reads.
+		// Remnants stored raw while raw records are off, as for moved lists above. Rewriting compresses
+		// every remnant and clears the payload's raw flag.
 		return true
 	}
 	if cs.schemaOnly && cs.remnants == nil {

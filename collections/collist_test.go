@@ -446,13 +446,14 @@ func TestListTrailerSkipsUnknownSections(t *testing.T) {
 		t.Fatal("no segment carries lists, computed values and a remnant list")
 	}
 	nameOf := func(id uint32) (string, bool) { return f.c.intern.Name(id) }
-	// The payload without its extension trailer, then one written by hand: an unknown section first.
+	// The payload without its extension trailer, then one written by hand: an unknown section first. A
+	// version 1 payload, since only a body older than version 3 carries its lists in the trailer.
 	saved := make([][]uint32, len(cs.blocks))
 	for i, b := range cs.blocks {
 		saved[i] = b.listIDs
 		b.listIDs = nil
 	}
-	bare := marshalColPayload(cs, nameOf)
+	bare := marshalColPayloadAs(cs, nameOf, colPayloadVersion)
 	for i, b := range cs.blocks {
 		b.listIDs = saved[i]
 	}

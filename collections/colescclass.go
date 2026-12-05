@@ -60,13 +60,15 @@ func (b *columnarBlock) escapeIsMissing(idx, k int) (missing, ok bool) {
 	case escExcept:
 		return false, true
 	case escMixedCls:
-		recs, has := b.escExcRecs[idx]
+		recs, has := b.escExcRecsOf(idx)
 		if !has {
 			return false, false
 		}
-		// Ascending and rare by construction, so a binary search over a short slice beats a map.
-		i := sort.Search(len(recs), func(i int) bool { return int(recs[i]) >= k })
-		listed := i < len(recs) && int(recs[i]) == k
+		// Ascending and rare by construction, so a binary search over a short packed list beats a map.
+		n := len(recs) / 4
+		at := func(i int) int { return int(binary.LittleEndian.Uint32(recs[i*4:])) }
+		i := sort.Search(n, func(i int) bool { return at(i) >= k })
+		listed := i < n && at(i) == k
 		return !listed, true
 	}
 	return false, false

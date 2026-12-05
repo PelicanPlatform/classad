@@ -204,7 +204,8 @@ type Options struct {
 	// What an older build does with such a segment: it refuses to open the collection
 	// (ErrUnsupportedColumnarVersion) rather than misread a reference, and its fsck reports the segment's
 	// payload version as unsupported. Nothing is lost or modified, and rolling forward reads every
-	// record. A caller that must stay openable by a build that predates dictionaries sets this negative.
+	// record. Setting this negative no longer keeps a store openable by such a build: every columnarized
+	// segment is now written as payload version 5 (colPayloadVersionSortedMeta), which it refuses too.
 	// Every build from this one on reads them whatever this is set to.
 	RemnantDictionary int
 	// MoveListColumns decides whether columnarizing a segment stores a list-valued attribute's qualifying
@@ -215,11 +216,11 @@ type Options struct {
 	// which is ON; a negative value turns it off, and a positive one on.
 	//
 	// What an older build does with a segment holding a moved list: it refuses to open the collection
-	// (ErrUnsupportedColumnarVersion), and its fsck reports the segment's payload version (3) as
-	// unsupported. Nothing is lost or modified. To roll back to such a build, first run this one with the
-	// option negative: each schema review then re-columnarizes the segments holding moved lists (within
-	// ColumnarSegmentBudget) with the lists back in their records, until fsck reports no version 3
-	// payload. A segment with no qualifying list is written as before whatever this is set to.
+	// (ErrUnsupportedColumnarVersion), and its fsck reports the segment's payload version as unsupported.
+	// Nothing is lost or modified. With the option negative, each schema review re-columnarizes the
+	// segments holding moved lists (within ColumnarSegmentBudget) with the lists back in their records.
+	// That no longer makes them readable by a build that predates moved lists: every payload is now
+	// written as version 5 (colPayloadVersionSortedMeta), which such a build refuses.
 	MoveListColumns int
 	// RawRecords decides which records may be stored uncompressed: a body the codec does not make
 	// smaller, or one too short for a zstd frame ever to make smaller, is stored as is and its record
@@ -231,11 +232,12 @@ type Options struct {
 	// output -- and a negative value stores nothing raw. Every build from this one on reads raw
 	// records whatever this is set to.
 	//
-	// What an older build does. A columnarized segment holding a raw remnant writes payload version 4,
-	// which an older build refuses at Open (ErrUnsupportedColumnarVersion): nothing is lost or
-	// modified, and rolling forward reads every record. To roll back, run this build with the option
-	// negative: each schema review then re-columnarizes those segments (within ColumnarSegmentBudget)
-	// with every remnant compressed, until fsck reports no version 4 payload. A raw record OUTSIDE a
+	// What an older build does. A columnarized segment holding a raw remnant marks its payload raw, and
+	// a build that cannot read raw records refuses it at Open (ErrUnsupportedColumnarVersion): nothing
+	// is lost or modified, and rolling forward reads every record. With the option negative, each schema
+	// review re-columnarizes those segments (within ColumnarSegmentBudget) with every remnant compressed;
+	// their payloads are still version 5 (colPayloadVersionSortedMeta), which a build that predates it
+	// refuses whatever this is set to. A raw record OUTSIDE a
 	// columnarized segment, which only a positive value writes, has no such gate: an older build reads
 	// its header as a key length that does not fit and treats the record as damage, so it is skipped
 	// on reads and stops Open's walk of a segment with no recorded extent. Set it positive only on a

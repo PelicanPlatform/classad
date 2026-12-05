@@ -121,7 +121,7 @@ func TestEscapeClassCoversAllShapes(t *testing.T) {
 	}
 	// And a mixed field must carry its exceptional record list, or it cannot be disambiguated.
 	for fi := range s.fields {
-		if blk.escClassOf(fi) == escMixedCls && len(blk.escExcRecs[fi]) == 0 {
+		if blk.escClassOf(fi) == escMixedCls && len(blk.escExcMap()[fi]) == 0 {
 			t.Errorf("field %d is mixed but has no exceptional record list", fi)
 		}
 	}
@@ -154,11 +154,12 @@ func TestEscapeClassSurvivesPersistence(t *testing.T) {
 			t.Errorf("field %d: class %d after reload, was %d", i, rb.escClass[i], blk.escClass[i])
 		}
 	}
-	if len(rb.escExcRecs) != len(blk.escExcRecs) {
-		t.Fatalf("reloaded %d mixed fields, want %d", len(rb.escExcRecs), len(blk.escExcRecs))
+	rbExc, blkExc := rb.escExcMap(), blk.escExcMap()
+	if len(rbExc) != len(blkExc) {
+		t.Fatalf("reloaded %d mixed fields, want %d", len(rbExc), len(blkExc))
 	}
-	for fi, want := range blk.escExcRecs {
-		gotRecs := rb.escExcRecs[fi]
+	for fi, want := range blkExc {
+		gotRecs := rbExc[fi]
 		if len(gotRecs) != len(want) {
 			t.Fatalf("field %d: %d exceptional records after reload, want %d", fi, len(gotRecs), len(want))
 		}

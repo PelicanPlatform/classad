@@ -359,7 +359,7 @@ func takeRawCensus(t *testing.T, c *Collection) rawCensus {
 			}
 			if cn := seg.colNative.Load(); cn != nil {
 				r.colSegs++
-				if _, v, err := splitColPayload(recPayload(seg.data, cn.rec)); err == nil && v == colPayloadVersionRaw {
+				if _, v, err := splitColPayload(recPayload(seg.data, cn.rec)); err == nil && v >= colPayloadVersionRaw && cn.seg.rawRecords {
 					r.colV4++
 				}
 				if cn.seg.rawRecords != (nRaw > 0) && nRaw > 0 {
@@ -700,7 +700,7 @@ func TestRawRemnantsDefaultAndRollback(t *testing.T) {
 		if s.ColumnarUnsupported {
 			t.Fatalf("fsck: this build does not read its own payload:\n%s", rep)
 		}
-		if s.ColumnarVersion == colPayloadVersionRaw {
+		if s.ColumnarVersion >= colPayloadVersionRaw {
 			v4++
 		}
 	}
