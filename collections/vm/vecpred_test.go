@@ -78,6 +78,12 @@ func predShapes() []predShape {
 				block(let("x", "S"), t), block(let("x", `"other"`), t)).
 				Result(mustExpr(t, "x"))
 		}},
+		// `+=` under a predicate: on numbers it is `+`, stored only in the lanes that took the arm.
+		{"add-assign in an arm", func(t *testing.T, s *Script) *Script {
+			s.Let("x", mustExpr(t, "B"))
+			return s.If(mustExpr(t, "A > 4"), func(in *Script) { in.AddAssign("x", mustExpr(t, "A")) }, nil).
+				Result(mustExpr(t, "x"))
+		}},
 		// NESTED, so the inner region's masks are built from the outer's.
 		{"nested", func(t *testing.T, s *Script) *Script {
 			return s.If(mustExpr(t, "A > 4"), func(in *Script) {

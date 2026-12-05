@@ -1085,6 +1085,13 @@ func numeric(st uint8) bool { return st == VsInt || st == VsReal }
 // number-OP-number. Division, modulo, the identity operators and every mixed or exceptional element go
 // to the hook, so their semantics come from the reference rather than from this file.
 func binopVec(ev *classad.Evaluator, op string, l, r *Vec) bool {
+	// `+=` is `+` here. It differs from `+` only when its left operand is a list, and no element of
+	// a vector is one: a Vec has no state that holds a list (see callFuncVec), so a list-valued
+	// operand has already declined the batch before it could reach an operator. The per-record path
+	// makes the list decision; see addAssign.
+	if op == opAddAssign {
+		op = "+"
+	}
 	switch op {
 	case "<", "<=", ">", ">=", "==", "!=":
 		return compareVec(ev, op, l, r)

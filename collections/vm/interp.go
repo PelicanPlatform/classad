@@ -82,7 +82,12 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			n := len(stack)
 			right, left := stack[n-1], stack[n-2]
 			stack = stack[:n-1]
-			stack[n-2] = ev.ApplyBinaryOp(p.ops[in.A], left, right)
+			var work int
+			stack[n-2], work = applyBinop(ev, p.ops[in.A], left, right)
+			var ok bool
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), stack, steps, false
+			}
 			ip++
 		case OpUnop:
 			n := len(stack)

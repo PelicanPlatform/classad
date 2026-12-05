@@ -409,7 +409,8 @@ attribute's value is. Blocks are introduced by `:` and delimited by indentation,
 which has to be spaces — braces were not available, since `{...}` is already a
 list literal and `[...]` an ad literal. `elif`, `else`, `while`, `for`, `break`,
 `continue`, `pass`, `def`, `return` and the compound assignments (`+=`, `-=`,
-`*=`, `/=`, `%=`) are there; writes back to the ad are not.
+`*=`, `/=`, `%=`) are there; writes back to the ad are not. `+=` on a list
+concatenates; see "Growing a list" below.
 
 **`for NAME in SEQUENCE:`** walks a list:
 
@@ -481,12 +482,14 @@ scope, such as `eval` — run with the script's locals overlaid on the ad, so a
 bare bound name there is the local. `MY.x` is the attribute there as everywhere,
 which is how you say you meant the ad.
 
-**Script built-ins.** A script can call three functions a ClassAd expression
+**Script built-ins.** A script can call five functions a ClassAd expression
 cannot:
 
 | function | result |
 |---|---|
+| `append(list, v)` | a new list: `list`'s elements, then `v` (any value, as in a list literal) |
 | `attrs(ad)` | the names of the ad's own attributes, as strings, ordered by name compared case-insensitively |
+| `concat(a, b)` | a new list: `a`'s elements, then `b`'s |
 | `sort(list)` | the list in ascending order: all numbers (integers, reals, booleans as 0/1) by exact value, or all strings case-insensitively; stable |
 | `sqrt(x)` | `pow(x, 0.5)`, value for value |
 
@@ -497,7 +500,8 @@ numbers and strings or holding `undefined`, `error`, a list or an ad, because
 `<` orders none of those; filter first. `sqrt` inherits `pow`'s rules, so
 `sqrt(undefined)` is `error` and `sqrt(-1)` is NaN. Each is `undefined` for an
 `undefined` argument except `sqrt`, and `error` for an argument of the wrong
-type. A wrong argument count is refused when the script compiles.
+type; `concat` is `error` if either argument is, before it is `undefined` if
+either is. A wrong argument count is refused when the script compiles.
 
 They exist only in scripts: in a query constraint `sort(L)` is still an unknown
 function, which is `error`. Their names are reserved: `classad.RegisterFunction`
@@ -511,8 +515,39 @@ call to a script's own function is.
 and a call is one. `sort` and `attrs` also charge n log n for n elements, and
 `strcat` in a script charges one step per eight bytes of the string it builds,
 so a loop that sorts a large list or doubles a string runs out of budget instead
-of running for minutes. A string longer than 16 MiB stops the run the way an
-exhausted budget does.
+of running for minutes. `append`, `concat` and `+=` on a list charge the
+elements they produce. A string longer than 16 MiB, or a list longer than 2^20
+elements, stops the run the way an exhausted budget does.
+
+**Growing a list.** `list + list` is `error`, as it is in every ClassAd
+expression, and stays so in a script. Use `append` or `concat`, or `+=` on a
+local holding a list, which concatenates:
+
+```
+s = {}
+for x in MY.Sizes:
+    if x > 0:
+        s = append(s, x)
+result = sort(s)
+```
+
+In a registered function, where a list literal may read the parameters and
+locals, `s += {v}` does the same thing. In a script with an ad, `{x}` reading a
+local is refused (above), so `append` is the way to add one.
+
+So `x += e` is `x = x + e` except in one case: when `x` and `e` are both lists,
+`+=` concatenates where `+` gives `error`. For a list `x` and any other `e` the
+two agree (`undefined` for `undefined`, `error` otherwise), and for any `x` that
+is not a list `+=` is `+`.
+
+**Growing a list costs a copy every time.** `append`, `concat` and `+=` build a
+new list, so building one of n elements one at a time copies about n²/2
+elements, and is charged for them. That is fine for tens or hundreds of
+elements and wrong for a large group: an aggregate whose state collects every
+value it sees copies the whole state on every row, so a group of n rows costs
+O(n²) time and allocation, and its state stops at the 2^20-element cap. For a
+median or a percentile over a large group, use the database's built-in
+aggregate rather than a script one.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:

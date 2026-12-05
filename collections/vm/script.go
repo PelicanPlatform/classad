@@ -218,6 +218,26 @@ func (s *Script) letNow(name string, expr ast.Expr) {
 	s.c.locals = s.byName
 }
 
+// AddAssign is `name += expr`: Let(name, name + expr), except that when name holds a list the value
+// is the concatenation of it and expr (see addAssign). As with Let, the name on the right is read
+// before the statement binds it, so on a first use it is the attribute.
+func (s *Script) AddAssign(name string, expr ast.Expr) *Script {
+	return s.Let(name, augmented(name, '+', expr))
+}
+
+// augmented is the right-hand side of `name op= expr`.
+func augmented(name string, op byte, expr ast.Expr) ast.Expr {
+	o := string(op)
+	if op == '+' {
+		o = opAddAssign
+	}
+	return &ast.BinaryOp{
+		Op:    o,
+		Left:  ast.NewAttributeReference(name, ast.NoScope),
+		Right: &ast.ParenExpr{Inner: expr},
+	}
+}
+
 // If runs then when cond is true and els when it is false. Either block may be nil.
 //
 // A condition that is NEITHER true nor false -- UNDEFINED, or a type that cannot be one, such as a
@@ -423,6 +443,14 @@ func (s *Script) resultNow(expr ast.Expr) {
 // natively is delegated whole, so the tree-walker's own recursion limit governs it identically. A
 // script does not change that, because a statement's expression is still just an expression.
 func (s *Script) emitExpr(expr ast.Expr) {
+	// `+=` is compiled here rather than by the depth guard's delegation, whatever its depth: the
+	// tree-walker has no such operator. Its left operand is a bare name.
+	if b, ok := expr.(*ast.BinaryOp); ok && b.Op == opAddAssign {
+		s.c.emit(b.Left)
+		s.emitExpr(b.Right)
+		s.c.ins(OpBinop, s.c.addOp(opAddAssign))
+		return
+	}
 	if astHeight(expr) >= maxNativeDepth {
 		s.c.delegate(expr)
 		return

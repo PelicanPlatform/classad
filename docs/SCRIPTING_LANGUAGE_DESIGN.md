@@ -572,7 +572,7 @@ nothing away.
 
 ```
 <name> = <expr>              # local assignment (strict, §2.5)
-<name> += <expr>             # sugar for <name> = <name> + <expr>
+<name> += <expr>             # <name> = <name> + <expr>, except list += list concatenates (§11.2 S7)
 MY.<Attr> = <expr>           # ad write, evaluated            [scalar context only]
 MY.<Attr> = defer <expr>     # ad write, expression stored    [scalar context only]
 self[<expr>] = <expr>        # dynamic ad write               [scalar context only]
@@ -1380,6 +1380,9 @@ The specific laws, in descending order of how much I would trust them to find re
 - **Desugaring equivalence.** `elif` chains versus nested `if`; `for x in L:` versus `while` over an
   index; `a += b` versus `a = a + b`; an inlined function versus a called one. Same results, same
   faults, same fault sites. Strong because the two forms share almost no path above the IR.
+  **One documented exception:** where `a` and `b` are both lists, `a += b` is their concatenation and
+  `a = a + b` is `ERROR` (§11.2 S7). A check of this law asserts the concatenation in that case; it
+  does not skip it (`TestAddAssignDesugaringLaw`).
 - **Determinism.** In deterministic mode the same `(script, records)` yields bit-identical results
   across runs.
 - **Budget monotonicity.** A script completing under element-step budget *N* completes identically
@@ -1619,7 +1622,8 @@ is worth more on its own than it looks (§11.1, last row).
 | §6.8.12 | The *built-in half* of the regexp LICM case: a compile cache, measured at 7.2x–16.5x on the call | `classad/regexpcache.go` |
 | §5.2 | Native calls, `member`, `stringListMember` over a constant list, `ifThenElse`, and Elvis all execute in the **vector** path, where before them a function call forced the whole expression off it | `collections/vm/vecexec.go:346-372` |
 | §2.6 | In a script: `rec.Field` compiles to `OpSelect` (the evaluator's own select, `classad.Evaluator.ApplySelect`), and `strcat` to a chain of `OpStrcatStep` that keeps the short-circuit. Neither delegates, so both reach a registered function. An ordinary expression still delegates both | `collections/vm/compile.go` (`emitStrcat`, the `SelectExpr` case), `collections/vm/opcode.go` |
-| §2.6 | Script built-ins `attrs`, `sort`, `sqrt`, compiled as strict calls carrying their implementation; `sqrt` vectorizes elementwise, the two list-valued ones decline the batch | `collections/vm/scriptbuiltin.go` |
+| §2.6 | Script built-ins `attrs`, `sort`, `sqrt`, `append`, `concat`, compiled as strict calls carrying their implementation; `sqrt` vectorizes elementwise, the list-valued ones decline the batch | `collections/vm/scriptbuiltin.go` |
+| §4.3 | `+=` compiles to its own operator, `opAddAssign`: `+`, except list += list concatenates. Vectorizes as `+` | `collections/vm/scriptbuiltin.go` (`addAssign`), `collections/vm/script.go` (`AddAssign`) |
 
 That last row is the one with the most leverage and the least to show for itself in this document.
 `Query.Native()` gates every columnar accelerator, and before this work *any* function call in a
@@ -1718,7 +1722,7 @@ Because `StrictFunction` consults it (`classad/vm_support.go:285-287`), a regist
 the concrete payoff of §2.6's rule that registrations are declared to the compiler.
 
 **S6 — Script built-ins live in the script compiler, not in ClassAd's built-in set.** `attrs`, `sort`
-and `sqrt` have no ClassAd spelling, and adding them to `functionArity` would fork the expression
+and `sqrt` (and S7's `append` and `concat`) have no ClassAd spelling, and adding them to `functionArity` would fork the expression
 language from every other implementation of it and take three names away from
 `RegisterFunction`. So `lookupScriptBuiltin` answers only inside a script, and the names are
 **reserved**: `classad.RegisterFunction` refuses them (`classad.ScriptBuiltinName`), and no ClassAd
@@ -1766,6 +1770,40 @@ query paths, not to the language, and not one this needed. `strcat`'s chain jump
 the reference, which still evaluates (and can fail on) the arguments after it. Neither has a vector
 lowering: a select produces from an ad, which a `Vec` cannot hold, and `OpStrcatStep` declines the
 batch, which is exact because the per-record path is.
+
+**S7 — List growth is two functions and `+=`, and `+` is unchanged.** `list + list` is `ERROR` in the
+reference engine, so changing `+` would fork expression semantics (§2.1). A script grows a list with
+`append(list, v)` (`v` as a list literal's last element, so `append({a}, v)` is `{a, v}` and
+`classad.Eval` of the literal is its oracle), `concat(a, b)` (`ERROR` if either is, then `UNDEFINED` if
+either is, then `ERROR` unless both are lists), or `+=` on a list-valued local.
+
+`+=` cannot be decided by the compiler, because whether a local holds a list is known only per
+record. It compiles to one binary operator, `+=`, whose value is `concat(a, b)` when `a` is a list and
+`a + b` otherwise. Because `concat` answers as `+` does for every right operand that is not a list,
+the operator differs from `+` for exactly one pair of operand types: list and list. That is the
+exception §7.5's desugaring law now states.
+
+The vector executor treats `+=` as `+`, which is exact rather than a shortcut: a `Vec` has no state
+that holds a list, so a batch with a list-valued operand has declined before reaching the operator.
+Numeric `+=` therefore keeps the arithmetic kernel and predicated stores (`TestAddAssignVectorizes`,
+and a predicated and a loop shape in the batch-invariance law). It is an operator string rather than
+an opcode for the same reason: in every respect the compiler, the optimizer and the charge care
+about, it is a binary operator.
+
+**Each charges the elements it produces, and a list past 2^20 elements ends the run** (S6's
+mechanism). Charged one step, `L += L` built a GiB in 125 steps and thirty thousand appends ran
+five seconds inside the budget. Growth by copying is still quadratic in the number of appends, and
+that is now visible in the charge rather than hidden from it.
+
+**Aggregate state is not amortized, by decision.** `db/scriptagg` calls `add` once per row with a
+fresh budget, so an aggregate whose state collects every value copies the whole state per row: O(n²)
+over a group (40k rows measured at 5.4 s and 24.6 GiB). Appending in place would need proof that the
+engine holds the only reference to the state across the call -- an ownership analysis over the
+compiled function (the state parameter read once, consumed by the append, never aliased into another
+local or the result) plus a mutable list representation in `classad.Value`, which is immutable and
+shared freely today. That is neither contained nor parity-safe enough to add here, so list-growing
+state is documented as unsuitable for large groups, and medians and percentiles go to built-in
+aggregates.
 
 ### 11.3 Corrections — prose above that is now false
 

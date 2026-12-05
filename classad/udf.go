@@ -191,7 +191,9 @@ func BuiltinFunctionName(name string) bool {
 // source two meanings over the life of a process: the built-in before the registration, the UDF
 // after. Reserving them here, where registration is decided, is what keeps one meaning per name.
 // The script compiler's test asserts this list and its own table are the same.
-var scriptBuiltinNames = map[string]bool{"attrs": true, "sort": true, "sqrt": true}
+var scriptBuiltinNames = map[string]bool{
+	"append": true, "attrs": true, "concat": true, "sort": true, "sqrt": true,
+}
 
 // ScriptBuiltinName reports whether name (case-insensitive) is reserved for a ClassAd Script
 // built-in, which RegisterFunction refuses with ErrScriptBuiltinName.
