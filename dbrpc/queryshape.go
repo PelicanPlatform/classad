@@ -285,7 +285,10 @@ func aggShape(aggs []AggSpec) string {
 	parts := make([]string, 0, len(aggs))
 	for _, a := range aggs {
 		arg := a.Arg
-		if arg != "*" {
+		switch {
+		case a.Expr != "":
+			arg = queryShape(a.Expr)
+		case arg != "*":
 			arg = strings.ToLower(arg)
 		}
 		p := aggSpecFuncName(a) + "(" + arg + ")"

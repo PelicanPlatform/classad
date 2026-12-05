@@ -684,6 +684,19 @@ const (
 	opAggregateGroupExpr op = 90
 	// [name][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{[func u8][arg][filter][name]}[stats u8]
 	opArchiveAggregateGroupExpr op = 91
+
+	// opAggregateExpr, opArchiveAggregateExpr and opInsertSelectExpr are the GroupExpr frames
+	// (and the INSERT ... SELECT frame with each group's expression) whose aggregate specs also
+	// carry an ARGUMENT expression (db.AggSpec.Expr) and a parameter count. A new trio for the
+	// reason the GroupExpr pair is new: an older server would misparse the wider spec, or read
+	// Arg alone and aggregate a different value.
+	//
+	// [table][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{[func u8][arg][filter][name][expr][nParam u8]{[f64]}}
+	opAggregateExpr op = 92
+	// [name][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{...as opAggregateExpr...}[stats u8]
+	opArchiveAggregateExpr op = 93
+	// [target][source][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{...as opAggregateExpr...}[nNames]{[name]}
+	opInsertSelectExpr op = 94
 )
 
 // joinLayout names a join request body: which spelling it uses, and whether it carries
@@ -760,6 +773,7 @@ func putScanStats(b []byte, s collections.ScanStats) []byte {
 		s.SegmentsIndexed, s.SegmentsIndexSkipped, s.SegmentsUnindexed, s.IndexCandidates,
 		int(s.Tier),
 		s.SegmentsOrderSkipped,
+		s.ExprBlocksVector, s.ExprBlocksRecord, s.ExprRecordExceptions, s.ExprRowRecords,
 	} {
 		b = putI32(b, int32(v))
 	}
@@ -792,6 +806,12 @@ func readScanStats(r *reader) collections.ScanStats {
 	}
 	if r.err == nil && len(r.b) >= 4 {
 		s.SegmentsOrderSkipped = int(r.i32())
+	}
+	if r.err == nil && len(r.b) >= 16 {
+		s.ExprBlocksVector = int(r.i32())
+		s.ExprBlocksRecord = int(r.i32())
+		s.ExprRecordExceptions = int(r.i32())
+		s.ExprRowRecords = int(r.i32())
 	}
 	return s
 }
@@ -933,6 +953,12 @@ func (o op) String() string {
 		return "AggregateGroupExpr"
 	case opArchiveAggregateGroupExpr:
 		return "ArchiveAggregateGroupExpr"
+	case opAggregateExpr:
+		return "AggregateExpr"
+	case opArchiveAggregateExpr:
+		return "ArchiveAggregateExpr"
+	case opInsertSelectExpr:
+		return "InsertSelectExpr"
 	case opJoinAgg:
 		return "JoinAggregate"
 	case opAggregateFiltered:

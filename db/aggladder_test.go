@@ -145,7 +145,7 @@ func TestAggLaddersAreOrderedLists(t *testing.T) {
 		return strings.Join(out, ",")
 	}
 	if got, want := names(d.aggLadder(nil, nil, false)),
-		"live-count,count-constraint,columnar-aggregate,columnar-user-aggregate,grouped-user-columns,grouped-columns,projected-scan"; got != want {
+		"live-count,count-constraint,columnar-aggregate,columnar-user-aggregate,grouped-user-columns,grouped-columns,grouped-vector,projected-scan"; got != want {
 		t.Errorf("mutable ladder = %q, want %q", got, want)
 	}
 	cat, err := OpenCatalog(t.TempDir())
@@ -158,7 +158,7 @@ func TestAggLaddersAreOrderedLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, want := names(a.aggLadder(nil, false)),
-		"match-none,index-unconstrained,count-constraint,grouped-columns,index-constrained,columnar-aggregate,grouped-user-columns,columnar-user-aggregate,projected-scan"; got != want {
+		"match-none,index-unconstrained,count-constraint,grouped-columns,index-constrained,columnar-aggregate,grouped-user-columns,columnar-user-aggregate,grouped-vector,projected-scan"; got != want {
 		t.Errorf("archive ladder = %q, want %q", got, want)
 	}
 }
@@ -349,6 +349,7 @@ func TestAggLadderEveryRungMatchesTheReference(t *testing.T) {
 		"columnar-aggregate":      collections.TierColumnar,
 		"columnar-user-aggregate": collections.TierColumnar,
 		"grouped-user-columns":    collections.TierColumnar,
+		"grouped-vector":          collections.TierVector,
 		"projected-scan":          collections.TierScan,
 	}
 	tagged := map[string]bool{}

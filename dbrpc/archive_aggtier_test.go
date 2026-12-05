@@ -164,8 +164,9 @@ func TestAggTierTrailerIsAppended(t *testing.T) {
 		Tier: collections.TierColumnar, SegmentsOrderSkipped: 12}
 
 	full := putScanStats(nil, st)
-	if len(full) != 13*4 {
-		t.Fatalf("trailer is %d bytes, want %d (eleven counts, the tier, the order-skipped count)", len(full), 13*4)
+	if len(full) != 17*4 {
+		t.Fatalf("trailer is %d bytes, want %d (eleven counts, the tier, the order-skipped count, "+
+			"the four vector-pass counts)", len(full), 17*4)
 	}
 	r := &reader{b: full}
 	if got := readScanStats(r); got != st || r.err != nil {

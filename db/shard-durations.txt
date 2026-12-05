@@ -364,6 +364,8 @@
 4.6 TestGroupedAggregatesAgreeAcrossTheFanout
 0.2 TestGroupedColumnarMinMaxNaNDeclinesAndMatchesScan
 2.2 TestGroupedFanoutIsNotFooledByStringIds
+2.0 TestGroupedFromVectorsDifferential
+1.3 TestGroupedFromVectorsTailLoads
 4.3 TestGroupedUserAggregateFoldsPerWorkerSinks
 0.1 TestGroupedUserAggregateMergesCollidingGroups
 0.0 TestGroupedUserAggregatePanicFailsTheQuery

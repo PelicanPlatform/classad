@@ -167,6 +167,12 @@ func (db *DB) aggLadder(stats *collections.ScanStats, stop func() bool, redact b
 			rows, ok := GroupedFromColumns(src, req.Constraint, req.GroupCols, req.Aggs)
 			return rows, ok, nil
 		}},
+		aggRung{rungGroupedVector, func(req AggRequest) ([]AggRow, bool, error) {
+			// As on the archive (see ArchiveTable.aggLadder): what the rungs above declined,
+			// evaluated by the vectorized executor over the columnar blocks. A chained table
+			// declines inside EvalExprRows.
+			return GroupedFromVectors(db, req, redact, stats, stop)
+		}},
 		aggRung{"projected-scan", func(req AggRequest) ([]AggRow, bool, error) {
 			// The reference, and the rung that must never decline. Project only the attributes the
 			// aggregation reads (group columns + the non-"*" aggregate arguments), so the scan

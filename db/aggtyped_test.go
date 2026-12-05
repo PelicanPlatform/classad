@@ -51,7 +51,7 @@ func TestAggResultValueMatchesResultText(t *testing.T) {
 			// The internal entry point, because a list-valued aggregate needs a bound
 			// that the public signature has no field for.
 			got, err := aggregateValues(valueSeq(rows), []string{"a"}, nil,
-				[]AggSpec{spec}, nil, []int{0}, nil, 16)
+				[]AggSpec{spec}, nil, []int{0}, nil, 16, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,7 @@ func TestAggTypedListKeepsElementKinds(t *testing.T) {
 		{classad.NewStringValue("alice")},
 	}
 	got, err := aggregateValues(valueSeq(rows), []string{"a"}, nil,
-		[]AggSpec{{Func: AggList, Arg: "a"}}, nil, []int{0}, nil, 16)
+		[]AggSpec{{Func: AggList, Arg: "a"}}, nil, []int{0}, nil, 16, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

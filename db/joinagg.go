@@ -197,7 +197,7 @@ func (cat *Catalog) JoinAggregate(spec JoinAggSpec, want JoinLimits, stats *Join
 		return nil, err
 	}
 	rows, err := aggregateValues(plan.values(seq), plan.attrs, spec.GroupCols, plan.aggs,
-		plan.groupCol, plan.aggCol, stop, maxList)
+		plan.groupCol, plan.aggCol, stop, maxList, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +254,9 @@ type joinAggPlan struct {
 func compileJoinAgg(spec JoinAggSpec) (*joinAggPlan, error) {
 	// A join's group column is already an expression, in Attr; Expr is the single-table field.
 	if err := refuseGroupExpr("a join aggregate (put the expression in Attr)", spec.GroupCols); err != nil {
+		return nil, err
+	}
+	if err := refuseAggExpr("a join aggregate (put the expression in Arg)", spec.Aggs); err != nil {
 		return nil, err
 	}
 	p := &joinAggPlan{
