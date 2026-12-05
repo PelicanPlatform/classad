@@ -76,7 +76,7 @@ func listPresentCells(t *testing.T, c *Collection) int {
 }
 
 // payloadVersions reads every columnarized segment's payload version from its stored header, and checks
-// that version 3 is written exactly for the segments holding a moved list.
+// that every payload this build wrote is the current version, whatever its segment holds.
 func payloadVersions(t *testing.T, c *Collection) map[uint32]int {
 	t.Helper()
 	out := map[uint32]int{}
@@ -96,8 +96,8 @@ func payloadVersions(t *testing.T, c *Collection) map[uint32]int {
 				continue
 			}
 			out[v]++
-			if moved := cn.seg.hasMovedLists(); moved != (v == colPayloadVersionLists) {
-				t.Errorf("%s: payload version %d for a segment holding moved lists=%v", seg.path, v, moved)
+			if v != colPayloadMaxVersion {
+				t.Errorf("%s: payload version %d, want %d (moved lists=%v)", seg.path, v, colPayloadMaxVersion, cn.seg.hasMovedLists())
 			}
 		}
 		sh.mu.RUnlock()
@@ -312,7 +312,7 @@ func TestListMovesByteIdentical(t *testing.T) {
 			base := collectRawReads(t, c, !tc.archive)
 
 			setListMode(t, c, true, -1)
-			if listColumnsHeld(c) == 0 || listMovedCells(c) != 0 || payloadVersions(t, c)[colPayloadVersionLists] != 0 {
+			if listColumnsHeld(c) == 0 || listMovedCells(c) != 0 || len(payloadVersions(t, c)) == 0 {
 				t.Fatal("copy arm: want list columns and no moved cell")
 			}
 			sameReads(t, "list columns as copies", base, collectRawReads(t, c, !tc.archive))
@@ -320,8 +320,8 @@ func TestListMovesByteIdentical(t *testing.T) {
 			_, kept0 := ListCellsMoved()
 			setListMode(t, c, true, 1)
 			_, kept1 := ListCellsMoved()
-			if listMovedCells(c) == 0 || payloadVersions(t, c)[colPayloadVersionLists] == 0 {
-				t.Fatal("move arm: no list cell moved, or no version 3 payload")
+			if listMovedCells(c) == 0 || len(payloadVersions(t, c)) == 0 {
+				t.Fatal("move arm: no list cell moved, or no payload")
 			}
 			// Every cell a column holds moves, except the ones written non-canonically, which all stay.
 			if kept := int(kept1 - kept0); kept != nonCanon {
@@ -403,15 +403,15 @@ func TestListMovesByteIdentical(t *testing.T) {
 }
 
 // TestListMovesDowngrade: a store whose lists were moved, reopened with MoveListColumns negative, is
-// brought back by the routine schema review to payloads an older build reads -- no segment holds a moved
-// list, fsck finds no version 3 payload -- and reads every record as written, before and after.
+// brought back by the routine schema review to records that hold their lists again -- no segment holds a
+// moved list -- and reads every record as written, before and after.
 func TestListMovesDowngrade(t *testing.T) {
 	for _, archive := range []bool{false, true} {
 		t.Run(fmt.Sprintf("archive=%v", archive), func(t *testing.T) {
 			dir := t.TempDir()
 			f := buildFormFixtureOpts(t, dir, 1200, 50, archive, false, 1, listAd)
 			f.extraProj = [][]string{{"ChildCpus"}, {"ChildState", "ChildGroup"}}
-			if listMovedCells(f.c) == 0 || payloadVersions(t, f.c)[colPayloadVersionLists] == 0 {
+			if listMovedCells(f.c) == 0 || len(payloadVersions(t, f.c)) == 0 {
 				t.Fatal("fixture: no moved list")
 			}
 			checkFormReaders(t, f, "moved")
@@ -423,23 +423,21 @@ func TestListMovesDowngrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			v3 := 0
+			columnar := 0
 			for _, s := range rep.Segments {
-				if s.ColumnarVersion == colPayloadVersionLists {
-					v3++
+				if s.Columnar {
+					columnar++
 				}
 			}
-			if v3 == 0 {
-				t.Fatal("fsck finds no version 3 payload in a store with moved lists")
+			if columnar == 0 {
+				t.Fatal("fsck finds no columnar payload in a store with moved lists")
 			}
 			// Reopened with moving off: the schema review is what brings the segments back.
 			g := reopenFormFixture(t, dir, f, archive, -1)
 			if listMovedCells(g.c) != 0 {
 				t.Fatalf("after the schema review %d list cells are still moved", listMovedCells(g.c))
 			}
-			if vs := payloadVersions(t, g.c); vs[colPayloadVersionLists] != 0 {
-				t.Fatalf("payload versions after the downgrade: %v", vs)
-			}
+			payloadVersions(t, g.c) // still the current version: only the moved cells go back
 			if listColumnsHeld(g.c) == 0 {
 				t.Fatal("the downgrade dropped the list columns rather than keeping them as copies")
 			}
@@ -452,8 +450,8 @@ func TestListMovesDowngrade(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, s := range rep.Segments {
-				if s.ColumnarVersion >= colPayloadVersionLists || s.ListSectionDamage != "" {
-					t.Errorf("%s: payload version %d after the downgrade", filepath.Base(s.Path), s.ColumnarVersion)
+				if s.ListSectionDamage != "" {
+					t.Errorf("%s: list section damage after the downgrade: %s", filepath.Base(s.Path), s.ListSectionDamage)
 				}
 			}
 		})

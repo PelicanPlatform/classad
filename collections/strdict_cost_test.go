@@ -56,7 +56,7 @@ func TestStrDictCost(t *testing.T) {
 					st.cold += len(b.coldComp)
 					st.dict += len(b.strDictComp)
 					st.code += len(b.strCodeComp)
-					st.dictFields += len(b.strDict)
+					st.dictFields += b.strDictCount()
 				}
 			}
 			releaseWindows(ws)

@@ -50,7 +50,8 @@ import (
 //
 // FORMAT. A payload whose blocks carry a dictionary is written as payload version 2, which an older
 // build refuses at Open (ErrUnsupportedColumnarVersion) rather than reading references it does not know
-// as values. A segment with no dictionary is still written as version 1, readable by older builds.
+// as values. Every payload is now written as version 5 (colPayloadVersionSortedMeta), which keeps the
+// version 2 dictionary section, possibly with every block empty.
 
 // remnantDictDefault is whether columnarization writes remnant dictionaries when Options.RemnantDictionary
 // is 0. On: a build that predates them refuses a collection holding one rather than misread it, and a

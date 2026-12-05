@@ -10,16 +10,6 @@ import (
 	"unsafe"
 )
 
-// TestBlockZoneEntrySize pins the per-block zone entry at 32 bytes. There is one per numeric field per
-// columnar block, so a field added here grows a store's zone heap by the same ratio (embedding
-// zoneRange, with its Full flag, made it 40 and the zone heap 40% larger). Change the number only on
-// purpose.
-func TestBlockZoneEntrySize(t *testing.T) {
-	if got := unsafe.Sizeof(blockZoneEntry{}); got != 32 {
-		t.Fatalf("unsafe.Sizeof(blockZoneEntry{}) = %d, want 32", got)
-	}
-}
-
 // TestGroupKeyIsPlainMemory pins every packed key type to fixed-size scalar fields, and pins its
 // WIDTH.
 //

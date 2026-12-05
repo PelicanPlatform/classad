@@ -99,6 +99,9 @@ type FsckSegment struct {
 	// that reads the version opens it normally.
 	ColumnarUnsupported bool
 	ColumnarVersion     uint32
+	// ColumnarUnsupportedReason says why, when the version is one this build reads but the payload
+	// carries something it does not (a version 5 flag a newer build set). Empty otherwise.
+	ColumnarUnsupportedReason string
 	// Columnarized is true when any record that frames carries the columnar flag --
 	// the payload or a stripped remnant, whether or not it verified. Such a segment's
 	// payload maps each row to its record by arena offset, so its records cannot
@@ -329,9 +332,13 @@ func (r *FsckReport) String() string {
 		}
 		fmt.Fprintf(&b, "  %s: %d records, sidecar %s\n", filepath.Base(s.Path), s.Records, s.Sidecar)
 		if s.ColumnarUnsupported {
-			fmt.Fprintf(&b, "    UNSUPPORTED columnar payload format version %d (this build reads 0-%d): "+
+			why := ""
+			if s.ColumnarUnsupportedReason != "" {
+				why = " [" + s.ColumnarUnsupportedReason + "]"
+			}
+			fmt.Fprintf(&b, "    UNSUPPORTED columnar payload format version %d (this build reads 0-%d)%s: "+
 				"not damage; open the collection with a build that reads it, and repair will not touch this segment\n",
-				s.ColumnarVersion, colPayloadMaxVersion)
+				s.ColumnarVersion, colPayloadMaxVersion, why)
 		}
 		for _, d := range s.Damage {
 			kind := "DAMAGE"
@@ -836,6 +843,13 @@ func fsckSegment(path string, dictID uint32, kit *dictProbeKit) (*FsckSegment, e
 // remnants, which read correctly.
 func fsckColOffsets(s *FsckSegment, data []byte, payloadAt int, starts map[int]bool) {
 	cs, err := unmarshalColPayload(recPayload(data, uint32(payloadAt)), identityCodec{}, fsckInterner())
+	if errors.Is(err, ErrUnsupportedColumnarVersion) {
+		// A version this build reads, carrying something a newer build wrote: as unreadable as an unknown
+		// version, and no more damaged.
+		s.ColumnarUnsupported = true
+		s.ColumnarUnsupportedReason = err.Error()
+		return
+	}
 	if err != nil {
 		s.ColumnarMismatch = fmt.Sprintf("the payload at %d verifies but does not parse: %v", payloadAt, err)
 		s.ColumnarMismatchRows = 1

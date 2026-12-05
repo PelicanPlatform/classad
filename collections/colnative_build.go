@@ -401,7 +401,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		total += recordLen(len(recKey(src.data, rems[i].off)), len(enc))
 	}
 	if (remDict || listsMoved || cs.rawRecords) && !remNamed {
-		// Re-marshaled so the payload carries the dictionaries and moved lists, and the version raw
+		// Re-marshaled so the payload carries the dictionaries and moved lists, and the flag raw
 		// remnants need, and the size below includes them.
 		if blob = marshalColPayload(cs, func(id uint32) (string, bool) { return c.intern.Name(id) }); blob == nil {
 			return nil, nil, nil

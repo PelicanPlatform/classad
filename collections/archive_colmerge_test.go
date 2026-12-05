@@ -687,9 +687,10 @@ func requireRawPayloadVersions(t *testing.T, what string, c *Collection) {
 				}
 				off += int(tl)
 			}
+			// The payload says the records may be raw exactly when some are.
 			_, v, err := splitColPayload(recPayload(s.data, cn.rec))
-			if err != nil || (v == colPayloadVersionRaw) != hasRaw {
-				t.Errorf("%s: segment %d payload version %d (err %v) with raw records %v", what, s.id, v, err, hasRaw)
+			if err != nil || v != colPayloadMaxVersion || cn.seg.rawRecords != hasRaw {
+				t.Errorf("%s: segment %d payload version %d (err %v) marked raw %v with raw records %v", what, s.id, v, err, cn.seg.rawRecords, hasRaw)
 			}
 		}
 		sh.mu.RUnlock()
@@ -1172,9 +1173,9 @@ func TestColumnarMergeTakesBaseDictionary(t *testing.T) {
 }
 
 // TestColumnarMergeCompressedIntoRawSource merges a segment sealed with RawRecords negative (compressed
-// remnants, a version 3 payload) with the next one, sealed by default (raw remnants, version 4). The
-// output carries both kinds of remnant as they were stored, so its payload must be version 4, every read
-// must be unchanged, and an fsck of the store must be clean.
+// remnants, a payload not marked raw) with the next one, sealed by default (raw remnants, marked raw).
+// The output carries both kinds of remnant as they were stored, so its payload must be marked raw, every
+// read must be unchanged, and an fsck of the store must be clean.
 func TestColumnarMergeCompressedIntoRawSource(t *testing.T) {
 	if !mmapSupported {
 		t.Skip("persistence is unix-only")
@@ -1199,23 +1200,24 @@ func TestColumnarMergeCompressedIntoRawSource(t *testing.T) {
 	}
 	midSeq := a.c.shards[0].commitSeq / 2
 	want := colMergeReads(t, a, midSeq)
-	version := func(s *segment) uint32 {
-		_, v, verr := splitColPayload(recPayload(s.data, s.colNative.Load().rec))
-		if verr != nil {
-			t.Fatal(verr)
+	// Whether the stored payload is marked raw, read from its bytes rather than the published segment.
+	markedRaw := func(s *segment) bool {
+		cs, perr := unmarshalColPayload(recPayload(s.data, s.colNative.Load().rec), identityCodec{}, a.c.intern.Intern)
+		if perr != nil {
+			t.Fatal(perr)
 		}
-		return v
+		return cs.rawRecords
 	}
 	segs := sealedRun(t, a, 1<<20)
 	var run []*segment
 	for k := 0; k+1 < len(segs); k++ {
-		if version(segs[k]) == colPayloadVersionLists && version(segs[k+1]) == colPayloadVersionRaw {
+		if !markedRaw(segs[k]) && markedRaw(segs[k+1]) {
 			run = segs[k : k+2]
 			break
 		}
 	}
 	if run == nil {
-		t.Fatal("setup: no version 3 segment followed by a version 4 one")
+		t.Fatal("setup: no compressed segment followed by a raw one")
 	}
 	built := false
 	a.c.colMergeSeams.Store(&colMergeSeams{built: func(colMergeStats) { built = true }})
@@ -1229,8 +1231,8 @@ func TestColumnarMergeCompressedIntoRawSource(t *testing.T) {
 	sh.mu.RLock()
 	out := sh.segs[run[0].id]
 	sh.mu.RUnlock()
-	if v := version(out); v != colPayloadVersionRaw {
-		t.Errorf("merged payload version %d, want %d", v, colPayloadVersionRaw)
+	if !markedRaw(out) {
+		t.Error("merged payload is not marked raw")
 	}
 	raw, comp := 0, 0
 	for off := 0; off < out.used; {

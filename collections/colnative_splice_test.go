@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -96,12 +97,12 @@ func TestSpliceRefusesMalformedColdTail(t *testing.T) {
 		for bi, blk := range cn.seg.blocks {
 			last := blk.n - 1
 			if blk.n > 0 && blk.coldOffAt(last+1) > blk.coldOffAt(last) {
-				nb := *blk
+				nb := cloneColumnarBlock(blk)
 				nb.coldOffB = slices.Clone(blk.coldOffB)
 				binary.LittleEndian.PutUint32(nb.coldOffB[(last+1)*4:], uint32(blk.coldOffAt(last+1)-1))
 				cs := *cn.seg
 				cs.blocks = slices.Clone(cn.seg.blocks)
-				cs.blocks[bi] = &nb
+				cs.blocks[bi] = nb
 				moved := *cn
 				moved.seg = &cs
 				s.colNative.Store(&moved)
@@ -273,4 +274,12 @@ func TestRecordRewritersRefuseTruncatedRecords(t *testing.T) {
 	if out, ok := keepAttrs(short, all); ok {
 		t.Errorf("keepAttrs accepted a truncated record and returned %d entries", wire.Ad(out).AttrCount())
 	}
+}
+
+// cloneColumnarBlock is a shallow copy of b. Through reflect because the block holds atomics, which a
+// plain struct copy would trip vet's copylocks check on; the copy is never shared with b's readers.
+func cloneColumnarBlock(b *columnarBlock) *columnarBlock {
+	nb := new(columnarBlock)
+	reflect.ValueOf(nb).Elem().Set(reflect.ValueOf(b).Elem())
+	return nb
 }

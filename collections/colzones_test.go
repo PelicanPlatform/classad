@@ -62,8 +62,8 @@ func stripZones(c *Collection) int {
 			}
 			if cs := seg.colblk.Load(); cs != nil {
 				for _, blk := range cs.blocks {
-					if len(blk.zones) > 0 {
-						blk.zones = nil
+					if blk.zoneCount() > 0 {
+						blk.zoneB = nil
 						n++
 					}
 				}
@@ -173,7 +173,7 @@ func TestZonePruningRespectsEscapedValues(t *testing.T) {
 				continue
 			}
 			for _, blk := range cs.blocks {
-				for _, z := range blk.zones {
+				for _, z := range blk.zoneEntries() {
 					if z.escaped {
 						found = true
 					}
@@ -233,7 +233,7 @@ func TestZonesSurviveReopen(t *testing.T) {
 			}
 			if cs := seg.colblk.Load(); cs != nil {
 				for _, blk := range cs.blocks {
-					if len(blk.zones) > 0 {
+					if blk.zoneCount() > 0 {
 						zoned++
 					}
 				}

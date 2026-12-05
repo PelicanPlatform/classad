@@ -251,10 +251,9 @@ type columnarBlock struct {
 	// Per-field string dictionaries and their code columns (see strdict.go): a string predicate compares
 	// codes instead of walking the positional string region. Empty when no string field in this block had
 	// values repetitive enough to be worth one.
-	// strDict is a sorted slice keyed by field index (binary search via strDictOf), not a map, for
-	// the same reason as zones: it removed hundreds of MB of per-block Go-map overhead. On-disk form
-	// unchanged (already written idx-sorted).
-	strDict     []strDictEntry
+	// strDictB is the per-field dictionary descriptors as their stored fixed-width records, keyed by
+	// field index (see colblockmeta.go and strDictOf). A reopened block aliases the payload here.
+	strDictB    []byte
 	strDictComp []byte // the distinct values, fold-sorted, compressed
 	strCodeComp []byte // the code columns, columnar, compressed
 
@@ -266,18 +265,20 @@ type columnarBlock struct {
 	// Computed while encoding, where the values are already in hand -- a separate pass would cost the
 	// scan it is meant to save.
 	//
-	// A sorted slice keyed by field index (binary search via zone()), not a map: the map's bucket
-	// overhead was ~2x the entries and, at one map per block over ~100K blocks, hundreds of MB of
-	// live heap. The on-disk form is unchanged -- the entries are just parsed into a slice.
-	zones []blockZoneEntry
+	// Held as the stored fixed-width records, keyed by field index (see colblockmeta.go and zone()). A
+	// reopened block aliases the payload here, so its zones cost no heap.
+	zoneB []byte
+	// meta says whether zoneB and strDictB are known to be in idx order, and holds sorted copies for a
+	// block from an older payload whose records were not (see metaTables).
+	meta atomic.Pointer[sortedMeta]
 
 	// escClass says, per schema field, whether this block's escapes of it are all MISSING (the
 	// attribute is absent, so the escape bit proves it undefined), all EXCEPTIONAL (present but
-	// out of slot, so always in the cold tail), or mixed. escExcRecs lists the exceptional records
-	// of the mixed fields only. See colescclass.go for why this is per field rather than a second
-	// per-record bitmap.
-	escClass   []uint8
-	escExcRecs map[int][]uint32
+	// out of slot, so always in the cold tail), or mixed. escExcB lists the exceptional records
+	// of the mixed fields only, as stored (see colblockmeta.go). See colescclass.go for why this is
+	// per field rather than a second per-record bitmap.
+	escClass []uint8
+	escExcB  []byte
 	// escAbsent has a bit per schema field, set when NO record in this block carries it -- an exact
 	// whole-block proof that the attribute is undefined here.
 	escAbsent []byte
@@ -330,8 +331,8 @@ type columnarBlock struct {
 // definition outside the column's range, so pruning on an inexact zone would drop records that match.
 //
 // Min and Max are spelled out rather than embedding zoneRange: zoneRange's Full flag means nothing
-// for a block, and its padding would grow every blockZoneEntry from 32 to 40 bytes -- one per numeric
-// field per block, the bulk of a columnar store's zone heap. TestBlockZoneEntrySize pins the size.
+// for a block. A block holds its zones as stored records (colblockmeta.go), and a blockZone is only
+// ever a decoded copy of one.
 type blockZone struct {
 	Min, Max float64
 	escaped  bool
@@ -340,37 +341,18 @@ type blockZone struct {
 // span is the block's range as a zoneRange, for the predicates shared with segment zone maps.
 func (z blockZone) span() zoneRange { return zoneRange{Min: z.Min, Max: z.Max} }
 
-// blockZoneEntry is one numeric field's zone in a block's zone slice, which is sorted by idx so a
-// lookup binary-searches (see zone) instead of hashing -- the slice replaced a per-block map whose
-// bucket overhead dominated columnar metadata heap.
+// blockZoneEntry is one numeric field's zone, as the encoder builds it and a zone record decodes to
+// (see colblockmeta.go).
 type blockZoneEntry struct {
 	idx int
 	blockZone
 }
 
-// zone returns field idx's numeric zone and whether the block carries one.
-func (b *columnarBlock) zone(idx int) (blockZone, bool) {
-	i := sort.Search(len(b.zones), func(i int) bool { return b.zones[i].idx >= idx })
-	if i < len(b.zones) && b.zones[i].idx == idx {
-		return b.zones[i].blockZone, true
-	}
-	return blockZone{}, false
-}
-
-// strDictEntry is one string field's dictionary metadata in a block's strDict slice, sorted by idx
-// (see strDictOf). Replaced a per-block map for the same heap reason as zones.
+// strDictEntry is one string field's dictionary metadata, as the encoder builds it and a descriptor
+// record decodes to (see colblockmeta.go).
 type strDictEntry struct {
 	idx int
 	strDictField
-}
-
-// strDictOf returns field idx's string-dictionary metadata and whether the block has one.
-func (b *columnarBlock) strDictOf(idx int) (strDictField, bool) {
-	i := sort.Search(len(b.strDict), func(i int) bool { return b.strDict[i].idx >= idx })
-	if i < len(b.strDict) && b.strDict[i].idx == idx {
-		return b.strDict[i].strDictField, true
-	}
-	return strDictField{}, false
 }
 
 // encodeColumnarBlock builds a columnar block from row-form records (each the output of
@@ -515,10 +497,13 @@ func encodeColumnarBlockComputed(s *adSchema, recs [][]byte, cells [][]computedC
 	// Into the columns before any of them is compressed. The zones and escape classes below are built from
 	// recs, in which a computed cell is escaped, so they keep their meaning: literals only.
 	cbuild.apply(b, recs, coldRaw, dicts, dictRaw, codeRaw)
-	b.zones = numericZones(s, b, recs)
-	b.escClass, b.escExcRecs, b.escAbsent = classifyEscapes(s, recs, coldToField)
+	b.setZones(numericZones(s, b, recs))
+	b.markMetaSorted() // numericZones and sortStrDict both sort by idx
+	var excRecs map[int][]uint32
+	b.escClass, excRecs, b.escAbsent = classifyEscapes(s, recs, coldToField)
+	b.escExcB = encodeEscExc(excRecs)
 	if dicts != nil {
-		b.strDict = sortStrDict(dicts)
+		b.setStrDict(sortStrDict(dicts))
 		b.strDictComp = regionCodec.Compress(nil, dictRaw)
 		b.strCodeComp = regionCodec.Compress(nil, codeRaw)
 	}
@@ -1089,7 +1074,7 @@ func (b *columnarBlock) reconstructInto(dst []byte, k int, bc *blockCache) ([]by
 	}
 	// The positional region omits whatever a dictionary owns, so rebuilding the canonical record form means
 	// walking the schema's string fields in order and taking each from whichever side holds it.
-	if len(b.strDict) == 0 {
+	if len(b.strDictB) == 0 {
 		rec = append(rec, strRaw[b.strOffAt(k):b.strOffAt(k+1)]...)
 	} else {
 		var err error

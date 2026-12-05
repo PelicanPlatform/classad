@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"math"
 	"sort"
 )
 
@@ -98,18 +97,32 @@ const (
 	// an older build would read as damage; the version is there only to make that build refuse the
 	// segment instead.
 	//
-	// colPayloadVersion is what a payload WITHOUT a remnant dictionary is still written as, so that a
-	// segment that needs nothing newer stays readable by a build that predates version 2. Version 2 is
-	// written only when some block carries a dictionary: its records then hold references an older
-	// build would otherwise read as values, so it has to refuse the payload instead. Version 3 likewise
-	// only when some block holds a moved list, whose records hold placeholders.
-	colPayloadVersion        = 1
-	colPayloadVersionRemDict = 2
-	colPayloadVersionLists   = 3
-	colPayloadVersionRaw     = 4
-	colPayloadMaxVersion     = colPayloadVersionRaw // the newest version this build reads
-	colPayloadHdr            = 4 + 4                // magic u32 | version u32
+	// 5 (colPayloadVersionSortedMeta): version 4's body, then a flags word (colPayloadFlagRaw) after the
+	// list section. Every block's zone and string-dictionary records are sorted by field index, so a
+	// reader binary-searches them where they lie instead of decoding and sorting a copy per block (see
+	// colblockmeta.go). Whether the records may be raw, which version 4 said by being version 4, is the
+	// flag.
+	//
+	// Up to version 4 a payload was written as the OLDEST version that could hold it, so a segment that
+	// needed nothing newer stayed readable by an older build. Version 5 ends that: every payload is now
+	// written as version 5, because only it promises the order, and a build that predates version 5
+	// refuses every segment columnarized from here on. Versions 0-4 stay readable; each of their blocks
+	// checks its own order on its first lookup.
+	//
+	// colPayloadVersion is also the layout of the sidecar section's body, which never holds the sections
+	// a later version adds.
+	colPayloadVersion           = 1
+	colPayloadVersionRemDict    = 2
+	colPayloadVersionLists      = 3
+	colPayloadVersionRaw        = 4
+	colPayloadVersionSortedMeta = 5
+	colPayloadMaxVersion        = colPayloadVersionSortedMeta // the newest version this build reads
+	colPayloadHdr               = 4 + 4                       // magic u32 | version u32
 )
+
+// colPayloadFlagRaw, in a version 5 payload's flags word, says the segment's records may be stored raw
+// (rawFlag).
+const colPayloadFlagRaw = 1
 
 // adSchemaMaxFields bounds a stored schema's field count. readAdSchema rejects anything larger, which
 // is also what keeps a legacy payload's first four bytes clear of colPayloadMagic.
@@ -137,25 +150,44 @@ func marshalColPayload(cs *colSegment, nameOf func(uint32) (string, bool)) []byt
 	return appendColSegmentAs(hdr, cs, nameOf, v)
 }
 
-// payloadVersionFor is the oldest payload version that can hold cs: 4 when its records may be stored
-// raw, 3 when a block holds a moved list, 2 when one carries a remnant dictionary, 1 otherwise.
-func payloadVersionFor(cs *colSegment) uint32 {
-	switch {
-	case cs.rawRecords:
-		return colPayloadVersionRaw
-	case cs.hasMovedLists():
-		return colPayloadVersionLists
-	case cs.hasRemnantDict():
-		return colPayloadVersionRemDict
-	}
-	return colPayloadVersion
+// payloadVersionFor is the version a new payload for cs is written as: always
+// colPayloadVersionSortedMeta, the only one that promises sorted block metadata. It used to be the oldest
+// version that could hold cs; see the colPayloadVersion history for why that ended.
+func payloadVersionFor(*colSegment) uint32 {
+	return colPayloadVersionSortedMeta
 }
 
-// colPayloadAdmitsRaw reports whether a payload's version is one a build that cannot read raw records
-// refuses, so the segment it is written into may hold them.
+// colPayloadAdmitsRaw reports whether a payload says its segment's records may be stored raw, so the
+// segment it is written into may hold them: version 4 by being version 4, version 5 by its raw flag.
+// A build that cannot read raw records refuses both.
 func colPayloadAdmitsRaw(blob []byte) bool {
-	_, v, err := splitColPayload(blob)
-	return err == nil && v >= colPayloadVersionRaw
+	body, v, err := splitColPayload(blob)
+	switch {
+	case err != nil:
+		return false
+	case v == colPayloadVersionRaw:
+		return true
+	case v < colPayloadVersionSortedMeta:
+		return false
+	}
+	flags, ok := colPayloadFlags(body)
+	return ok && flags&colPayloadFlagRaw != 0
+}
+
+// colPayloadFlags reads a version 5 body's flags word. It sits after the variable-length sections, so
+// this parses the body, with a name table of its own; ok is false for a body that does not parse.
+func colPayloadFlags(body []byte) (flags uint32, ok bool) {
+	var unknown uint32
+	cs := unmarshalColSegmentFlags(body, identityCodec{}, fsckInterner(), colPayloadVersionSortedMeta, &unknown)
+	switch {
+	case unknown != 0:
+		return unknown, true
+	case cs == nil:
+		return 0, false
+	case cs.rawRecords:
+		return colPayloadFlagRaw, true
+	}
+	return 0, true
 }
 
 // splitColPayload reads a payload's header, returning its body and version. A payload without the
@@ -191,7 +223,14 @@ func unmarshalColPayload(blob []byte, codec Codec, internName func(string) uint3
 	}
 	// Versions 0 and 1 share one body layout; version 2 adds the remnant-dictionary section, which it
 	// must then carry, and version 3 the list section after it.
-	cs := unmarshalColSegmentAs(body, codec, internName, version)
+	var unknown uint32
+	cs := unmarshalColSegmentFlags(body, codec, internName, version, &unknown)
+	if unknown != 0 {
+		// The payload verified, so a flag this build does not know was written by a newer build: refused
+		// like a version it does not read, not taken for damage.
+		return nil, fmt.Errorf("%w: version %d payload carries flags %#x, this build knows %#x",
+			ErrUnsupportedColumnarVersion, version, unknown, uint32(colPayloadFlagRaw))
+	}
 	if cs == nil {
 		return nil, errColPayloadMalformed
 	}
@@ -355,9 +394,9 @@ func appendColSegment(dst []byte, cs *colSegment, nameOf func(uint32) (string, b
 }
 
 // appendColSegmentAs is appendColSegment laying out a body of payload version v: from version 2 the
-// remnant-dictionary section follows the group section, and from version 3 the list section follows it.
-// Only marshalColPayload passes more than 1: the sidecar section never describes a columnarized segment's
-// records, so it never carries either.
+// remnant-dictionary section follows the group section, from version 3 the list section follows it, and
+// from version 5 the flags word follows that. Only marshalColPayload passes more than 1: the sidecar
+// section never describes a columnarized segment's records, so it never carries any of them.
 func appendColSegmentAs(dst []byte, cs *colSegment, nameOf func(uint32) (string, bool), v uint32) []byte {
 	sch := cs.schema()
 	if sch == nil {
@@ -454,6 +493,13 @@ func appendColSegmentAs(dst []byte, cs *colSegment, nameOf func(uint32) (string,
 	if v >= colPayloadVersionLists {
 		dst = appendListBodySection(dst, cs.blocks)
 	}
+	if v >= colPayloadVersionSortedMeta {
+		flags := uint32(0)
+		if cs.rawRecords {
+			flags |= colPayloadFlagRaw
+		}
+		dst = appendU32(dst, flags)
+	}
 	// The remnant-name trailer goes last, after everything an older build parses (see
 	// colRemnantTrailer). Only a columnarized segment's payload carries one.
 	if cs.remnants != nil {
@@ -487,59 +533,32 @@ func appendColBlock(dst []byte, b *columnarBlock) []byte {
 	dst = append(dst, b.strOffB...)
 	dst = appendU32(dst, uint32(len(b.coldOffB)/4))
 	dst = append(dst, b.coldOffB...)
-	dst = appendU32(dst, uint32(len(b.zones)))
-	for _, e := range b.zones { // b.zones is sorted by idx
-		dst = appendU32(dst, uint32(e.idx))
-		dst = appendU64(dst, math.Float64bits(e.Min))
-		dst = appendU64(dst, math.Float64bits(e.Max))
-		esc := uint32(0)
-		if e.escaped {
-			esc = 1
-		}
-		dst = appendU32(dst, esc)
-	}
-	// String dictionaries: the two compressed regions, then where each field lives in them. Written in
-	// sorted field order so the sidecar is reproducible; a map's iteration order would make the same
-	// segment serialize to different bytes on different runs.
-	// Per-field escape classes, then the exceptional-record lists of whatever fields are mixed.
-	// Sorted field order so the sidecar is reproducible.
+	// The zone and dictionary records in idx order: a block this build encoded, or one from a payload that
+	// promises it, verbatim; one from an older payload that stored them out of order, sorted. Every payload
+	// from colPayloadVersionSortedMeta on promises the order, and this is where that is kept.
+	zones, dict := b.metaTables()
+	dst = appendU32(dst, uint32(len(zones)/zoneEntrySize))
+	dst = append(dst, zones...)
+	// Per-field escape classes, then the exceptional-record lists of whatever fields are mixed, in idx
+	// order (encodeEscExc) so the sidecar is reproducible.
 	dst = appendBytes(dst, b.escClass)
 	dst = appendBytes(dst, b.escAbsent)
-	dst = appendU32(dst, uint32(len(b.escExcRecs)))
-	excIdxs := make([]int, 0, len(b.escExcRecs))
-	for idx := range b.escExcRecs {
-		excIdxs = append(excIdxs, idx)
-	}
-	sort.Ints(excIdxs)
-	for _, idx := range excIdxs {
-		dst = appendU32(dst, uint32(idx))
-		dst = appendU32(dst, uint32(len(b.escExcRecs[idx])))
-		for _, k := range b.escExcRecs[idx] {
-			dst = appendU32(dst, k)
-		}
-	}
+	dst = appendU32(dst, uint32(b.escExcCount()))
+	dst = append(dst, b.escExcB...)
+	// String dictionaries: the two compressed regions, then where each field lives in them.
 	dst = appendBytes(dst, b.strDictComp)
 	dst = appendBytes(dst, b.strCodeComp)
-	dst = appendU32(dst, uint32(len(b.strDict)))
-	for _, e := range b.strDict { // b.strDict is sorted by idx
-		dst = appendU32(dst, uint32(e.idx))
-		dst = appendU32(dst, uint32(e.codeStart))
-		dst = appendU32(dst, uint32(e.codeWidth))
-		dst = appendU32(dst, uint32(e.dictStart))
-		dst = appendU32(dst, uint32(e.count))
-		ne := uint32(0)
-		if e.noEscape {
-			ne = 1
-		}
-		dst = appendU32(dst, ne)
-	}
-
+	dst = appendU32(dst, uint32(len(dict)/strDictEntrySize))
+	dst = append(dst, dict...)
 	return dst
 }
 
 // readColBlock reads one block payload written by appendColBlock, returning nil on malformed data.
 // The byte streams ALIAS the cursor's buffer (see unmarshalColSegment's lifetime contract).
-func readColBlock(c *cursor, s *adSchema, layout *colLayout, codec Codec) *columnarBlock {
+//
+// v is the payload version of the body the block is read from, which says whether its zone and dictionary
+// records are promised to be in idx order.
+func readColBlock(c *cursor, s *adSchema, layout *colLayout, codec Codec, v uint32) *columnarBlock {
 	n := int(c.u32())
 	if n < 0 || c.err != nil {
 		return nil
@@ -554,80 +573,39 @@ func readColBlock(c *cursor, s *adSchema, layout *colLayout, codec Codec) *colum
 	b.coldComp = c.bytes()
 	b.strOffB = c.u32SliceBytes()
 	b.coldOffB = c.u32SliceBytes()
-	if nz := int(c.u32()); nz > 0 {
-		if nz > len(s.fields) || !c.need(0) {
-			return nil
-		}
-		b.zones = make([]blockZoneEntry, 0, nz)
-		for j := 0; j < nz; j++ {
-			idx := int(c.u32())
-			z := blockZone{
-				Min: math.Float64frombits(c.u64()),
-				Max: math.Float64frombits(c.u64()),
-			}
-			z.escaped = c.u32() != 0
-			if idx < 0 || idx >= len(s.fields) {
-				return nil
-			}
-			b.zones = append(b.zones, blockZoneEntry{idx: idx, blockZone: z})
-		}
-		// zone() binary-searches, so keep the slice ordered even if an older writer stored the
-		// entries in map-iteration order.
-		sort.Slice(b.zones, func(i, j int) bool { return b.zones[i].idx < b.zones[j].idx })
+	// The zone, exception and dictionary tables alias the cursor's buffer like the streams above: they
+	// are validated here, not decoded (see colblockmeta.go).
+	var ok bool
+	nf := len(s.fields)
+	if b.zoneB, ok = readBlockMeta(c, zoneEntrySize, nf, func(r []byte) bool {
+		return int(binary.LittleEndian.Uint32(r)) < nf
+	}); !ok {
+		return nil
 	}
 	b.escClass = c.bytes()
-	if len(b.escClass) != 0 && len(b.escClass) != len(s.fields) {
+	if len(b.escClass) != 0 && len(b.escClass) != nf {
 		return nil // a class per field, or none at all
 	}
 	b.escAbsent = c.bytes()
-	if len(b.escAbsent) != 0 && len(b.escAbsent) != (len(s.fields)+7)/8 {
+	if len(b.escAbsent) != 0 && len(b.escAbsent) != (nf+7)/8 {
 		return nil
 	}
-	if nx := int(c.u32()); nx > 0 {
-		if nx > len(s.fields) || !c.need(0) {
-			return nil
-		}
-		b.escExcRecs = make(map[int][]uint32, nx)
-		for j := 0; j < nx; j++ {
-			idx := int(c.u32())
-			cnt := int(c.u32())
-			if idx < 0 || idx >= len(s.fields) || cnt < 0 || !c.need(0) {
-				return nil
-			}
-			recs := make([]uint32, 0, cnt)
-			for r := 0; r < cnt; r++ {
-				k := c.u32()
-				if int(k) >= n {
-					return nil // an exceptional record outside the block
-				}
-				recs = append(recs, k)
-			}
-			b.escExcRecs[idx] = recs
-		}
+	if b.escExcB, ok = readEscExc(c, nf, n); !ok {
+		return nil
 	}
 	b.strDictComp = c.bytes()
 	b.strCodeComp = c.bytes()
-	if nd := int(c.u32()); nd > 0 {
-		if nd > len(s.fields) || !c.need(0) {
-			return nil
-		}
-		b.strDict = make([]strDictEntry, 0, nd)
-		for j := 0; j < nd; j++ {
-			idx := int(c.u32())
-			info := strDictField{
-				codeStart: int(c.u32()),
-				codeWidth: int(c.u32()),
-				dictStart: int(c.u32()),
-				count:     int(c.u32()),
-			}
-			info.noEscape = c.u32() != 0
-			if idx < 0 || idx >= len(s.fields) || (info.codeWidth != 1 && info.codeWidth != 2) {
-				return nil
-			}
-			b.strDict = append(b.strDict, strDictEntry{idx: idx, strDictField: info})
-		}
-		// strDictOf binary-searches; the on-disk entries are already idx-sorted, but sort defensively.
-		sort.Slice(b.strDict, func(i, j int) bool { return b.strDict[i].idx < b.strDict[j].idx })
+	if b.strDictB, ok = readBlockMeta(c, strDictEntrySize, nf, func(r []byte) bool {
+		w := binary.LittleEndian.Uint32(r[8:])
+		return int(binary.LittleEndian.Uint32(r)) < nf && (w == 1 || w == 2)
+	}); !ok {
+		return nil
+	}
+	// A payload from colPayloadVersionSortedMeta on promises idx order. Anything older -- including every
+	// sidecar section, which is read as version colPayloadVersion -- is checked block by block on first
+	// lookup (metaTables), since a writer before e88e4684 stored zones in map-iteration order.
+	if v >= colPayloadVersionSortedMeta {
+		b.markMetaSorted()
 	}
 	if c.err != nil {
 		return nil
@@ -652,6 +630,13 @@ func unmarshalColSegment(data []byte, codec Codec, internName func(string) uint3
 
 // unmarshalColSegmentAs is unmarshalColSegment for a body of payload version v (see appendColSegmentAs).
 func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uint32, v uint32) *colSegment {
+	var unknown uint32
+	return unmarshalColSegmentFlags(data, codec, internName, v, &unknown)
+}
+
+// unmarshalColSegmentFlags is unmarshalColSegmentAs reporting, through unknown, the flags of a version 5
+// flags word this build does not know. The segment is then nil: what such a flag means cannot be guessed.
+func unmarshalColSegmentFlags(data []byte, codec Codec, internName func(string) uint32, v uint32, unknown *uint32) *colSegment {
 	c := &cursor{b: data}
 	s := readAdSchema(c, internName)
 	if s == nil {
@@ -696,7 +681,7 @@ func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uin
 	blocks := make([]*columnarBlock, 0, nb)
 	total := 0
 	for i := 0; i < nb; i++ {
-		b := readColBlock(c, s, baseLayout, codec)
+		b := readColBlock(c, s, baseLayout, codec, v)
 		if b == nil {
 			return nil
 		}
@@ -758,7 +743,7 @@ func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uin
 				return nil
 			}
 			if c.u32() != 0 {
-				if gb.blk = readColBlock(c, g.schema, glayout, codec); gb.blk == nil {
+				if gb.blk = readColBlock(c, g.schema, glayout, codec, v); gb.blk == nil {
 					return nil
 				}
 			}
@@ -791,7 +776,19 @@ func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uin
 	if v >= colPayloadVersionLists && !readListBodySection(c, cs, internName) {
 		return nil
 	}
-	cs.rawRecords = v >= colPayloadVersionRaw
+	// Version 4 says by itself that the records may be raw; from version 5 the flags word says it.
+	cs.rawRecords = v == colPayloadVersionRaw
+	if v >= colPayloadVersionSortedMeta {
+		flags := c.u32()
+		if c.err != nil {
+			return nil
+		}
+		if u := flags &^ uint32(colPayloadFlagRaw); u != 0 {
+			*unknown = u
+			return nil
+		}
+		cs.rawRecords = flags&colPayloadFlagRaw != 0
+	}
 	// Anything after the group section is the remnant-name trailer or nothing: an older payload ends
 	// exactly here. A malformed trailer drops only the trailer -- the segment then reads as one that
 	// predates it, which is correct, only slower.
