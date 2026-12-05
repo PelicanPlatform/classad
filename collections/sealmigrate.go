@@ -279,10 +279,13 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 	if res.Rewritten > 0 || retiring {
 		c.pruneDicts()
 	}
-	if complete && retiring {
+	if complete && retiring && c.deleteDictsBelow(retiredBelow) {
 		// Only once nothing references them: an incomplete pass leaves segments on an older
-		// dictionary, and those still need it to be read. The pass that completes deletes it.
-		c.deleteDictsBelow(retiredBelow)
+		// dictionary, and those still need it to be read. And a dictionary left behind -- still
+		// registered because a scan pins a segment that used it, or an unlink that failed -- may
+		// hold plaintext samples, so the marker must not certify the store over it. The record
+		// keeps the bound, and the next pass resumes and deletes it without rotating again.
+		complete = false
 	}
 	if complete && c.markSealMigrationDone(stamp) {
 		c.sealCleanGen.Store(int64(gen))
@@ -311,6 +314,9 @@ func (c *Collection) sealMigrationDict(stamp string) (codec Codec, retiredBelow 
 	}
 	c.sealMarkerMu.Unlock()
 	if prog != nil && prog.Stamp == stamp {
+		// Every id at or above the bound is taken to be clean, so no id below it may be issued
+		// again: a dictionary registered there would be retired by the pass that registered it.
+		c.dicts.reserveFrom(prog.RetiredBelow)
 		codec = c.currentCodec()
 		if id, ok := c.dicts.idFor(codec); prog.RetiredBelow > 0 && ok && id != 0 && id < prog.RetiredBelow {
 			// Writing under a dictionary the migration retires: move off it, keeping the record's

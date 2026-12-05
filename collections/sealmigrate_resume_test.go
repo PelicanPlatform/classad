@@ -2,6 +2,8 @@ package collections
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -228,4 +230,105 @@ func sumInts(xs []int) int {
 		n += x
 	}
 	return n
+}
+
+// A pass whose old dictionaries could not all be deleted has not finished: a dictionary is its samples,
+// and one trained before the migration may hold plaintext. The marker was written anyway, so whatever
+// kept it -- a scan pinning a segment that used it, an unlink that failed -- kept it behind a marker
+// that skips every later pass. The pass now stays incomplete, and the next one resumes and deletes it.
+func TestMigrateStaysIncompleteWhileAnOldDictionaryRemains(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory mode this test relies on")
+	}
+	dir := t.TempDir()
+	c, _ := legacyDictStore(t, dir, "ClaimId-legacy-plaintext-dictleft", 2, 3000)
+	defer c.Close()
+	dicts := filepath.Join(dir, "dicts")
+	var once sync.Once
+	sealMigrateHook = func(stage string) {
+		if stage == "resealed" {
+			// The replacement is registered by now; from here nothing under dicts/ can be unlinked.
+			once.Do(func() {
+				if err := os.Chmod(dicts, 0o500); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	first := c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 1})
+	sealMigrateHook = nil
+	if err := os.Chmod(dicts, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if first.Rewritten == 0 {
+		t.Fatal("fixture: the pass rewrote nothing")
+	}
+	if maxDictIDIn(dicts) == 0 {
+		t.Fatal("fixture: the old dictionary was deleted, so this proves nothing")
+	}
+	if first.Complete || c.sealMigrationDone() {
+		t.Fatalf("pass %+v wrote the marker with a pre-migration dictionary still on disk", first)
+	}
+	prog := c.loadSealProgress()
+	if prog == nil || prog.RetiredBelow == 0 {
+		t.Fatalf("progress record %+v: the next pass could not resume", prog)
+	}
+
+	second := c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 1})
+	if !second.Complete || !second.Resumed || second.Rewritten != 0 {
+		t.Errorf("second pass %+v, want a resumed pass that completes without rewriting", second)
+	}
+	for _, d := range []string{dicts, filepath.Join(dicts, "attic"), filepath.Join(dicts, dictBackupDir)} {
+		entries, _ := os.ReadDir(d)
+		for _, e := range entries {
+			var id uint32
+			if _, err := fmt.Sscanf(e.Name(), "%d", &id); err == nil && id != 0 && id < prog.RetiredBelow {
+				t.Errorf("%s/%s outlived the migration that retired it", d, e.Name())
+			}
+		}
+	}
+}
+
+// Dictionary ids are issued above every id on disk, attic and backup included, and above a resumed
+// migration's bound. An id was reissued once only dicts/ held a higher one: after a rotation whose
+// training failed and a prune, a migration resuming with bound B rotated to a clean dictionary under
+// an id below B, retired it in the same pass, and could never finish.
+func TestDictionaryIdsAreNotReissuedBelowTheMigrationBound(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	c, opts := legacyDictStore(t, dir, "ClaimId-legacy-plaintext-idreuse", 2, 3000)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	attic := filepath.Join(dir, "dicts", "attic")
+	if err := os.MkdirAll(attic, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attic, "40.zst"), []byte("retired"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.dicts.next <= 40 {
+		t.Errorf("next dictionary id %d reissues the attic's 40", c.dicts.next)
+	}
+
+	// A migration under way with a bound above every id this store has issued.
+	const bound = 60
+	c.saveSealProgress(&sealProgress{Version: sealProgressVersion, Stamp: c.sealMigrationStamp(), RetiredBelow: bound})
+	r := c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 2})
+	if !r.Complete || !r.Resumed {
+		t.Fatalf("pass %+v, want a resumed pass that completes", r)
+	}
+	if id, ok := c.dicts.idFor(c.currentCodec()); !ok || (id != 0 && id < bound) {
+		t.Errorf("the pass writes under dictionary %d, below the bound %d it retires", id, bound)
+	}
 }
