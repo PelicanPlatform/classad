@@ -202,9 +202,15 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			els := make([]classad.Value, in.A)
 			copy(els, stack[base:])
 			stack = append(stack[:base], classad.NewListValue(els))
+			if p.script && capWork(stack[len(stack)-1]) != 0 {
+				return classad.NewErrorValue(), stack, budget + 1, false
+			}
 			ip++
 		case OpEvalNode:
 			stack = append(stack, evalDelegated(ev, p.nodes[in.A], p.nodeLocals[in.A], locals))
+			if p.script && capWork(stack[len(stack)-1]) != 0 {
+				return classad.NewErrorValue(), stack, budget + 1, false
+			}
 			ip++
 		case OpLoadLocal:
 			stack = append(stack, locals[in.A])

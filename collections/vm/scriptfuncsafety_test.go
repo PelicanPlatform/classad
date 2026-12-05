@@ -83,16 +83,16 @@ func TestStrcatIsChargedForItsWork(t *testing.T) {
 
 // TestStringGrowthIsCapped: a string longer than the cap stops the run, however large the budget.
 func TestStringGrowthIsCapped(t *testing.T) {
-	defer func(old int) { maxScriptStringBytes = old }(maxScriptStringBytes)
-	maxScriptStringBytes = 1 << 12
+	defer func(old int64) { maxScriptValueBytes = old }(maxScriptValueBytes)
+	maxScriptValueBytes = 1 << 12
 	sp := mustScript(t, "s = \"x\"\ni = 0\nwhile i < 20:\n    s = strcat(s, s)\n    i += 1\nresult = size(s)\n")
 	if v, ok := sp.RunLimited(mustAd(t, `[]`), 1<<40); ok {
-		t.Errorf("a string doubled past a %d-byte cap finished with %s", maxScriptStringBytes, v)
+		t.Errorf("a string doubled past a %d-byte cap finished with %s", maxScriptValueBytes, v)
 	}
 	// Under the cap nothing changes.
 	sp = mustScript(t, "s = \"x\"\ni = 0\nwhile i < 10:\n    s = strcat(s, s)\n    i += 1\nresult = size(s)\n")
 	if v, ok := sp.RunLimited(mustAd(t, `[]`), 1<<40); !ok || v.String() != "1024" {
-		t.Errorf("a 1024-byte string under a %d-byte cap = %s, ok=%v", maxScriptStringBytes, v, ok)
+		t.Errorf("a 1024-byte string under a %d-byte cap = %s, ok=%v", maxScriptValueBytes, v, ok)
 	}
 }
 

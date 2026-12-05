@@ -1737,15 +1737,26 @@ counting them as one step stopped being a proxy for time: twenty sorts of a 2^20
 209 steps and 2 GiB. Each built-in now reports the work it did beyond its step -- n log n, or one
 step per eight bytes of string produced -- and the stack and register executors add it to the
 charge, identically. The vector executor declines a call that reports any, which never happens over
-vector elements, since an element is a scalar. A string past 16 MiB ends the run as an exhausted
-budget does.
+vector elements, since an element is a scalar.
+
+**One cap on what a script builds, checked where values are produced.** A per-built-in cap was not a
+bound: `join("", s, s)` doubles a string past it in one step a trip, `split` makes a list of any
+length, and a length cap that counts a list's top level never sees `{L, L}` doubling the leaves.
+So the cap is on `classad.Value.Footprint` -- eight bytes a scalar plus a string's length, through
+nested lists, cached per list so a self-nested list is measured in time proportional to its distinct
+lists -- and it is applied to the result of every call (any built-in, ClassAd's included), strcat
+step, list literal and delegated subtree, in every executor: the only instructions that make a value
+rather than move or take one apart. Past 16 MiB the run ends as an exhausted budget does; the vector
+executor declines a call whose result is over it, and the per-record path then ends the run.
 
 **A registered function has no clock.** `ApplySelect` and a subscript of an ad read the CurrentTime
 magic when the ad lacks CurrentTime, which made `def f(s): return s.CurrentTime` a nondeterministic
 function that the purity gate admitted (and `s["CurrentTime"]` one on main already).
 `ScriptFunc.Call` evaluates with `Evaluator.DisableCurrentTime`, inherited by every evaluation it
-starts, so there a CurrentTime the ad does not define is `UNDEFINED`. It also recovers a cyclic
-argument ad to `ERROR` rather than letting the panic reach the scan. The
+starts, so there a CurrentTime the ad does not define is `UNDEFINED`. A list result is materialized
+with that evaluator before it is returned (`Evaluator.MaterializeLists`), so a lazy list taken from
+an argument does not read the clock later in the caller. It also recovers a cyclic argument ad to
+`ERROR` rather than letting the panic reach the scan. The
 compiled call carries its implementation in `funcInfo.fn`, so all three executors dispatch it through
 `applyFunc` with no table of their own. A call inside a delegated subtree is refused, as a script
 function's is (§2.6).

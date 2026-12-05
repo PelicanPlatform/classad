@@ -58,14 +58,34 @@ type scriptFn func(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 // called on it returns ERROR.
 const workOverCap = math.MaxInt
 
-// The hard caps on what a script may build. Variables so a test can lower them; nothing else
-// writes them.
-var (
-	// maxScriptListLen is the most elements a list built by a script built-in may hold.
-	maxScriptListLen = 1 << 20
-	// maxScriptStringBytes is the longest string strcat may build in a script.
-	maxScriptStringBytes = 16 << 20
-)
+// maxScriptValueBytes is the largest value a script may build, by classad.Value.Footprint: eight
+// bytes per scalar plus a string's length, counted through nested lists. A variable so a
+// test can lower it; nothing else writes it.
+//
+// IT IS CHECKED WHERE A VALUE IS PRODUCED, not per built-in: on the result of every call -- a
+// script built-in or a ClassAd one, so join, split, replace and the rest are covered with strcat
+// and append -- of every strcat step, `+=`, list literal and delegated subtree, in every executor.
+// Those are the only instructions that make a value rather than move or take apart one already
+// made. Footprint counts a list nested in another as often as it appears, so a list built by
+// nesting itself -- append(append({}, L), L) doubles the leaves for a constant few steps -- is
+// measured as what it prints and ships as.
+var maxScriptValueBytes int64 = 16 << 20
+
+// capWork is workOverCap when v is larger than a script may build, and 0 otherwise.
+func capWork(v classad.Value) int {
+	if (v.IsString() || v.IsList()) && v.Footprint() > maxScriptValueBytes {
+		return workOverCap
+	}
+	return 0
+}
+
+// produced applies the cap to a value an instruction produced along with the work it reported.
+func produced(v classad.Value, work int) (classad.Value, int) {
+	if capWork(v) != 0 {
+		return classad.NewErrorValue(), workOverCap
+	}
+	return v, work
+}
 
 // chargeWork adds a call's work to steps, reporting false when that exhausts budget.
 func chargeWork(steps, work, budget int) (int, bool) {
@@ -111,9 +131,13 @@ func ScriptBuiltinNames() []string {
 // the reference, and is charged its one step.
 func applyFunc(ev *classad.Evaluator, f funcInfo, args []classad.Value) (classad.Value, int) {
 	if f.fn != nil {
-		return f.fn(ev, args)
+		return produced(f.fn(ev, args))
 	}
-	return classad.ApplyFunction(ev, f.name, args), 0
+	v := classad.ApplyFunction(ev, f.name, args)
+	if !f.script {
+		return v, 0
+	}
+	return produced(v, 0)
 }
 
 // listElems materializes a list value's elements. ok=false for anything that is not a list.
@@ -280,7 +304,7 @@ func builtinSort(ev *classad.Evaluator, args []classad.Value) (classad.Value, in
 // or that winning UNDEFINED or ERROR, which strcat(acc, arg) keeps.
 //
 // It is charged one step per eight bytes of the string it produces, and a string past
-// maxScriptStringBytes ends the run: the chain copies the accumulated string at every step, and
+// maxScriptValueBytes ends the run: the chain copies the accumulated string at every step, and
 // `s = strcat(s, s)` doubles one per trip.
 func strcatStep(ev *classad.Evaluator, acc, arg classad.Value) (classad.Value, int) {
 	v := classad.ApplyFunction(ev, "strcat", []classad.Value{acc, arg})
@@ -288,10 +312,7 @@ func strcatStep(ev *classad.Evaluator, acc, arg classad.Value) (classad.Value, i
 		return v, 0
 	}
 	str, _ := v.StringValue()
-	if len(str) > maxScriptStringBytes {
-		return classad.NewErrorValue(), workOverCap
-	}
-	return v, len(str) / 8
+	return produced(v, len(str)/8)
 }
 
 // cmpIntReal compares an integer with a real by their exact values. A NaN real orders first.
@@ -325,7 +346,7 @@ func cmpIntReal(i int64, r float64) int {
 // ERROR.
 //
 // Charged the elements it produces, len(list)+1, so growing a list one append at a time is charged
-// the quadratic copying it does. A result longer than maxScriptListLen ends the run.
+// the quadratic copying it does. A result past maxScriptValueBytes ends the run (applyFunc).
 func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	l, v := args[0], args[1]
 	if l.IsUndefined() {
@@ -335,9 +356,6 @@ func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 	if !ok {
 		return classad.NewErrorValue(), 0
 	}
-	if len(els)+1 > maxScriptListLen {
-		return classad.NewErrorValue(), workOverCap
-	}
 	out := make([]classad.Value, len(els), len(els)+1)
 	copy(out, els)
 	return classad.NewListValue(append(out, v)), len(out) + 1
@@ -346,7 +364,7 @@ func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 // builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
 // then UNDEFINED if either is UNDEFINED, then ERROR unless both are lists.
 //
-// Charged the elements it produces; a result longer than maxScriptListLen ends the run.
+// Charged the elements it produces; a result past maxScriptValueBytes ends the run.
 func builtinConcat(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	return concatValues(ev, args[0], args[1])
 }
@@ -364,9 +382,6 @@ func concatValues(ev *classad.Evaluator, a, b classad.Value) (classad.Value, int
 		return classad.NewErrorValue(), 0
 	}
 	n := len(as) + len(bs)
-	if n > maxScriptListLen {
-		return classad.NewErrorValue(), workOverCap
-	}
 	out := make([]classad.Value, 0, n)
 	return classad.NewListValue(append(append(out, as...), bs...)), n
 }
@@ -396,9 +411,12 @@ func addAssign(ev *classad.Evaluator, x, e classad.Value) (classad.Value, int) {
 
 // applyBinop applies a compiled binary operator, returning its value and the work it did beyond its
 // one step: the reference's operator, which does none, or addAssign for `+=`.
+//
+// `+=` builds a value, so its result is held to the value cap; no other operator can build one
+// larger than its operands.
 func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) (classad.Value, int) {
 	if op == opAddAssign {
-		return addAssign(ev, l, r)
+		return produced(addAssign(ev, l, r))
 	}
 	return ev.ApplyBinaryOp(op, l, r), 0
 }
