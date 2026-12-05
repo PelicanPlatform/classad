@@ -41,6 +41,10 @@ type DB struct {
 	// shared with the archive table's archiveconfig.json.
 	cfg *configFile[persistedIndexConfig]
 
+	// sealedIndexes names the configured indexes this open left out because the sealing policy
+	// seals their attribute (see openSealingFor).
+	sealedIndexes []string
+
 	// enc is the derived encryption state (data key for the live store, backup key +
 	// master envelope for snapshots), or nil when encryption is disabled. See db/encrypt.go.
 	enc *dbCrypto
@@ -237,9 +241,12 @@ type Config struct {
 	// next open). Empty ⇒ encryption disabled. See db/encrypt.go.
 	PoolKeys []KEK
 	// EncryptedAttrs names the attributes whose values are sealed at rest (case-
-	// insensitive). Only meaningful with PoolKeys set. An encrypted attribute may not
-	// also be indexed, and its value must not refer to other attributes: reads do not
-	// follow a reference inside a sealed value. See collections.Options.EncryptedAttrs.
+	// insensitive), on top of the private attributes, which are always sealed. A set
+	// persisted by a runtime SetEncryptedAttrs is added to it: configuration can widen
+	// the policy but not narrow it. A configured index on an attribute the policy seals
+	// is not built (see DB.SealedIndexes). Its values must not refer to other
+	// attributes: reads do not follow a reference inside a sealed value. See
+	// collections.Options.EncryptedAttrs.
 	EncryptedAttrs []string
 
 	// QueryParallelism is collections.Options.QueryParallelism: 0 auto, 1 serial, N>=2 a
@@ -276,14 +283,15 @@ func OpenConfig(cfg Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	sealing := openSealingFor(cfg) // the explicit set, and the configured indexes it leaves standing
 	opts := collections.Options{
 		Dir:                       cfg.Dir,
 		WatchHistory:              4096, // enables Watch
 		WatchRetain:               cfg.WatchRetain,
 		Ordered:                   cfg.Ordered,
 		HotAttrs:                  cfg.HotAttrs,
-		CategoricalAttrs:          cfg.CategoricalAttrs,
-		ValueAttrs:                cfg.ValueAttrs,
+		CategoricalAttrs:          sealing.categorical,
+		ValueAttrs:                sealing.value,
 		CompositeAttrs:            cfg.CompositeAttrs,
 		CategoricalComponentAttrs: cfg.CategoricalComponentAttrs,
 		ValueComponentAttrs:       cfg.ValueComponentAttrs,
@@ -298,8 +306,8 @@ func OpenConfig(cfg Config) (*DB, error) {
 		DisableReadVerification:   cfg.DisableReadVerification,
 		Codec:                     chooseBaseCodec(cfg.Dir), // ZSTD by default for new stores
 		DataKey:                   enc.data(),
-		EncryptedAttrs:            openEncryptedAttrs(cfg), // the persisted policy, if loadIndexConfig would restore it
-		SegmentSize:               cfg.SegmentSize,         // 0 ⇒ collections default (8 MiB)
+		EncryptedAttrs:            sealing.encrypted,
+		SegmentSize:               cfg.SegmentSize, // 0 ⇒ collections default (8 MiB)
 		QueryParallelism:          cfg.QueryParallelism,
 		AggMinBytes:               cfg.AggMinBytes,
 		// Process-global shared block-cache budgets (0 ⇒ collections default). Both are set here at DB
@@ -323,6 +331,7 @@ func OpenConfig(cfg Config) (*DB, error) {
 	}
 	db := &DB{
 		c: c, id: loadOrCreateDBID(cfg.Dir), instance: randID(), dir: cfg.Dir, enc: enc,
+		sealedIndexes: sealing.sealedIndexes,
 		// Seeded with the configured hot attributes so the first save files them under the
 		// human tier rather than attributing them to a refresh that has not run yet.
 		cfg: newConfigFile(cfg.Dir, indexConfigFile, persistedIndexConfig{
@@ -332,6 +341,9 @@ func OpenConfig(cfg Config) (*DB, error) {
 	// Reapply any index/hot-set configuration persisted by a previous run's
 	// runtime changes (AddIndex/AddHotAttrs/...), so they survive a restart.
 	db.loadIndexConfig()
+	if sealing.widened {
+		db.saveIndexConfig() // configuration widened the persisted policy: keep it widened
+	}
 	// A store written before private attributes were sealed still holds them in the clear, and nothing
 	// would ever report it: sealing applies at encode time, so it protects new writes and leaves the
 	// existing ones exactly as they were. Rewrite them now.
@@ -1140,6 +1152,11 @@ func (db *DB) SetEncryptedAttrs(attrs []string) error {
 	db.saveIndexConfig()
 	return nil
 }
+
+// SealedIndexes names the configured indexes (Config.CategoricalAttrs / ValueAttrs) this open did not
+// build because the sealing policy seals their attribute: a sealed value can never satisfy an index,
+// and the policy wins. A daemon should report a non-empty list, since nothing else will.
+func (db *DB) SealedIndexes() []string { return append([]string(nil), db.sealedIndexes...) }
 
 // EncryptedAttrNames returns the explicit encrypted-attribute set (not the always-on
 // private attributes). EncryptionEnabled reports whether encryption at rest is active.
