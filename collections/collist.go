@@ -618,7 +618,7 @@ func (b *columnarBlock) listExceptions(lc *vm.ListColumn, name string) bool {
 		if !testBit(lc.Other, k) {
 			continue
 		}
-		gk := b.segBase + k
+		gk := int(b.segBase) + k
 		if gk >= cs.offsLen() {
 			return false
 		}

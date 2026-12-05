@@ -292,7 +292,11 @@ type columnarBlock struct {
 	// in that segment, so the block can ask which of its cells the records still hold (heldAt). nil
 	// for a sidecar block.
 	native  *colSegment
-	segBase int
+	segBase uint32
+	// heldOff locates the block's held entries in its store (see colheld.go): one past the offset of
+	// their length prefix, so 0 means the block holds none. A u32 beside segBase, so the pair costs
+	// the word segBase alone used to.
+	heldOff uint32
 
 	// ext is what few blocks carry (see blockExt); nil for the rest. Read through x, written through xw.
 	ext *blockExt

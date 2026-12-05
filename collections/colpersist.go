@@ -97,8 +97,8 @@ const (
 	// an older build would read as damage; the version is there only to make that build refuse the
 	// segment instead.
 	//
-	// 5 (colPayloadVersionSortedMeta): version 4's body, then a flags word (colPayloadFlagRaw) after the
-	// list section. Every block's zone and string-dictionary records are sorted by field index, so a
+	// 5 (colPayloadVersionSortedMeta): version 4's body, then a flags word (colPayloadFlagRaw,
+	// colPayloadFlagHeldBitmaps) after the list section, then whatever sections the flags announce. Every block's zone and string-dictionary records are sorted by field index, so a
 	// reader binary-searches them where they lie instead of decoding and sorting a copy per block (see
 	// colblockmeta.go). Whether the records may be raw, which version 4 said by being version 4, is the
 	// flag.
@@ -120,9 +120,24 @@ const (
 	colPayloadHdr               = 4 + 4                       // magic u32 | version u32
 )
 
-// colPayloadFlagRaw, in a version 5 payload's flags word, says the segment's records may be stored raw
-// (rawFlag).
-const colPayloadFlagRaw = 1
+// The flags of a version 5 payload's flags word.
+//
+// colPayloadFlagRaw says the segment's records may be stored raw (rawFlag).
+//
+// colPayloadFlagHeldBitmaps says the payload carries a held section after the flags word: per base
+// block, which records keep which schema field in their remnants (see colheld.go). A build that
+// predates it refuses the payload with ErrUnsupportedColumnarVersion, as it refuses any flag it does
+// not know -- a one-way upgrade, with no version bump. Such a build could not have misread the payload
+// anyway, since it would take the section for the trailers that follow, so refusing costs nothing a
+// version bump would not.
+const (
+	colPayloadFlagRaw         = 1
+	colPayloadFlagHeldBitmaps = 2
+)
+
+// colPayloadKnownFlags is every flag this build reads. A variable only so a test can play an older
+// build, which knows fewer.
+var colPayloadKnownFlags uint32 = colPayloadFlagRaw | colPayloadFlagHeldBitmaps
 
 // adSchemaMaxFields bounds a stored schema's field count. readAdSchema rejects anything larger, which
 // is also what keeps a legacy payload's first four bytes clear of colPayloadMagic.
@@ -229,7 +244,7 @@ func unmarshalColPayload(blob []byte, codec Codec, internName func(string) uint3
 		// The payload verified, so a flag this build does not know was written by a newer build: refused
 		// like a version it does not read, not taken for damage.
 		return nil, fmt.Errorf("%w: version %d payload carries flags %#x, this build knows %#x",
-			ErrUnsupportedColumnarVersion, version, unknown, uint32(colPayloadFlagRaw))
+			ErrUnsupportedColumnarVersion, version, unknown, colPayloadKnownFlags)
 	}
 	if cs == nil {
 		return nil, errColPayloadMalformed
@@ -498,7 +513,15 @@ func appendColSegmentAs(dst []byte, cs *colSegment, nameOf func(uint32) (string,
 		if cs.rawRecords {
 			flags |= colPayloadFlagRaw
 		}
+		if cs.heldBitmaps {
+			flags |= colPayloadFlagHeldBitmaps
+		}
 		dst = appendU32(dst, flags)
+		// The held section, right after the flag that announces it and before the trailers, which a
+		// reader finds by what follows the body.
+		if cs.heldBitmaps {
+			dst = appendHeldSection(dst, cs)
+		}
 	}
 	// The remnant-name trailer goes last, after everything an older build parses (see
 	// colRemnantTrailer). Only a columnarized segment's payload carries one.
@@ -799,11 +822,14 @@ func unmarshalColSegmentFlags(data []byte, codec Codec, internName func(string) 
 		if c.err != nil {
 			return nil
 		}
-		if u := flags &^ uint32(colPayloadFlagRaw); u != 0 {
+		if u := flags &^ colPayloadKnownFlags; u != 0 {
 			*unknown = u
 			return nil
 		}
 		cs.rawRecords = flags&colPayloadFlagRaw != 0
+		if flags&colPayloadFlagHeldBitmaps != 0 && !readHeldSection(c, cs) {
+			return nil
+		}
 	}
 	// Anything after the group section is the remnant-name trailer or nothing: an older payload ends
 	// exactly here. A malformed trailer drops only the trailer -- the segment then reads as one that

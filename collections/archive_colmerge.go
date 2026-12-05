@@ -94,10 +94,22 @@ type colMergeSeams struct {
 	staged func(out *segment) bool
 }
 
+// published returns the source segment's published payload, bound to its records, for the passes that
+// read them (carryHeldSections); nil when there is none.
+func (src *colMergeSource) published() *colSegment {
+	if cn := src.seg.colNative.Load(); cn != nil {
+		return cn.seg
+	}
+	return nil
+}
+
 // colMergeStats is what one concatenated merge rebuilt: records transcoded into the merged dictionary,
 // records stored afresh under the merged codec, and sources whose cold tails were rekeyed.
 type colMergeStats struct {
 	transcoded, recompressed, rekeyed int
+	// heldCarried and heldLearned count the sources whose held sections were copied, and those whose
+	// held sets were learned from their remnants because their payloads carry none.
+	heldCarried, heldLearned int
 }
 
 // colMergeSource is one source of a concatenated merge: its parsed payload and how its records reach
@@ -368,6 +380,24 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 			if !src.cs.dictKeyed {
 				cs.dictKeyed = false
 			}
+		}
+	}
+	// The held sections. A block's entries describe its own records by field ordinal, and the sources'
+	// schemas are byte-identical, so a source's entries carry over as they are. A source written
+	// without them has them learned from its remnants (the pass its readers would make), so the merge
+	// leaves no segment behind on the format; when that cannot be done the merged payload goes without,
+	// and its readers learn the set from the records exactly as they did from the source's.
+	cs.heldBitmaps = true
+	for _, src := range srcs {
+		had := src.cs.heldBitmaps
+		if !carryHeldSections(src.cs, src.published()) {
+			cs.heldBitmaps = false
+			break
+		}
+		if had {
+			st.heldCarried++
+		} else {
+			st.heldLearned++
 		}
 	}
 	nrec := 0
