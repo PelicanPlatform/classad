@@ -1801,8 +1801,9 @@ and a predicated and a loop shape in the batch-invariance law). It is an operato
 an opcode for the same reason: in every respect the compiler, the optimizer and the charge care
 about, it is a binary operator.
 
-**Each charges the elements it produces, and a list past 2^20 elements ends the run** (S6's
-mechanism). Charged one step, `L += L` built a GiB in 125 steps and thirty thousand appends ran
+**Each charges the elements it produces, and its result is held to the value cap** (S6's
+mechanism; the cap counts a nested list's leaves, so `append(append({}, L), L)` -- two elements at
+the top, twice the leaves -- is stopped too). Charged one step, `L += L` built a GiB in 125 steps and thirty thousand appends ran
 five seconds inside the budget. Growth by copying is still quadratic in the number of appends, and
 that is now visible in the charge rather than hidden from it.
 

@@ -23,3 +23,18 @@ func TestListGrowthIsCapped(t *testing.T) {
 		t.Errorf("a 1024-element list at a %d-byte cap = %s, ok=%v", maxScriptValueBytes, v, ok)
 	}
 }
+
+// TestNestedAppendGrowthIsCapped: nesting a list in itself through append, concat or `+=` doubles its
+// leaves per trip while the top level stays at two elements, so a cap on length never saw it. The
+// value cap counts the leaves; this runs at the shipped cap.
+func TestNestedAppendGrowthIsCapped(t *testing.T) {
+	for _, src := range []string{
+		"L = {1}\ni = 0\nwhile i < 40:\n    L = append(append({}, L), L)\n    i += 1\nresult = size(L)\n",
+		"L = {1}\ni = 0\nwhile i < 40:\n    L = concat(append({}, L), append({}, L))\n    i += 1\nresult = size(L)\n",
+		"L = {1}\ni = 0\nwhile i < 40:\n    M = append({}, L)\n    M += append({}, L)\n    L = M\n    i += 1\nresult = size(L)\n",
+	} {
+		if v, ok := finishes(t, src); ok {
+			t.Errorf("%q nested a list to 2^40 leaves and finished with %s", src, v)
+		}
+	}
+}
