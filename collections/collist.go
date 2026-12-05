@@ -368,13 +368,13 @@ func attachBlockLists(b *columnarBlock, rows []listRow, codec Codec, name func(u
 	if len(ids) == 0 {
 		return
 	}
-	b.listIDs, b.listNames = ids, names
-	b.listComp = codec.Compress(nil, body)
+	b.xw().listIDs, b.xw().listNames = ids, names
+	b.xw().listComp = codec.Compress(nil, body)
 }
 
 // listFieldOf returns the position of attribute id among b's list fields.
 func (b *columnarBlock) listFieldOf(id uint32) (int, bool) {
-	for i, x := range b.listIDs {
+	for i, x := range b.x().listIDs {
 		if x == id {
 			return i, true
 		}
@@ -563,7 +563,7 @@ func (s *blockVecSource) LoadListColumn(name string, scope ast.AttributeScope) (
 		return nil, false
 	}
 	b := s.blk
-	if b == nil || len(b.listIDs) == 0 {
+	if b == nil || len(b.x().listIDs) == 0 {
 		return nil, false
 	}
 	id, _, known := s.resolveRef(name)
@@ -692,7 +692,7 @@ const (
 // hasLists reports whether any base block of the segment keeps list columns.
 func (cs *colSegment) hasLists() bool {
 	for _, b := range cs.blocks {
-		if len(b.listIDs) > 0 {
+		if len(b.x().listIDs) > 0 {
 			return true
 		}
 	}
@@ -710,7 +710,7 @@ func appendListSection(dst []byte, blocks []*columnarBlock) []byte {
 	index := map[string]int{}
 	var names []string
 	for _, b := range blocks {
-		for _, nm := range b.listNames {
+		for _, nm := range b.x().listNames {
 			if _, ok := index[strings.ToLower(nm)]; !ok {
 				index[strings.ToLower(nm)] = len(names)
 				names = append(names, nm)
@@ -724,11 +724,11 @@ func appendListSection(dst []byte, blocks []*columnarBlock) []byte {
 	}
 	dst = appendU32(dst, uint32(len(blocks)))
 	for _, b := range blocks {
-		dst = appendU32(dst, uint32(len(b.listNames)))
-		for _, nm := range b.listNames {
+		dst = appendU32(dst, uint32(len(b.x().listNames)))
+		for _, nm := range b.x().listNames {
 			dst = appendU32(dst, uint32(index[strings.ToLower(nm)]))
 		}
-		dst = appendBytes(dst, b.listComp)
+		dst = appendBytes(dst, b.x().listComp)
 	}
 	return dst
 }
@@ -811,7 +811,7 @@ func readListSection(body []byte, cs *colSegment, internName func(string) uint32
 		for j, nm := range atts[i].names {
 			ids[j] = internName(nm)
 		}
-		b.listIDs, b.listNames, b.listComp = ids, atts[i].names, atts[i].comp
+		b.xw().listIDs, b.xw().listNames, b.xw().listComp = ids, atts[i].names, atts[i].comp
 	}
 	return true
 }
@@ -820,9 +820,13 @@ func readListSection(body []byte, cs *colSegment, internName func(string) uint32
 // trailer region that turned out not to parse.
 func (cs *colSegment) dropTrailerState() {
 	for _, b := range cs.blocks {
-		b.ccols, b.ccBlob, b.computed, b.computedComp = nil, nil, nil, nil
+		x := b.ext
+		if x == nil {
+			continue
+		}
+		x.ccols, x.ccBlob, x.computed, x.computedComp = nil, nil, nil, nil
 		if !cs.listsInBody { // a version 3 body's lists did not come from a trailer
-			b.listIDs, b.listNames, b.listComp = nil, nil, nil
+			x.listIDs, x.listNames, x.listComp = nil, nil, nil
 		}
 	}
 }
@@ -831,7 +835,7 @@ func (cs *colSegment) dropTrailerState() {
 // carry a column for each (see buildBlockLists).
 func (c *Collection) noteListFields(cs *colSegment) {
 	for _, b := range cs.blocks {
-		for _, id := range b.listIDs {
+		for _, id := range b.x().listIDs {
 			c.listHint.Store(id, struct{}{})
 		}
 	}

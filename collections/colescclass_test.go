@@ -146,12 +146,12 @@ func TestEscapeClassSurvivesPersistence(t *testing.T) {
 		t.Fatal("unmarshal returned nil")
 	}
 	rb := got.blocks[0]
-	if len(rb.escClass) != len(blk.escClass) {
-		t.Fatalf("reloaded %d classes, want %d", len(rb.escClass), len(blk.escClass))
+	if len(rb.escClassBytes()) != len(blk.escClassBytes()) {
+		t.Fatalf("reloaded %d classes, want %d", len(rb.escClassBytes()), len(blk.escClassBytes()))
 	}
-	for i := range blk.escClass {
-		if rb.escClass[i] != blk.escClass[i] {
-			t.Errorf("field %d: class %d after reload, was %d", i, rb.escClass[i], blk.escClass[i])
+	for i := range blk.escClassBytes() {
+		if rb.escClassBytes()[i] != blk.escClassBytes()[i] {
+			t.Errorf("field %d: class %d after reload, was %d", i, rb.escClassBytes()[i], blk.escClassBytes()[i])
 		}
 	}
 	rbExc, blkExc := rb.escExcMap(), blk.escExcMap()

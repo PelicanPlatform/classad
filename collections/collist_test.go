@@ -119,7 +119,7 @@ func listColumnsHeld(c *Collection) int {
 			}
 			if cn := seg.colNative.Load(); cn != nil {
 				for _, b := range cn.seg.blocks {
-					n += len(b.listIDs)
+					n += len(b.x().listIDs)
 				}
 			}
 		}
@@ -148,7 +148,7 @@ func buildListFixtureMoves(t *testing.T, n int, archive, interned bool, moves in
 			}
 			if cn := seg.colNative.Load(); cn != nil {
 				for _, b := range cn.seg.blocks {
-					odd = odd || (len(b.listIDs) > 0 && b.n%64 != 0)
+					odd = odd || (len(b.x().listIDs) > 0 && b.n%64 != 0)
 				}
 			}
 		}
@@ -450,12 +450,12 @@ func TestListTrailerSkipsUnknownSections(t *testing.T) {
 	// version 1 payload, since only a body older than version 3 carries its lists in the trailer.
 	saved := make([][]uint32, len(cs.blocks))
 	for i, b := range cs.blocks {
-		saved[i] = b.listIDs
-		b.listIDs = nil
+		saved[i] = b.x().listIDs
+		b.xw().listIDs = nil
 	}
 	bare := marshalColPayloadAs(cs, nameOf, colPayloadVersion)
 	for i, b := range cs.blocks {
-		b.listIDs = saved[i]
+		b.xw().listIDs = saved[i]
 	}
 	ext := appendU32(nil, colExtTrailer)
 	ext = appendU32(ext, 2)

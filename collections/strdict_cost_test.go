@@ -49,13 +49,13 @@ func TestStrDictCost(t *testing.T) {
 				for _, b := range seg.blocks {
 					st.blocks++
 					st.records += b.n
-					st.bits += len(b.bits)
-					st.hotCol += len(b.hotCol)
-					st.coldNum += len(b.coldNumComp)
-					st.str += len(b.strComp)
-					st.cold += len(b.coldComp)
-					st.dict += len(b.strDictComp)
-					st.code += len(b.strCodeComp)
+					st.bits += len(b.bitsBytes())
+					st.hotCol += len(b.hotColBytes())
+					st.coldNum += len(b.coldNumCompBytes())
+					st.str += len(b.strCompBytes())
+					st.cold += len(b.coldCompBytes())
+					st.dict += len(b.strDictCompBytes())
+					st.code += len(b.strCodeCompBytes())
 					st.dictFields += b.strDictCount()
 				}
 			}

@@ -44,6 +44,8 @@ func groupableKind(k adKind) bool { return numericKind(k) || k == akString }
 // there costs exactly what it did. String fields get the dictionary machinery above.
 type groupCol struct {
 	blk      *columnarBlock
+	esc      escView // blk's escape bitmaps, taken once
+	owned    []byte  // blk's dictionary descriptors (metaDict), taken once
 	fieldIdx int
 	fieldID  uint32
 	isStr    bool
@@ -128,7 +130,7 @@ func newGroupCol(blk *columnarBlock, fieldIdx int, fieldID uint32, bc *blockCach
 	if !blk.hasFieldIdx(fieldIdx) {
 		return groupCol{}, false
 	}
-	c := groupCol{blk: blk, fieldIdx: fieldIdx, fieldID: fieldID}
+	c := groupCol{blk: blk, esc: blk.escapes(), owned: blk.metaDict(), fieldIdx: fieldIdx, fieldID: fieldID}
 	if blk.schema.fields[fieldIdx].kind != akString {
 		num, ok := newNumCol(blk, fieldIdx, fieldID, bc)
 		if !ok {
@@ -260,7 +262,7 @@ func (gc *groupCols) accFor(k int, bc *blockCache, acc *groupAccum, nAgg int) (*
 
 // coded reports whether record k's value is a code of the dictionary: a literal, or a computed cell.
 func (c *groupCol) coded(k int) bool {
-	return !testBit(c.blk.escapeAt(k), c.fieldIdx) || (c.computed != nil && testBit(c.computed, k))
+	return !testBit(c.esc.at(k), c.fieldIdx) || (c.computed != nil && testBit(c.computed, k))
 }
 
 // compAt derives record k's component the slow way: for a numeric column, a block where the string
@@ -279,7 +281,7 @@ func (c *groupCol) compAt(k int, bc *blockCache, acc *groupAccum) (groupComp, bo
 		// read the literal itself rather than declining the way the numbers-only path had to.
 		return escapedGroupComp(c.blk, k, c.fieldID, bc, acc)
 	}
-	if c.hasDict || testBit(c.blk.escapeAt(k), c.fieldIdx) {
+	if c.hasDict || testBit(c.esc.at(k), c.fieldIdx) {
 		// With a dictionary this is reached only for an ESCAPED record that is not computed -- accFor
 		// serves every other one -- and such a value is never in the dictionary.
 		return escapedGroupComp(c.blk, k, c.fieldID, bc, acc)
@@ -302,11 +304,11 @@ func (c *groupCol) compAt(k int, bc *blockCache, acc *groupAccum) (groupComp, bo
 func (c *groupCol) positionalStrAt(k int) (string, bool) {
 	b := c.blk
 	region := c.strRegion[b.strOffAt(k):b.strOffAt(k+1)]
-	esc := b.escapeAt(k)
+	esc := c.esc.at(k)
 	for i := range b.schema.fields {
 		// A field the dictionary owns is NOT written here, so walking past it would misalign every
 		// field after it.
-		if b.schema.fields[i].kind != akString || testBit(esc, i) || b.dictOwns(i) {
+		if b.schema.fields[i].kind != akString || testBit(esc, i) || dictOwnsIn(c.owned, i) {
 			continue
 		}
 		l, n := binary.Uvarint(region)

@@ -298,7 +298,7 @@ func TestListColumnBytesReport(t *testing.T) {
 				total += int64(seg.used)
 				if cn := seg.colNative.Load(); cn != nil {
 					for _, b := range cn.seg.blocks {
-						lists += int64(len(b.listComp)) + 8 + 4*int64(len(b.listIDs))
+						lists += int64(len(b.x().listComp)) + 8 + 4*int64(len(b.x().listIDs))
 					}
 				}
 			}

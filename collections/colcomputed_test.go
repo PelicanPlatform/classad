@@ -416,8 +416,8 @@ func TestComputedCellsReassembleByteIdentically(t *testing.T) {
 		for _, seg := range sh.segs {
 			if cn := seg.colNative.Load(); cn != nil {
 				for _, b := range cn.seg.blocks {
-					computed += len(b.ccols)
-					b.ccols, b.ccBlob = nil, nil
+					computed += len(b.x().ccols)
+					b.xw().ccols, b.xw().ccBlob = nil, nil
 				}
 			}
 		}
@@ -582,7 +582,7 @@ func TestComputedTrailerIsOptional(t *testing.T) {
 			}
 			// Drop the computed values from the live segment: the answers must not move.
 			for _, b := range cn.seg.blocks {
-				b.ccols, b.ccBlob = nil, nil
+				b.xw().ccols, b.xw().ccBlob = nil, nil
 			}
 			checked++
 		}
@@ -641,12 +641,12 @@ func toLegacyComputed(t *testing.T, c *Collection) int {
 				continue
 			}
 			for _, b := range cn.seg.blocks {
-				if len(b.ccols) == 0 {
+				if len(b.x().ccols) == 0 {
 					continue
 				}
 				rows := make([][]computedCell, b.n)
-				for i := range b.ccols {
-					cc := &b.ccols[i]
+				for i := range b.x().ccols {
+					cc := &b.x().ccols[i]
 					for k := 0; k < b.n; k++ {
 						node, ok := b.computedNode(k, cc.idx, cn.cache)
 						if !ok {
@@ -660,8 +660,8 @@ func toLegacyComputed(t *testing.T, c *Collection) int {
 					sort.Slice(rows[k], func(i, j int) bool { return rows[k][i].idx < rows[k][j].idx })
 				}
 				entries, raw := buildLegacyComputedRegion(rows)
-				b.computed, b.computedComp = entries, b.codec.Compress(nil, raw)
-				b.ccols, b.ccBlob = nil, nil
+				b.xw().computed, b.xw().computedComp = entries, b.codec.Compress(nil, raw)
+				b.xw().ccols, b.xw().ccBlob = nil, nil
 			}
 		}
 	}
@@ -692,14 +692,16 @@ func TestComputedLegacyRegionsStillRead(t *testing.T) {
 			trailer := appendComputedTrailer(nil, cn.seg.blocks)
 			back := &colSegment{blocks: make([]*columnarBlock, len(cn.seg.blocks))}
 			for i, b := range cn.seg.blocks {
-				back.blocks[i] = &columnarBlock{schema: b.schema, n: b.n, strDictB: b.strDictB}
+				nb := &columnarBlock{schema: b.schema, n: b.n}
+				nb.setBytes(&nb.strDictS, b.strDictBytes())
+				back.blocks[i] = nb
 			}
 			if !readComputedTrailer(trailer, back) {
 				t.Fatal("a legacy computed trailer does not read back")
 			}
 			for i, b := range back.blocks {
-				if len(b.ccols) != 0 || !slices.Equal(b.computed, cn.seg.blocks[i].computed) ||
-					!bytes.Equal(b.computedComp, cn.seg.blocks[i].computedComp) {
+				if len(b.x().ccols) != 0 || !slices.Equal(b.x().computed, cn.seg.blocks[i].x().computed) ||
+					!bytes.Equal(b.x().computedComp, cn.seg.blocks[i].x().computedComp) {
 					t.Fatal("a legacy computed trailer read back differently")
 				}
 			}
@@ -722,7 +724,7 @@ func TestComputedLegacyRegionsStillRead(t *testing.T) {
 		for _, seg := range sh.segs {
 			if cn := seg.colNative.Load(); cn != nil {
 				for _, b := range cn.seg.blocks {
-					if len(b.computed) > 0 {
+					if len(b.x().computed) > 0 {
 						t.Fatal("re-columnarizing kept a legacy computed region")
 					}
 				}

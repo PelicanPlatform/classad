@@ -595,6 +595,9 @@ type cursor struct {
 	i        int
 	err      error
 	zeroCopy bool
+	// colStore is the shared store of the columnar blocks read from b (see readColBlock), made by the
+	// first of them.
+	colStore *colStore
 }
 
 func (c *cursor) need(n int) bool {

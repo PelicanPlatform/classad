@@ -79,14 +79,15 @@ func heapRetainedBy(build func() any) (uint64, any) {
 // calls). The blobs are built first and held outside the measurement, as the mmap is.
 //
 // Blocks are job-ad shaped at ~16 records each, the size a production archive seals at. With the zone,
-// dictionary and exception tables decoded into Go slices and maps a block kept ~2 KB here; aliasing the
-// stored records leaves the block struct itself.
+// dictionary and exception tables decoded into Go slices and maps a block kept ~2.5 KB here; aliasing the
+// stored records left the block struct itself, ~714 B with a slice header per stream; spans of one shared
+// store bring that to ~234 B (see colblockstore.go).
 func TestColBlockMetaHeapPerBlock(t *testing.T) {
 	c := New(Options{Shards: 1})
 	defer c.Close()
 	const nBlocks, perBlock = 2000, 16
 	cs := metaHeapSegment(t, c, nBlocks, perBlock)
-	if z, d := metaCounts(cs.blocks[0]); z < 30 || d == 0 || len(cs.blocks[0].escClass) == 0 {
+	if z, d := metaCounts(cs.blocks[0]); z < 30 || d == 0 || len(cs.blocks[0].escClassBytes()) == 0 {
 		t.Fatalf("fixture blocks carry %d zones and %d dictionaries, want job-ad-shaped metadata", z, d)
 	}
 	payload := marshalColPayload(cs, c.intern.Name)
@@ -125,11 +126,12 @@ func TestColBlockMetaHeapPerBlock(t *testing.T) {
 		perBlockHeap[path.name] = float64(bytes) / nBlocks
 		t.Logf("%s: %d blocks of %d records retain %d heap bytes, %.0f per block", path.name, nBlocks, perBlock, bytes, perBlockHeap[path.name])
 	}
-	// The block struct is a few hundred bytes. The decoded tables were several times that, so a bound
-	// well under them fails if any of the three comes back.
+	// The block struct with its streams as spans is 224 bytes, plus its slot in the segment's block list.
+	// A slice header per stream was ~700 B and the decoded tables several times that, so the bound fails if
+	// either comes back.
 	for name, v := range perBlockHeap {
-		if v > 1024 {
-			t.Errorf("%s: %.0f heap bytes per reopened block, want at most 1024", name, v)
+		if v > 320 {
+			t.Errorf("%s: %.0f heap bytes per reopened block, want at most 320", name, v)
 		}
 	}
 }

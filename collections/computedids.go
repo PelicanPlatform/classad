@@ -90,13 +90,13 @@ func forEachComputedFieldID(cs *colSegment, fn func(id uint32)) {
 		if b == nil || b.schema == nil {
 			continue
 		}
-		for _, e := range b.computed {
+		for _, e := range b.x().computed {
 			if e.idx < len(b.schema.fields) {
 				fn(b.schema.fields[e.idx].id)
 			}
 		}
-		for i := range b.ccols {
-			if idx := b.ccols[i].idx; idx < len(b.schema.fields) {
+		for i := range b.x().ccols {
+			if idx := b.x().ccols[i].idx; idx < len(b.schema.fields) {
 				fn(b.schema.fields[idx].id)
 			}
 		}

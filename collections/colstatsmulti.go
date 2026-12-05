@@ -93,8 +93,8 @@ type numCol struct {
 	blk      *columnarBlock
 	fieldIdx int
 	fieldID  uint32
-	escBytes int
-	region   []byte // the buffer this column lives in: uncompressed hot columns, or the decompressed
+	esc      escView // the block's escape bitmaps, taken once
+	region   []byte  // the buffer this column lives in: uncompressed hot columns, or the decompressed
 	//        cold-numeric region. Both columnar, so one reader serves both.
 	start    int // this field's offset within region
 	width    int
@@ -111,13 +111,13 @@ func newNumCol(blk *columnarBlock, fieldIdx int, fieldID uint32, bc *blockCache)
 	}
 	f := blk.schema.fields[fieldIdx]
 	c := numCol{
-		blk: blk, fieldIdx: fieldIdx, fieldID: fieldID, escBytes: blk.schema.escBytes,
+		blk: blk, fieldIdx: fieldIdx, fieldID: fieldID, esc: blk.escapes(),
 		width: f.width, unsigned: f.unsigned, isReal: f.kind == akReal, computed: blk.computedBits(fieldIdx),
 	}
 	// Hot and cold numerics are both columnar, so resolving a column is picking a buffer and an offset;
 	// the per-record read below no longer branches on which it was.
 	if start, hot := blk.hotColStart(fieldIdx); hot {
-		c.region, c.start = blk.hotCol, start
+		c.region, c.start = blk.hotColBytes(), start
 		return c, true
 	}
 	start, ok := blk.coldFieldStart(fieldIdx)
@@ -135,8 +135,7 @@ func newNumCol(blk *columnarBlock, fieldIdx int, fieldID uint32, bc *blockCache)
 // cell is at saying why there is no value (see numCell). A caller that skips missing values must use
 // this and give up on cellExpr: skipping an expression as if it were missing is a wrong answer.
 func (c *numCol) cell(k int, bc *blockCache) (colVal, numCell) {
-	base := k * c.blk.bitsStride
-	if testBit(c.blk.bits[base:base+c.escBytes], c.fieldIdx) && (c.computed == nil || !testBit(c.computed, k)) {
+	if testBit(c.esc.at(k), c.fieldIdx) && (c.computed == nil || !testBit(c.computed, k)) {
 		return c.blk.escapedNumCell(k, c.fieldID, bc)
 	}
 	raw := readIntLE(c.region[c.start+k*c.width:], c.width, c.unsigned)
@@ -154,7 +153,7 @@ func (c *numCol) cell(k int, bc *blockCache) (colVal, numCell) {
 func (b *columnarBlock) fieldIntAt(k, fieldIdx int, bc *blockCache) (int64, bool) {
 	f := b.schema.fields[fieldIdx]
 	if start, hot := b.hotColStart(fieldIdx); hot {
-		return readIntLE(b.hotCol[start+k*f.width:], f.width, f.unsigned), true
+		return readIntLE(b.hotColBytes()[start+k*f.width:], f.width, f.unsigned), true
 	}
 	start, ok := b.coldFieldStart(fieldIdx)
 	if !ok {

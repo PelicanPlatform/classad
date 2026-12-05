@@ -78,9 +78,9 @@ func TestColBlockLayoutSharedAcrossBlocks(t *testing.T) {
 	// Offsets aliased as packed u32: every record must reconstruct identically to the source block.
 	for bi, b := range []*columnarBlock{b1, b2} {
 		gb := got.blocks[bi]
-		if len(gb.strOffB) != (gb.n+1)*4 || len(gb.coldOffB) != (gb.n+1)*4 {
+		if len(gb.strOffBytes()) != (gb.n+1)*4 || len(gb.coldOffBytes()) != (gb.n+1)*4 {
 			t.Fatalf("block %d offset arrays not packed u32: strOffB=%d coldOffB=%d (n=%d)",
-				bi, len(gb.strOffB), len(gb.coldOffB), gb.n)
+				bi, len(gb.strOffBytes()), len(gb.coldOffBytes()), gb.n)
 		}
 		// zones and strDict are idx-sorted fixed-width records: the accessors binary-search, so the
 		// records must be ordered, and every entry must be findable.

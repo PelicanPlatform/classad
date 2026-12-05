@@ -93,7 +93,7 @@ func ListCellsMoved() (moved, keptNonCanonical int64) {
 // hasMovedLists reports whether any base block of the segment holds a list cell no record holds.
 func (cs *colSegment) hasMovedLists() bool {
 	for _, b := range cs.blocks {
-		if b.listMoved > 0 {
+		if b.x().listMoved > 0 {
 			return true
 		}
 	}
@@ -109,7 +109,7 @@ func (cs *colSegment) hasMovedLists() bool {
 // where a field's offsets are relative to the end of its offset table and an absent or OTHER cell is
 // empty. ok=false when a field does not parse.
 func renderListNodes(b *columnarBlock, raw []byte) ([]byte, bool) {
-	nf := len(b.listIDs)
+	nf := len(b.x().listIDs)
 	n := b.n
 	hdr := 8 + 4*nf
 	out := make([]byte, hdr, hdr+2*len(raw))
@@ -235,10 +235,10 @@ func (c *Collection) moveBlockLists(blocks []*columnarBlock, bodies [][]byte, d 
 	for _, b := range blocks {
 		lo := base
 		base += b.n
-		if len(b.listIDs) == 0 || base > len(bodies) {
+		if len(b.x().listIDs) == 0 || base > len(bodies) {
 			continue
 		}
-		raw, err := codec.Decompress(nil, b.listComp)
+		raw, err := codec.Decompress(nil, b.x().listComp)
 		if err != nil {
 			continue
 		}
@@ -246,8 +246,8 @@ func (c *Collection) moveBlockLists(blocks []*columnarBlock, bodies [][]byte, d 
 		if !ok {
 			continue
 		}
-		fieldOf := make(map[uint32]uint64, len(b.listIDs))
-		for j, id := range b.listIDs {
+		fieldOf := make(map[uint32]uint64, len(b.x().listIDs))
+		for j, id := range b.x().listIDs {
 			fieldOf[id] = uint64(j)
 		}
 		moved := 0
@@ -311,7 +311,7 @@ func (c *Collection) moveBlockLists(blocks []*columnarBlock, bodies [][]byte, d 
 			listCellsMoved.Add(int64(n))
 			listCellsKept.Add(int64(kept))
 		}
-		b.listMoved = moved
+		b.xw().listMoved = moved
 	}
 }
 
@@ -331,7 +331,7 @@ func appendListBodySection(dst []byte, blocks []*columnarBlock) []byte {
 	index := map[string]int{}
 	var names []string
 	for _, b := range blocks {
-		for _, nm := range b.listNames {
+		for _, nm := range b.x().listNames {
 			if _, ok := index[strings.ToLower(nm)]; !ok {
 				index[strings.ToLower(nm)] = len(names)
 				names = append(names, nm)
@@ -345,12 +345,12 @@ func appendListBodySection(dst []byte, blocks []*columnarBlock) []byte {
 	}
 	dst = appendU32(dst, uint32(len(blocks)))
 	for _, b := range blocks {
-		dst = appendU32(dst, uint32(len(b.listNames)))
-		for _, nm := range b.listNames {
+		dst = appendU32(dst, uint32(len(b.x().listNames)))
+		for _, nm := range b.x().listNames {
 			dst = appendU32(dst, uint32(index[strings.ToLower(nm)]))
 		}
-		dst = appendU32(dst, uint32(b.listMoved))
-		dst = appendBytes(dst, b.listComp)
+		dst = appendU32(dst, uint32(b.x().listMoved))
+		dst = appendBytes(dst, b.x().listComp)
 	}
 	return dst
 }
@@ -410,7 +410,8 @@ func readListBodySection(c *cursor, cs *colSegment, internName func(string) uint
 		for j, nm := range atts[i].names {
 			ids[j] = internName(nm)
 		}
-		b.listIDs, b.listNames, b.listComp, b.listMoved = ids, atts[i].names, atts[i].comp, atts[i].moved
+		x := b.xw()
+		x.listIDs, x.listNames, x.listComp, x.listMoved = ids, atts[i].names, atts[i].comp, atts[i].moved
 	}
 	cs.listsInBody = true
 	return true

@@ -205,21 +205,21 @@ func (bc *blockCache) stream(b *columnarBlock, k streamKind) ([]byte, error) {
 	var comp []byte
 	switch k {
 	case kindColdNum:
-		comp = b.coldNumComp
+		comp = b.coldNumCompBytes()
 	case kindStr:
-		comp = b.strComp
+		comp = b.strCompBytes()
 	case kindCold:
-		comp = b.coldComp
+		comp = b.coldCompBytes()
 	case kindStrDict:
-		comp = b.strDictComp
+		comp = b.strDictCompBytes()
 	case kindStrCode:
-		comp = b.strCodeComp
+		comp = b.strCodeCompBytes()
 	case kindComputed:
-		comp = b.computedComp
+		comp = b.x().computedComp
 	case kindRemDict:
-		comp = b.remDictComp
+		comp = b.remDictCompBytes()
 	case kindList:
-		comp = b.listComp
+		comp = b.x().listComp
 	}
 	raw, err := b.codec.Decompress(nil, comp)
 	if err != nil {

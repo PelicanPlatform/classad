@@ -232,8 +232,9 @@ func (s *blockVecSource) loadStr(idx int, id uint32, dst *vm.Vec) bool {
 				}
 				return true
 			}
+			ev := b.escapes()
 			for k := 0; k < b.n; k++ {
-				if testBit(b.escapeAt(k), idx) && (cb == nil || !testBit(cb, k)) {
+				if testBit(ev.at(k), idx) && (cb == nil || !testBit(cb, k)) {
 					dst.St[k] = vm.VsUndef // repaired from the cold tail below
 					continue
 				}
@@ -251,8 +252,9 @@ func (s *blockVecSource) loadStr(idx int, id uint32, dst *vm.Vec) bool {
 		return false
 	}
 	escFree := b.escapeFree(idx)
+	ev, owned := b.escapes(), b.metaDict()
 	for k := 0; k < b.n; k++ {
-		esc := b.escapeAt(k)
+		esc := ev.at(k)
 		if !escFree && testBit(esc, idx) {
 			dst.St[k] = vm.VsUndef // repaired from the cold tail below
 			continue
@@ -262,7 +264,7 @@ func (s *blockVecSource) loadStr(idx int, id uint32, dst *vm.Vec) bool {
 		for i := range b.schema.fields {
 			// A field the dictionary owns is NOT in this region, so walking past it would misalign every
 			// field after it.
-			if b.schema.fields[i].kind != akString || testBit(esc, i) || b.dictOwns(i) {
+			if b.schema.fields[i].kind != akString || testBit(esc, i) || dictOwnsIn(owned, i) {
 				continue
 			}
 			l, n := binary.Uvarint(rec)
@@ -357,6 +359,7 @@ func (s *blockVecSource) loadNum(idx int, f adField, id uint32, dst *vm.Vec) boo
 // the reference applies.
 func (s *blockVecSource) loadBool(idx int, f adField, id uint32, dst *vm.Vec) bool {
 	b := s.blk
+	bits, stride, eb, bb := b.bitsBytes(), b.stride(), b.schema.escBytes, b.schema.boolBytes
 	if b.valueEscapeFree(idx) {
 		for w := range dst.Hi {
 			start := w * 64
@@ -366,8 +369,8 @@ func (s *blockVecSource) loadBool(idx int, f adField, id uint32, dst *vm.Vec) bo
 			}
 			var lo uint64
 			for k := start; k < end; k++ {
-				base := k*b.bitsStride + b.schema.escBytes
-				if testBit(b.bits[base:base+b.schema.boolBytes], f.boolBit) {
+				base := k*stride + eb
+				if testBit(bits[base:base+bb], f.boolBit) {
 					lo |= 1 << uint(k-start)
 				}
 			}
@@ -378,8 +381,8 @@ func (s *blockVecSource) loadBool(idx int, f adField, id uint32, dst *vm.Vec) bo
 	}
 	dst.Mask = false
 	for k := 0; k < b.n; k++ {
-		base := k*b.bitsStride + b.schema.escBytes
-		dst.SetBool(k, testBit(b.bits[base:base+b.schema.boolBytes], f.boolBit))
+		base := k*stride + eb
+		dst.SetBool(k, testBit(bits[base:base+bb], f.boolBit))
 	}
 	return s.fixEscapes(idx, id, dst)
 }
@@ -418,8 +421,9 @@ func (s *blockVecSource) fixEscapes(idx int, id uint32, dst *vm.Vec) bool {
 	// A computed cell's value is in the column the loader just read (colcomputed.go), so it is not an
 	// escape here: the element already holds it.
 	cb := s.blk.computedBits(idx)
+	ev := s.blk.escapes()
 	for k := 0; k < s.blk.n; k++ {
-		if !testBit(s.blk.escapeAt(k), idx) || (cb != nil && testBit(cb, k)) {
+		if !testBit(ev.at(k), idx) || (cb != nil && testBit(cb, k)) {
 			continue
 		}
 		// A block columnarized before computed values moved into the column keeps them beside it.

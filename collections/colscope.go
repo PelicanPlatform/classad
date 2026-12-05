@@ -279,7 +279,7 @@ func (cs *colScope) fromColdTail(id uint32) classad.Value {
 func (cs *colScope) slotInt(idx int, f adField) (int64, bool) {
 	b := cs.blk
 	if start, hot := b.hotColStart(idx); hot {
-		return readIntLE(b.hotCol[start+cs.k*f.width:], f.width, f.unsigned), true
+		return readIntLE(b.hotColBytes()[start+cs.k*f.width:], f.width, f.unsigned), true
 	}
 	start, ok := b.coldFieldStart(idx)
 	if !ok {
@@ -299,8 +299,8 @@ func (cs *colScope) slotInt(idx int, f adField) (int64, bool) {
 // each record's hot region, so it is an uncompressed strided read like a hot numeric.
 func (cs *colScope) slotBool(f adField) bool {
 	b := cs.blk
-	base := cs.k*b.bitsStride + b.schema.escBytes
-	return testBit(b.bits[base:base+b.schema.boolBytes], f.boolBit)
+	base := cs.k*b.stride() + b.schema.escBytes
+	return testBit(b.bitsBytes()[base:base+b.schema.boolBytes], f.boolBit)
 }
 
 // slotString reads a string field from the record's string region.
@@ -340,11 +340,11 @@ func (cs *colScope) slotString(idx int) (string, bool) {
 		cs.strScratch = raw
 	}
 	region := cs.strScratch[b.strOffAt(cs.k):b.strOffAt(cs.k+1)]
-	esc := b.escapeAt(cs.k)
+	esc, owned := b.escapeAt(cs.k), b.metaDict()
 	for i := range b.schema.fields {
 		// A field the dictionary owns is NOT in this region; see appendNonDictStrings. Skipping it keeps the
 		// walk aligned for the fields that ARE here.
-		if b.schema.fields[i].kind != akString || testBit(esc, i) || b.dictOwns(i) {
+		if b.schema.fields[i].kind != akString || testBit(esc, i) || dictOwnsIn(owned, i) {
 			continue
 		}
 		l, n := binary.Uvarint(region)

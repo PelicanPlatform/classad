@@ -174,6 +174,7 @@ func (c *Collection) schemaScanPresenceCount(pred presencePred, bc *blockCache) 
 				// A computed cell's value is in its slot (colcomputed.go), and a computed value is never
 				// UNDEFINED, so it is present exactly as a literal is.
 				cbits := blk.computedBits(idx)
+				ev := blk.escapes()
 				for k := 0; k < blk.n; k++ {
 					gk := base + k
 					if gk >= cs.offsLen() {
@@ -183,7 +184,7 @@ func (c *Collection) schemaScanPresenceCount(pred presencePred, bc *blockCache) 
 					if !w.visible(o, s0) {
 						continue // not visible at this snapshot
 					}
-					if !testBit(blk.escapeAt(k), idx) || (cbits != nil && testBit(cbits, k)) {
+					if !testBit(ev.at(k), idx) || (cbits != nil && testBit(cbits, k)) {
 						tally(false) // value is in its fixed slot: present and a literal or computed value
 						continue
 					}

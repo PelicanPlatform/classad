@@ -39,11 +39,9 @@ func TestBlockCacheRejectsOversizedRegion(t *testing.T) {
 	}
 
 	newBlock := func(payload []byte) *columnarBlock {
-		return &columnarBlock{
-			id:       colBlockSeq.Add(1),
-			codec:    codec,
-			coldComp: codec.Compress(nil, payload),
-		}
+		b := &columnarBlock{id: colBlockSeq.Add(1), codec: codec}
+		b.setBytes(&b.coldCompS, codec.Compress(nil, payload))
+		return b
 	}
 
 	// A region that fits is retained: a second read is a cache hit.

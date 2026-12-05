@@ -185,7 +185,7 @@ func sortedRecs(tab []byte, size int) []byte {
 func (b *columnarBlock) metaTables() (zones, dict []byte) {
 	switch m := b.meta.Load(); m {
 	case metaSortedMark:
-		return b.zoneB, b.strDictB
+		return b.zoneBytes(), b.strDictBytes()
 	case nil:
 		return b.checkMetaOrder()
 	default:
@@ -198,16 +198,49 @@ func (b *columnarBlock) metaTables() (zones, dict []byte) {
 // wins.
 func (b *columnarBlock) checkMetaOrder() (zones, dict []byte) {
 	m := metaSortedMark
-	if !recsSorted(b.zoneB, zoneEntrySize) || !recsSorted(b.strDictB, strDictEntrySize) {
-		m = &sortedMeta{zones: sortedRecs(b.zoneB, zoneEntrySize), strDict: sortedRecs(b.strDictB, strDictEntrySize)}
+	if !recsSorted(b.zoneBytes(), zoneEntrySize) || !recsSorted(b.strDictBytes(), strDictEntrySize) {
+		m = &sortedMeta{zones: sortedRecs(b.zoneBytes(), zoneEntrySize), strDict: sortedRecs(b.strDictBytes(), strDictEntrySize)}
 	}
 	b.meta.CompareAndSwap(nil, m)
 	return b.metaTables()
 }
 
+// metaZones and metaDict are metaTables' halves, for a lookup that needs only one: each derives only the
+// span it returns.
+func (b *columnarBlock) metaZones() []byte {
+	switch m := b.meta.Load(); m {
+	case metaSortedMark:
+		return b.zoneBytes()
+	case nil:
+		zones, _ := b.checkMetaOrder()
+		return zones
+	default:
+		return m.zones
+	}
+}
+
+func (b *columnarBlock) metaDict() []byte {
+	switch m := b.meta.Load(); m {
+	case metaSortedMark:
+		return b.strDictBytes()
+	case nil:
+		_, dict := b.checkMetaOrder()
+		return dict
+	default:
+		return m.strDict
+	}
+}
+
+// dictOwnsIn reports whether field idx has a dictionary in dict, a block's metaDict -- dictOwns for a
+// per-record loop, which takes the table once.
+func dictOwnsIn(dict []byte, idx int) bool {
+	_, ok := searchRecs(dict, strDictEntrySize, idx)
+	return ok
+}
+
 // zone returns field idx's numeric zone and whether the block carries one.
 func (b *columnarBlock) zone(idx int) (blockZone, bool) {
-	zb, _ := b.metaTables()
+	zb := b.metaZones()
 	if i, ok := searchRecs(zb, zoneEntrySize, idx); ok {
 		return zoneRecordAt(zb, i).blockZone, true
 	}
@@ -216,7 +249,7 @@ func (b *columnarBlock) zone(idx int) (blockZone, bool) {
 
 // strDictOf returns field idx's string-dictionary metadata and whether the block has one.
 func (b *columnarBlock) strDictOf(idx int) (strDictField, bool) {
-	_, db := b.metaTables()
+	db := b.metaDict()
 	if i, ok := searchRecs(db, strDictEntrySize, idx); ok {
 		return strDictRecordAt(db, i).strDictField, true
 	}
@@ -224,8 +257,8 @@ func (b *columnarBlock) strDictOf(idx int) (strDictField, bool) {
 }
 
 // zoneCount and strDictCount are how many fields carry a zone or a dictionary in this block.
-func (b *columnarBlock) zoneCount() int    { return len(b.zoneB) / zoneEntrySize }
-func (b *columnarBlock) strDictCount() int { return len(b.strDictB) / strDictEntrySize }
+func (b *columnarBlock) zoneCount() int    { return len(b.zoneBytes()) / zoneEntrySize }
+func (b *columnarBlock) strDictCount() int { return len(b.strDictBytes()) / strDictEntrySize }
 
 // zoneEntries and strDictEntries decode every entry, in idx order. For tests and diagnostics; a lookup
 // uses zone or strDictOf.
@@ -248,8 +281,8 @@ func (b *columnarBlock) strDictEntries() []strDictEntry {
 }
 
 // setZones and setStrDict install encoder-built entries, which are idx-sorted.
-func (b *columnarBlock) setZones(es []blockZoneEntry) { b.zoneB = encodeZones(es) }
-func (b *columnarBlock) setStrDict(es []strDictEntry) { b.strDictB = encodeStrDict(es) }
+func (b *columnarBlock) setZones(es []blockZoneEntry) { b.setBytes(&b.zoneS, encodeZones(es)) }
+func (b *columnarBlock) setStrDict(es []strDictEntry) { b.setBytes(&b.strDictS, encodeStrDict(es)) }
 
 // The exceptional-record lists are stored as
 //
@@ -288,7 +321,7 @@ func (b *columnarBlock) escExcCount() int {
 
 // forEachEscExc calls fn with each mixed field's idx and its packed record list, until fn returns false.
 func (b *columnarBlock) forEachEscExc(fn func(idx int, recs []byte) bool) {
-	t := b.escExcB
+	t := b.escExcBytes()
 	for len(t) >= 8 {
 		idx := int(binary.LittleEndian.Uint32(t))
 		end := 8 + 4*int(binary.LittleEndian.Uint32(t[4:]))

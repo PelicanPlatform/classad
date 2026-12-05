@@ -230,7 +230,7 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 			}
 			attachBlockLists(b, listRows[lo:hi], c.regionCodec(), listName, known)
 			clear(listRows[lo:hi])
-			for _, id := range b.listIDs {
+			for _, id := range b.x().listIDs {
 				known[id] = struct{}{}
 				c.listHint.Store(id, struct{}{})
 			}

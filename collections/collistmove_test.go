@@ -28,7 +28,7 @@ func listMovedCells(c *Collection) int {
 			}
 			if cn := seg.colNative.Load(); cn != nil {
 				for _, b := range cn.seg.blocks {
-					n += b.listMoved
+					n += b.x().listMoved
 				}
 			}
 		}
@@ -50,15 +50,15 @@ func listPresentCells(t *testing.T, c *Collection) int {
 				continue
 			}
 			for _, b := range seg.colNative.Load().seg.blocks {
-				if len(b.listIDs) == 0 {
+				if len(b.x().listIDs) == 0 {
 					continue
 				}
-				raw, err := c.regionCodec().Decompress(nil, b.listComp)
+				raw, err := c.regionCodec().Decompress(nil, b.x().listComp)
 				if err != nil {
 					t.Fatal(err)
 				}
 				var buf []string
-				for j := range b.listIDs {
+				for j := range b.x().listIDs {
 					lc, _, ok := b.listColumn(raw, j, &buf)
 					if !ok {
 						t.Fatal("a list column does not parse")
@@ -336,7 +336,7 @@ func TestListMovesByteIdentical(t *testing.T) {
 					for _, seg := range sh.segs {
 						if seg != nil && seg.colNative.Load() != nil {
 							for _, b := range seg.colNative.Load().seg.blocks {
-								only = only || (b.listMoved > 0 && b.remDictN == 0)
+								only = only || (b.x().listMoved > 0 && b.remDictN == 0)
 							}
 						}
 					}
@@ -616,7 +616,7 @@ func checkListMoveRoundTrip(t *testing.T, c *Collection, recs [][][]byte) (moved
 			t.Fatalf("record %d expands to\n%x\nwant\n%x", k, got, orig[k])
 		}
 	}
-	return b.listMoved
+	return b.x().listMoved
 }
 
 // TestListMoveRoundTripRandom drives checkListMoveRoundTrip over random blocks.
@@ -768,8 +768,8 @@ func TestListSectionDamageFailsReads(t *testing.T) {
 	}
 	// Moved counts the cells cannot hold.
 	cs, _ := unmarshalColPayload(blob, f.c.regionCodec(), intern)
-	cs.blocks[0].listMoved = cs.blocks[0].n*len(cs.blocks[0].listIDs) + 1
-	if cs.blocks[0].listMoved > 0 && len(cs.blocks[0].listIDs) > 0 {
+	cs.blocks[0].xw().listMoved = cs.blocks[0].n*len(cs.blocks[0].x().listIDs) + 1
+	if cs.blocks[0].x().listMoved > 0 && len(cs.blocks[0].x().listIDs) > 0 {
 		re := marshalColPayload(cs, func(id uint32) (string, bool) { return f.c.intern.Name(id) })
 		if _, err := unmarshalColPayload(re, f.c.regionCodec(), intern); err == nil {
 			t.Error("a moved count past the block's cells was accepted")
@@ -780,15 +780,15 @@ func TestListSectionDamageFailsReads(t *testing.T) {
 	// into it fails, and none comes back without its list.
 	var blk *columnarBlock
 	for _, b := range cn.seg.blocks {
-		if b.listMoved > 0 {
+		if b.x().listMoved > 0 {
 			blk = b
 			break
 		}
 	}
-	saved := blk.listComp
-	blk.listComp = []byte("not a zstd frame")
+	saved := blk.x().listComp
+	blk.xw().listComp = []byte("not a zstd frame")
 	cn.cache.c.Clear()
-	defer func() { blk.listComp = saved; cn.cache.c.Clear() }()
+	defer func() { blk.xw().listComp = saved; cn.cache.c.Clear() }()
 	failed := 0
 	for k := 0; k < cn.seg.offsLen(); k++ {
 		b, _ := cn.blockFor(k)
@@ -821,7 +821,7 @@ func TestListSectionDamageFailsReads(t *testing.T) {
 	if s.ListSectionDamage == "" || !segmentNeedsRepair(s) {
 		t.Fatalf("fsck did not report the damaged list body: %+v", s)
 	}
-	blk.listComp = saved
+	blk.xw().listComp = saved
 	s = &FsckSegment{}
 	fsckListSection(s, cn.seg)
 	if s.ListSectionDamage != "" {
@@ -1055,7 +1055,8 @@ func TestListNodeAtBounds(t *testing.T) {
 		{lists: []listCell{{id: 7, kind: akNone, node: mustListNode(t, "{}")}}, ids: []uint32{7}},
 	}
 	ids, _, body := buildBlockLists(rows, func(uint32) (string, bool) { return "L", true }, nil)
-	b := &columnarBlock{n: len(rows), listIDs: ids}
+	b := &columnarBlock{n: len(rows)}
+	b.xw().listIDs = ids
 	nodes, ok := renderListNodes(b, body)
 	if !ok {
 		t.Fatal("the body does not render")
@@ -1098,8 +1099,8 @@ func TestListMovesFsckFindsUndecodableSection(t *testing.T) {
 			}
 			if cn := s.colNative.Load(); cn != nil && path == "" {
 				for _, b := range cn.seg.blocks {
-					if b.listMoved > 0 {
-						path, comp, recOff = s.path, bytes.Clone(b.listComp), cn.rec
+					if b.x().listMoved > 0 {
+						path, comp, recOff = s.path, bytes.Clone(b.x().listComp), cn.rec
 						break
 					}
 				}

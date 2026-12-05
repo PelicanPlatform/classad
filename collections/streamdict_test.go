@@ -82,9 +82,9 @@ func TestStreamDictionaryFit(t *testing.T) {
 				name string
 				comp []byte
 			}{
-				{"cold-numeric", b.coldNumComp},
-				{"strings     ", b.strComp},
-				{"cold-tail   ", b.coldComp},
+				{"cold-numeric", b.coldNumCompBytes()},
+				{"strings     ", b.strCompBytes()},
+				{"cold-tail   ", b.coldCompBytes()},
 			} {
 				raw, err := b.codec.Decompress(nil, s.comp)
 				if err != nil {

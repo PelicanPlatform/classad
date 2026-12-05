@@ -160,11 +160,11 @@ func (b *columnarBlock) regionRaw(kind streamKind) ([]byte, error) {
 	var comp []byte
 	switch kind {
 	case kindColdNum:
-		comp = b.coldNumComp
+		comp = b.coldNumCompBytes()
 	case kindStr:
-		comp = b.strComp
+		comp = b.strCompBytes()
 	case kindCold:
-		comp = b.coldComp
+		comp = b.coldCompBytes()
 	}
 	if len(comp) == 0 {
 		return nil, nil

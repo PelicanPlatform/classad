@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,12 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if len(matrixCells) > 0 {
 		emitMatrix()
+	}
+	// noExt is the shared extension of every block without one; a write through x() instead of xw()
+	// would land here and leak into every such block.
+	if !reflect.DeepEqual(noExt, blockExt{}) {
+		fmt.Fprintf(os.Stderr, "FAIL: the shared empty block extension was written: %+v\n", noExt)
+		code = 1
 	}
 	os.Exit(code)
 }

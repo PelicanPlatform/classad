@@ -25,7 +25,7 @@ func listFieldIn(c *Collection, name string) int {
 			}
 			if cs := seg.colblk.Load(); cs != nil {
 				for _, b := range cs.blocks {
-					for _, nm := range b.listNames {
+					for _, nm := range b.x().listNames {
 						if nm == name {
 							n++
 						}
