@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/PelicanPlatform/classad/ast"
@@ -165,6 +166,9 @@ type listData struct {
 	scope *ClassAd
 	depth int
 	bind  *targetBinding
+	// footprint caches Value.Footprint plus one; zero means not yet computed. It is the one field
+	// written after construction, atomically, and it is a pure function of the fields above.
+	footprint atomic.Int64
 }
 
 // NewUndefinedValue creates an undefined value.

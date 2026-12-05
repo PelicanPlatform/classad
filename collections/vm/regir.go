@@ -942,9 +942,15 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 				els[i] = regs[r]
 			}
 			regs[in.Dst] = classad.NewListValue(els)
+			if p.script && capWork(regs[in.Dst]) != 0 {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, budget + 1
+			}
 			ip++
 		case REvalNode:
 			regs[in.Dst] = evalDelegated(ev, p.nodes[in.Imm], rp.nodeLocals[in.Imm], regs)
+			if p.script && capWork(regs[in.Dst]) != 0 {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, budget + 1
+			}
 			ip++
 		case RMove:
 			regs[in.Dst] = regs[in.A]

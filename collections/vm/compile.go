@@ -176,7 +176,7 @@ func (c *compiler) addRef(name string, scope ast.AttributeScope) int32 {
 }
 
 func (c *compiler) addFunc(name string, argc int) int32 {
-	c.p.funcs = append(c.p.funcs, funcInfo{name: strings.ToLower(name), argc: argc})
+	c.p.funcs = append(c.p.funcs, funcInfo{name: strings.ToLower(name), argc: argc, script: c.script})
 	return int32(len(c.p.funcs) - 1)
 }
 
@@ -458,7 +458,7 @@ func (c *compiler) emitScriptBuiltin(v *ast.FunctionCall) bool {
 	for _, a := range v.Args {
 		c.emit(a)
 	}
-	c.p.funcs = append(c.p.funcs, funcInfo{name: b.name, argc: len(v.Args), fn: b.fn})
+	c.p.funcs = append(c.p.funcs, funcInfo{name: b.name, argc: len(v.Args), fn: b.fn, script: true})
 	c.ins(OpCallFunc, int32(len(c.p.funcs)-1))
 	return true
 }

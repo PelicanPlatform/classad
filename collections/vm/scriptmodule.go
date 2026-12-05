@@ -258,10 +258,15 @@ func (f *ScriptFunc) Call(args []classad.Value) (result classad.Value) {
 	// for `s.CurrentTime`, `s["CurrentTime"]` or an attribute of s written over it, and the function
 	// would stop being a function of its arguments. With it off, a CurrentTime the ad does not
 	// define is a missing attribute, UNDEFINED.
+	//
+	// A LIST RESULT IS MATERIALIZED, at every depth, before it is returned. A list read from an
+	// argument ad is lazy -- its elements are expressions -- and returned as it is, the caller would
+	// evaluate them later under its own evaluator, clock on, so `f(N)[0]` would read the time where
+	// `s.L[0]` inside f reads UNDEFINED.
 	ev := classad.NewEvaluator(nil)
 	ev.DisableCurrentTime()
 	result, _, _, _ = execReg(f.sp.rp, ev, regs, f.budget)
-	return result
+	return ev.MaterializeLists(result)
 }
 
 // Func returns the function as a classad.Func, ready to register. It mirrors wasmudf's UDF.Func, so

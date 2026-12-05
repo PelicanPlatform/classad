@@ -20,6 +20,11 @@ type funcInfo struct {
 	// the function rather than a flag is what keeps every executor on one dispatch: applyFunc. See
 	// scriptbuiltin.go.
 	fn scriptFn
+
+	// script marks a call compiled in a script, whose result is held to the script's value cap
+	// (maxScriptValueBytes). A call in an ordinary expression is not: an expression answers what
+	// classad.Eval answers, whatever the size.
+	script bool
 }
 
 // condTargets is where OpBranchCond goes for each condition state other than true, which falls
@@ -115,6 +120,11 @@ type Program struct {
 	// looked at an instruction: it decides whether to set up the predication planes, which cost about
 	// 2% of an expression scan and which an expression can never use.
 	hasStatements bool
+
+	// script marks a program compiled from a script, set by Script.compile. It is what holds the
+	// values its list literals and delegated subtrees produce to the script's value cap; an ordinary
+	// expression program answers what classad.Eval answers, whatever the size.
+	script bool
 
 	// hasLoopJump marks a program holding a `break` or a `continue`. It is set by the script
 	// builder for the vector executor, which recognises an If by the shape of the jumps between its

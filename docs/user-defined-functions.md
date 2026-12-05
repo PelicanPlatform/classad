@@ -511,8 +511,14 @@ call to a script's own function is.
 and a call is one. `sort` and `attrs` also charge n log n for n elements, and
 `strcat` in a script charges one step per eight bytes of the string it builds,
 so a loop that sorts a large list or doubles a string runs out of budget instead
-of running for minutes. A string longer than 16 MiB stops the run the way an
-exhausted budget does.
+of running for minutes.
+
+**A script cannot build a value larger than 16 MiB.** Size counts 8 bytes for
+every scalar plus a string's length, through nested lists, so a list holding
+another list twice counts it twice. The limit applies to every value a script
+produces — the result of any call, ClassAd built-ins such as `join` and `split`
+included, a `strcat`, a list literal — and a value past it stops the run the way
+an exhausted budget does. It does not apply to values read from the ad.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:
@@ -669,7 +675,9 @@ when the ad being read does not define it, and a function's result must depend
 only on its arguments. Inside a registered function, `s.CurrentTime`,
 `s["CurrentTime"]` and an attribute of `s` written over `CurrentTime` are
 `undefined` unless `s` defines `CurrentTime`, in which case they are its value.
-Pass the time as an argument if the function needs it.
+A list the function returns is evaluated before it is returned, so it carries
+values rather than expressions that would read the clock later. Pass the time as
+an argument if the function needs it.
 
 A body may use the operators and constructs the compiler lowers natively, over
 its parameters: arithmetic and comparison, `&&` and `||`, `?:`, a ternary

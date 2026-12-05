@@ -461,6 +461,7 @@ func (s *Script) compile(preset []int32) (*ScriptProgram, error) {
 		return nil, ErrNoResult
 	}
 	s.c.p.readAttrs = s.scriptReads()
+	s.c.p.script = true
 	s.c.p.vops = vopPrefix(s.c.p.code)
 	s.c.p.refSlots, s.c.p.nColSlots = colSlots(s.c.p.refs)
 	needInit := localsNeedingInit(s.c.p)
