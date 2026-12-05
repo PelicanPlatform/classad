@@ -73,7 +73,7 @@ func mergeUDAFGroupSinks(dst, src collections.GroupSink) {
 // aggregate twice.
 func GroupedUserFromColumns(src GroupValuesSource, constraint string, groupCols []GroupCol,
 	aggs []AggSpec) ([]AggRow, bool, error) {
-	if len(groupCols) == 0 || len(groupCols) > collections.MaxGroupCols || len(aggs) == 0 {
+	if len(groupCols) == 0 || len(groupCols) > collections.MaxGroupCols || len(aggs) == 0 || hasGroupExpr(groupCols) {
 		return nil, false, nil
 	}
 	specs := make([]collections.GroupSpec, len(groupCols))

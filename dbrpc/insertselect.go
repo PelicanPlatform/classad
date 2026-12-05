@@ -85,6 +85,10 @@ func (c *Client) InsertSelect(ctx context.Context, target, source, constraint st
 	if err := c.refuseUnservableAggregate(aggs, aggSpecNamed); err != nil {
 		return 0, err
 	}
+	// The frame has no field for a group expression; sending Attr alone would group by it.
+	if hasGroupExpr(groups) {
+		return 0, fmt.Errorf("%w: INSERT ... SELECT carries no group expression", ErrGroupExprUnsupported)
+	}
 	status, body, err := c.callCtx(ctx, func(id uint64) []byte {
 		b := putStr(putStr(putStr(req(id, opInsertSelect), target), source), constraint)
 		b = putI32(b, int32(len(groups)))

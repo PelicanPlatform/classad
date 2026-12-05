@@ -672,6 +672,17 @@ const (
 	// comes back under it reaches a caller. Sent only to a server advertising FeatStreamCancel.
 	// See cancel.go.
 	opCancel op = 89
+
+	// opAggregateGroupExpr and opArchiveAggregateGroupExpr are the Typed pair whose group
+	// columns may group by an EXPRESSION (db.GroupCol.Expr): each group entry carries the
+	// expression after its width, empty for a column grouped by attribute. A new pair rather
+	// than a wider Typed frame, because an older server misparses the extra field, and one that
+	// read only the attribute would group every row under an undefined key and call it success.
+	//
+	// [table][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{[func u8][arg][filter][name]}
+	opAggregateGroupExpr op = 90
+	// [name][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{[func u8][arg][filter][name]}[stats u8]
+	opArchiveAggregateGroupExpr op = 91
 )
 
 // joinLayout names a join request body: which spelling it uses, and whether it carries
@@ -913,6 +924,10 @@ func (o op) String() string {
 		return "AggregateTyped"
 	case opArchiveAggregateTyped:
 		return "ArchiveAggregateTyped"
+	case opAggregateGroupExpr:
+		return "AggregateGroupExpr"
+	case opArchiveAggregateGroupExpr:
+		return "ArchiveAggregateGroupExpr"
 	case opJoinAgg:
 		return "JoinAggregate"
 	case opAggregateFiltered:

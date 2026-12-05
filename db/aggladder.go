@@ -117,6 +117,12 @@ func (r aggRung) Answer(req AggRequest) ([]AggRow, bool, error) { return r.fn(re
 // own scan recorded inside it (planning, the record walk), so a scan rung's aggregate phase is its
 // final reduction and a columnar rung's is the whole of its pass.
 func runAggLadder(ladder []AggStrategy, req AggRequest, ph *collections.QueryPhases) ([]AggRow, error) {
+	// A group expression is evaluated only by a ladder's last rung, its reference scan. Every
+	// rung above it reads a group column by attribute -- from columns, postings or zone maps --
+	// and would group by Attr.
+	if hasGroupExpr(req.GroupCols) && len(ladder) > 1 {
+		ladder = ladder[len(ladder)-1:]
+	}
 	for _, s := range ladder {
 		m := ph.Mark()
 		rows, ok, err := s.Answer(req)

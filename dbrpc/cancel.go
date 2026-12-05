@@ -42,9 +42,9 @@ func (o op) cancellable() bool {
 	case opQuery, opQueryAsOf, opQueryRaw, opQueryRawProj, opQueryRawProjSeq, opQueryRawProjRefs,
 		opQueryRawProjRefsStats, opQueryRawWire, opQueryRawWireOpts, opQueryValues, opQueryKeys,
 		opTopK, opTopKStats, opTopKRows, opMatchSorted, opMatchTables, opOrdered,
-		opAggregate, opAggregateFiltered, opAggregateBucketed, opAggregateNamed, opAggregateTyped,
+		opAggregate, opAggregateFiltered, opAggregateBucketed, opAggregateNamed, opAggregateTyped, opAggregateGroupExpr,
 		opArchiveQuery, opArchiveAggregate, opArchiveAggregateFiltered, opArchiveAggregateStats,
-		opArchiveAggregateNamed, opArchiveAggregateTyped,
+		opArchiveAggregateNamed, opArchiveAggregateTyped, opArchiveAggregateGroupExpr,
 		opJoin, opJoinWire, opJoinChain, opJoinChainWire, opJoinBand, opJoinBandWire, opJoinAgg,
 		opTxnQuery, opTxnQueryKeys:
 		return true

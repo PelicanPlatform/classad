@@ -350,6 +350,11 @@
 0.4 TestGroupCountsWhereEmptyAndFull
 2.4 TestGroupCountsWhereMatchesScan
 0.1 TestGroupCountsWhereRefusesUnsafeShapes
+0.3 TestGroupExprIntRealDistinct
+8.4 TestGroupExprMatchesWholeAdEval
+0.0 TestGroupExprProjection
+0.0 TestGroupExprRefusedOffTheScan
+4.6 TestGroupExprSkipsAttributeRungs
 0.0 TestGroupRelationMatchesTheLanguage
 0.0 TestGroupRenderingIsFaithful
 0.5 TestGroupSchemaConfigIsReachable

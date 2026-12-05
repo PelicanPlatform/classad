@@ -260,6 +260,9 @@ func groupShape(groups []GroupCol) string {
 	parts := make([]string, 0, len(groups))
 	for _, g := range groups {
 		p := strings.ToLower(g.Attr)
+		if g.Expr != "" {
+			p = queryShape(g.Expr)
+		}
 		if g.BucketWidth > 0 {
 			p += "/" + strconv.FormatInt(g.BucketWidth, 10)
 		}

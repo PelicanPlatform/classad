@@ -94,7 +94,7 @@ func (t *ArchiveTable) groupedFromColumns(constraint string, groupCols []GroupCo
 // path is the grouped one -- `SELECT COUNT(*) FILTER (WHERE ...)` with no GROUP BY still scans,
 // and the ungrouped columnar rung above refuses a filter for the same reason the index rung does.
 func GroupedFromColumns(src GroupStatsSource, constraint string, groupCols []GroupCol, aggs []AggSpec) ([]AggRow, bool) {
-	if len(groupCols) == 0 || len(groupCols) > collections.MaxGroupCols || len(aggs) == 0 {
+	if len(groupCols) == 0 || len(groupCols) > collections.MaxGroupCols || len(aggs) == 0 || hasGroupExpr(groupCols) {
 		return nil, false
 	}
 	specs := make([]collections.GroupSpec, len(groupCols))

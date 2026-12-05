@@ -143,6 +143,11 @@ func (c *Client) joinAggregate(ctx context.Context, jr JoinAggRequest, rep *Join
 // refuseJoinAggSpec catches the requests the server can only answer as a malformed frame,
 // which a client cannot tell from "too old to know the opcode".
 func refuseJoinAggSpec(spec db.JoinAggSpec) error {
+	// A join group column is an expression already, in Attr; the frame has no Expr field, so one
+	// sent would be dropped and the column grouped by Attr.
+	if hasGroupExpr(spec.GroupCols) {
+		return fmt.Errorf("dbrpc: a join aggregate groups by the expression in Attr, not GroupCol.Expr")
+	}
 	for _, a := range spec.Aggs {
 		if a.Func == db.AggUser && a.UserFunc == "" {
 			return fmt.Errorf("dbrpc: a user-defined aggregate over %q names no aggregate", a.Arg)

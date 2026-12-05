@@ -831,6 +831,13 @@ func (c *ClassAd) InsertAttrBool(name string, value bool) {
 	c.Insert(name, &ast.BooleanLiteral{Value: value})
 }
 
+// InsertValue inserts an attribute holding the literal that evaluates to v. Every kind
+// round-trips, a list as a list literal and a nested ad as a record literal, so an expression
+// evaluated against this ad reads exactly v.
+func (c *ClassAd) InsertValue(name string, v Value) {
+	c.Insert(name, c.valueToExpr(v))
+}
+
 // InsertAttrClassAd inserts an attribute with a nested ClassAd value.
 // The provided ClassAd will be embedded as a record literal.
 func (c *ClassAd) InsertAttrClassAd(name string, value *ClassAd) {
@@ -1851,6 +1858,9 @@ func (c *ClassAd) valueToExpr(val Value) ast.Expr {
 	case ClassAdValue:
 		adVal, err := val.ClassAdValue()
 		if err == nil && adVal != nil {
+			if adVal.ad == nil {
+				return &ast.RecordLiteral{ClassAd: &ast.ClassAd{Attributes: []*ast.AttributeAssignment{}}}
+			}
 			return &ast.RecordLiteral{ClassAd: adVal.ad}
 		}
 	case UndefinedValue:

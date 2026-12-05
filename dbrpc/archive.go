@@ -68,20 +68,20 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 // engine so the result is identical to the same aggregate over a mutable table. Private
 // attributes are refused for an unprivileged reader, as with the mutable aggregate.
 func (sc *serverConn) streamArchiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecBase, false, false)
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecBase, false, false, false)
 }
 
 // streamArchiveAggregateFiltered is streamArchiveAggregate's extended form: each group
 // column carries a bucket width and each spec a filter (opArchiveAggregateFiltered).
 func (sc *serverConn) streamArchiveAggregateFiltered(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, false, false)
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, false, false, false)
 }
 
 // streamArchiveAggregateStats is streamArchiveAggregate that also streams the scan's ScanStats
 // trailer for EXPLAIN ANALYZE. It carries the extended frame (a superset), so it serves any
 // aggregate shape.
 func (sc *serverConn) streamArchiveAggregateStats(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, true, false)
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, true, false, false)
 }
 
 // streamArchiveAggregateNamed is streamArchiveAggregateFiltered whose specs also carry the
@@ -89,13 +89,19 @@ func (sc *serverConn) streamArchiveAggregateStats(ctx context.Context, reqID uin
 // the client wants the ScanStats trailer, so one opcode serves the EXPLAIN ANALYZE variant too
 // rather than spending a second on the same frame.
 func (sc *serverConn) streamArchiveAggregateNamed(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, false)
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, false, false)
 }
 
 // streamArchiveAggregateTyped is streamArchiveAggregateNamed whose reply carries the group
 // cells as values (opArchiveAggregateTyped). The request frame is the Named one.
 func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true)
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true, false)
+}
+
+// streamArchiveAggregateGroupExpr is streamArchiveAggregateTyped whose group entries also
+// carry an expression (opArchiveAggregateGroupExpr).
+func (sc *serverConn) streamArchiveAggregateGroupExpr(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true, true)
 }
 
 // archiveAggregate is the body shared by the archive aggregate opcodes. form says how wide the
@@ -103,7 +109,7 @@ func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uin
 // by a filter expression and an aggregate name -- rather than the base opcode's narrow one.
 // wantStats asks for the ScanStats trailer; the named frame carries that request itself, in a
 // trailing byte read below.
-func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed bool) {
+func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed, groupExpr bool) {
 	start := time.Now()
 	ph := queryPhases(ctx)
 	beginPhases(ph, start)
@@ -119,6 +125,9 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		groupCols[i] = GroupCol{Attr: r.str()}
 		if form >= aggSpecFiltered {
 			groupCols[i].BucketWidth = int64(r.u64())
+		}
+		if groupExpr {
+			groupCols[i].Expr = r.str()
 		}
 	}
 	aggs, ok := readAggSpecs(r, reqID, write, form)
@@ -150,11 +159,8 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		if refusePrivateConstraintTimed(ph, reqID, constraint, sc.opts.IncludePrivate, write) {
 			return
 		}
-		for _, g := range groupCols {
-			if classad.IsPrivateAttribute(g.Attr) {
-				write(respErr(reqID, "cannot group by private attribute "+g.Attr))
-				return
-			}
+		if refusePrivateGroups(reqID, groupCols, write) {
+			return
 		}
 		for _, a := range aggs {
 			if a.Arg != "*" && classad.IsPrivateAttribute(a.Arg) {
@@ -303,6 +309,10 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 	// form describes what the SPECS need, and is what an old server's refusal is read
 	// against: a width-only request may honestly fall back to client-side bucketing, where a
 	// filtered or named one may not.
+	groupExpr := hasGroupExpr(groups)
+	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
@@ -325,13 +335,15 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 	// A server that can type the group cells is asked to. The typed opcode carries the named
 	// frame, so the request widens to it: widths on every group column and the trailing stats
 	// byte below.
-	typed := c.SupportsNewer(FeatTypedGroups)
+	typed := groupExpr || c.SupportsNewer(FeatTypedGroups)
 	if typed {
 		wire, extended = aggSpecNamed, true
 	}
 	build := func(id uint64) []byte {
 		o := opArchiveAggregate
 		switch {
+		case groupExpr:
+			o = opArchiveAggregateGroupExpr
 		case typed:
 			o = opArchiveAggregateTyped
 		case wire >= aggSpecNamed:
@@ -346,6 +358,9 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 			if extended {
 				b = putU64(b, uint64(g.BucketWidth))
 			}
+			if groupExpr {
+				b = putStr(b, g.Expr)
+			}
 		}
 		b = putAggSpecs(b, aggs, wire)
 		if wire >= aggSpecNamed {
@@ -353,7 +368,7 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 		}
 		return b
 	}
-	return c.archiveAggregate(ctx, build, len(groups), len(aggs), form, typed, nil)
+	return c.archiveAggregate(ctx, build, len(groups), len(aggs), form, typed, groupExpr, nil)
 }
 
 // ArchiveAggregateStats is ArchiveAggregateBucketed that also fills stats (may be nil) with the
@@ -368,6 +383,10 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint string, groups []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
 	// As in ArchiveAggregateBucketed: form is what the specs need and is what the refusal is
 	// read against, while the frame this opcode sends is always the extended one.
+	groupExpr := hasGroupExpr(groups)
+	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
@@ -378,7 +397,7 @@ func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint str
 	}
 	// As in ArchiveAggregateBucketed. This path already sends the extended frame, so asking
 	// for typed cells only widens it to the named one.
-	typed := c.SupportsNewer(FeatTypedGroups)
+	typed := groupExpr || c.SupportsNewer(FeatTypedGroups)
 	if typed {
 		wire = aggSpecNamed
 	}
@@ -393,11 +412,17 @@ func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint str
 		if typed {
 			o = opArchiveAggregateTyped
 		}
+		if groupExpr {
+			o = opArchiveAggregateGroupExpr
+		}
 		b := putStr(putStr(req(id, o), name), constraint)
 		b = putI32(b, int32(len(groups)))
 		for _, g := range groups {
 			b = putStr(b, g.Attr)
 			b = putU64(b, uint64(g.BucketWidth))
+			if groupExpr {
+				b = putStr(b, g.Expr)
+			}
 		}
 		b = putAggSpecs(b, aggs, wire)
 		if wire >= aggSpecNamed {
@@ -405,14 +430,14 @@ func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint str
 		}
 		return b
 	}
-	return c.archiveAggregate(ctx, build, len(groups), len(aggs), form, typed, stats)
+	return c.archiveAggregate(ctx, build, len(groups), len(aggs), form, typed, groupExpr, stats)
 }
 
 // archiveAggregate runs a built archive-aggregate request and collects its streamed rows. form
 // selects which "unsupported" error an old server's refusal maps to; stats (may be nil) receives a
 // ScanStats trailer if the server sends one (opArchiveAggregateStats, or opArchiveAggregateNamed
 // asked for one).
-func (c *Client) archiveAggregate(ctx context.Context, build func(uint64) []byte, nGroup, nAgg int, form aggSpecForm, typed bool, stats *collections.ScanStats) ([]AggRow, error) {
+func (c *Client) archiveAggregate(ctx context.Context, build func(uint64) []byte, nGroup, nAgg int, form aggSpecForm, typed, groupExpr bool, stats *collections.ScanStats) ([]AggRow, error) {
 	_, frames, strm, err := c.callStream(ctx, build)
 	if err != nil {
 		return nil, err
@@ -444,6 +469,9 @@ func (c *Client) archiveAggregate(ctx context.Context, build func(uint64) []byte
 				// A server too old to know the opcode rejects it as a bad request. A plain
 				// archive aggregate can fall back to a client-side scan; a FILTERED one must
 				// not be retried without its filters, nor a NAMED one without its name.
+				if groupExpr {
+					return nil, ErrGroupExprUnsupported
+				}
 				if form >= aggSpecNamed {
 					return nil, ErrNamedAggregateUnsupported
 				}
