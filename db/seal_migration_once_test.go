@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
@@ -142,4 +144,69 @@ func trainedDictOnDisk(t *testing.T, dir string) bool {
 		}
 	}
 	return false
+}
+
+// A table whose open runs long -- a seal migration rewriting it -- must not hold the archives back. The
+// catalog opened every table and only then every archive, so a five-minute jobs migration delayed three
+// archives that each needed twenty seconds, and the start took the sum.
+func TestCatalogOpensArchivesWhileATableIsStillOpening(t *testing.T) {
+	root := t.TempDir()
+	cat, err := OpenCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.CreateTable("jobs"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"history", "epoch_history", "job_metrics"} {
+		if _, err := cat.CreateArchiveTable(name, ArchiveConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cat.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	archivesOpen := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	opened := map[string]bool{}
+	catalogOpenHook = func(kind, name string) {
+		if kind == "table" && name == "jobs" {
+			<-release // held until every archive has opened, or the test gives up
+		}
+	}
+	defer func() { catalogOpenHook = nil }()
+	done := make(chan error, 1)
+	go func() {
+		c, err := OpenCatalogConfig(CatalogConfig{Dir: root, OnOpenStep: func(kind, name string, _ time.Duration) {
+			if kind != "archive" {
+				return
+			}
+			mu.Lock()
+			opened[name] = true
+			all := len(opened) == 3
+			mu.Unlock()
+			if all {
+				once.Do(func() { close(archivesOpen) })
+			}
+		}})
+		if err == nil {
+			err = c.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-archivesOpen:
+	case <-time.After(30 * time.Second):
+		mu.Lock()
+		got := len(opened)
+		mu.Unlock()
+		t.Errorf("only %d of 3 archives opened while the jobs table's open was held: they wait on it", got)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
