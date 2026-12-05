@@ -112,8 +112,13 @@ type TracedQuery struct {
 	Duration                 time.Duration
 	Scan                     collections.ScanStats
 	Columns                  collections.ColumnScanStats
+	OrderAttr                string // a top-K's ORDER BY attribute; Limit is its k
+	Desc                     bool
+	Phases                   collections.QueryPhases
 }
 ```
+
+`Phases` is measured only for a traced request. It holds the query's exclusive phase durations and, for a multi-pass query, its steps: one inclusive interval per pass, in order. A top-K records `topk.cutoff`, then `topk.zone_walk` or `topk.project`, then `encode`, each with the rows it produced and the segments it scanned and skipped.
 
 For a request that carries a valid trace context, the server stores it on the request's context (readable with `TraceContextFromContext`), then calls `TraceRequest` if set. The returned function is called once the handler has returned and its last frame is written, with what the request did. A request without a trace context costs one branch.
 

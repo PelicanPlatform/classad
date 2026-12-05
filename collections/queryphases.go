@@ -148,6 +148,13 @@ type QueryPhases struct {
 	Workers    int
 	WorkerBusy time.Duration
 
+	// Steps are the query's passes, inclusive intervals in the order they ran (see Step), for a
+	// query with more than one; NSteps of them are filled. StepsDropped counts the steps past
+	// MaxSteps that were not recorded.
+	Steps        [MaxSteps]StepSpan
+	NSteps       int
+	StepsDropped int
+
 	// claimed is the sum of Dur: what an enclosing interval subtracts to be exclusive.
 	claimed time.Duration
 }

@@ -97,19 +97,18 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 		attrs = append(attrs, r.str())
 	}
 	n := 0
-	// Collect the cutoff scan's breakdown when the client asked for it (EXPLAIN ANALYZE)
-	// and also whenever the server is aggregating queries, so a top-K shows in the
-	// aggregate with its scan work rather than as an unexplained duration.
-	useStats := wantStats || s.queryStatsOn()
-	var stats collections.ScanStats
+	// Collect the cutoff scan's breakdown when the client asked for it (EXPLAIN ANALYZE),
+	// whenever the server is aggregating queries, so a top-K shows in the aggregate with its
+	// scan work rather than as an unexplained duration, and for a traced request, which also
+	// records each pass the top-K ran (collections.Step) and the phases inside them.
+	ph := queryPhases(ctx)
+	beginPhases(ph, start)
+	stats := tracedScan(wantStats || s.queryStatsOn(), ph)
 	if qlog != nil {
 		defer func() {
-			q := QueryLog{Op: "TopK", Table: table, Constraint: constraint, Limit: k,
-				Rows: n, Projection: len(attrs), Duration: time.Since(start)}
-			if useStats {
-				q.Scan = stats
-			}
-			qlog(q)
+			qlog(QueryLog{Op: "TopK", Table: table, Constraint: constraint, Limit: k,
+				OrderAttr: orderAttr, Desc: desc, Rows: n, Projection: len(attrs),
+				Duration: time.Since(start), Scan: logScan(stats), Phases: logPhases(ph)})
 		}()
 	}
 	if r.err != nil {
@@ -121,7 +120,7 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 	// names, an unprivileged session runs the keyless top-K: a sealed value is undefined to the
 	// constraint, the order and the projection alike, so it neither comes back nor decides which
 	// rows do.
-	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
 	if !includePrivate {
@@ -139,28 +138,20 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 		// each half's own top-K; only a view with nothing sealed is its backing alone. A
 		// view is built with no key for every reader, so it serves both alike; a table
 		// runs the keyless top-K for an unprivileged session.
-		topK, topKStats := ref.db.TopK, ref.db.TopKStats
+		topK := ref.db.TopKWithStats
 		if !includePrivate {
-			topK, topKStats = ref.db.TopKRedacted, ref.db.TopKStatsRedacted
+			topK = ref.db.TopKWithStatsRedacted
 		}
 		if ref.seals() && ref.view != nil {
-			topK, topKStats = ref.view.TopK, ref.view.TopKStats
+			topK = ref.view.TopKWithStats
 		}
-		if useStats {
-			rows, stats, err = topKStats(constraint, attrs, orderAttr, desc, k)
-		} else {
-			rows, err = topK(constraint, attrs, orderAttr, desc, k)
-		}
+		rows, err = topK(constraint, attrs, orderAttr, desc, k, stats)
 	case kindArchive:
-		topK, topKStats := ref.arch.TopK, ref.arch.TopKStats
+		topK := ref.arch.TopKWithStats
 		if !includePrivate {
-			topK, topKStats = ref.arch.TopKRedacted, ref.arch.TopKStatsRedacted
+			topK = ref.arch.TopKWithStatsRedacted
 		}
-		if useStats {
-			rows, stats, err = topKStats(constraint, attrs, orderAttr, desc, k)
-		} else {
-			rows, err = topK(constraint, attrs, orderAttr, desc, k)
-		}
+		rows, err = topK(constraint, attrs, orderAttr, desc, k, stats)
 	default:
 		write(respErr(reqID, "no such table: "+table))
 		return
@@ -169,6 +160,9 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 		write(respErr(reqID, err.Error()))
 		return
 	}
+	// Rendering the k rows and writing them is the encode pass: PhaseEncode net of the writes
+	// inside it (PhaseWrite), and StepEncode for the whole.
+	m := ph.Mark()
 	for _, row := range rows {
 		if cancelled(ctx) {
 			return
@@ -176,8 +170,10 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 		write(putStr(respHead(reqID, stStream), oldClassAdRow(attrs, row)))
 		n++
 	}
+	ph.Record(collections.PhaseEncode, m)
+	ph.AddStep(m, collections.StepSpan{Step: collections.StepEncode, Rows: int32(n)})
 	if wantStats {
-		write(putScanStats(respHead(reqID, stStreamStats), stats))
+		write(putScanStats(respHead(reqID, stStreamStats), *stats))
 	}
 	write(respHead(reqID, stStreamEnd))
 }

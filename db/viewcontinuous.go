@@ -242,6 +242,12 @@ func (v *View) TopKStats(constraint string, attrs []string, orderAttr string, de
 	return rows, stats, err
 }
 
+// TopKWithStats is TopKStats filling the caller's stats (may be nil), so a caller can hand in a
+// phase sink (see ArchiveTable.TopKWithStats). Each half's passes are recorded as its steps.
+func (v *View) TopKWithStats(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
+	return v.topKUnion(constraint, attrs, orderAttr, desc, k, stats)
+}
+
 func (v *View) topKUnion(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats) ([][]classad.Value, error) {
 	arch, sealed := v.SealedArchive()
 	// Project the order attribute explicitly, so neither half trims it and the merge below
@@ -252,8 +258,8 @@ func (v *View) topKUnion(constraint string, attrs []string, orderAttr string, de
 	var live [][]classad.Value
 	var err error
 	if stats != nil {
-		var s collections.ScanStats
-		live, s, err = v.backing.TopKStats(constraint, proj, orderAttr, desc, k)
+		s := collections.ScanStats{Phases: stats.Phases}
+		live, err = v.backing.TopKWithStats(constraint, proj, orderAttr, desc, k, &s)
 		stats.Add(s)
 	} else {
 		live, err = v.backing.TopK(constraint, proj, orderAttr, desc, k)
@@ -267,8 +273,8 @@ func (v *View) topKUnion(constraint string, attrs []string, orderAttr string, de
 
 	var old [][]classad.Value
 	if stats != nil {
-		var s collections.ScanStats
-		old, s, err = arch.TopKStats(constraint, proj, orderAttr, desc, k)
+		s := collections.ScanStats{Phases: stats.Phases}
+		old, err = arch.TopKWithStats(constraint, proj, orderAttr, desc, k, &s)
 		stats.Add(s)
 	} else {
 		old, err = arch.TopK(constraint, proj, orderAttr, desc, k)

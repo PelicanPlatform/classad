@@ -102,7 +102,7 @@ func oldArchiveTopK(t *ArchiveTable, constraint string, attrs []string, orderAtt
 		threshold = t.a.TopKOrderThresholdRedacted
 		project = t.a.QueryProjectStatsRedacted
 	}
-	c2, _, err := topKAugment(constraint, orderAttr, desc, k,
+	c2, _, err := topKAugment(constraint, orderAttr, desc, k, nil,
 		func(q *vm.Query) (float64, int, bool) { return threshold(q, orderAttr, desc, k, nil) })
 	if err != nil {
 		return nil, err
