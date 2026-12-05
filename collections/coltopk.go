@@ -57,13 +57,14 @@ func (t *topKKeep) worstIdx() int {
 	return wi
 }
 
-// threshold returns the cutoff and whether the keep is full. When full a row belongs to the top k
-// (plus ties) iff its order value is >= cutoff (desc) or <= cutoff (asc).
-func (t *topKKeep) threshold() (float64, bool) {
+// threshold returns the cutoff, or 0 while the keep is not full; callers act on it only once more than
+// k values are in hand (seen > k). When full a row belongs to the top k (plus ties) iff its order
+// value is >= cutoff (desc) or <= cutoff (asc).
+func (t *topKKeep) threshold() float64 {
 	if len(t.vals) < t.k {
-		return 0, false
+		return 0
 	}
-	return t.vals[t.worstIdx()], true
+	return t.vals[t.worstIdx()]
 }
 
 // TopKOrderThresholdRedacted is TopKOrderThreshold for a reader NOT entitled to sealed values. The cutoff
@@ -199,7 +200,7 @@ func (c *Collection) topKOrderThreshold(q *vm.Query, orderAttr string, desc bool
 		if !zw[i].bounded || tk.seen <= k {
 			return false
 		}
-		th, _ := tk.threshold()
+		th := tk.threshold()
 		return !zoneMayBeat(zw[i].bound, th, desc)
 	}
 	pruned, skipped := 0, 0
@@ -302,7 +303,7 @@ func (c *Collection) topKOrderThreshold(q *vm.Query, orderAttr string, desc bool
 	}
 	stats.segments(len(zw)-skipped, pruned)
 	stats.orderSkipped(skipped)
-	th, _ := tk.threshold()
+	th := tk.threshold()
 	return th, tk.seen, true
 }
 

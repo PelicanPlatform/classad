@@ -231,7 +231,8 @@ func (c *Collection) QueryProjectZoneOrdered(q *vm.Query, attrs []string, orderA
 
 	m := ph.Mark()
 	skipped := 0
-	for i, zw := range ws {
+	for i := range ws {
+		zw := &ws[i]
 		if zw.bounded {
 			stop := !visit(ZoneBound{Bound: zw.bound, First: ScanPos{Seg: zw.rank}})
 			if !stop && zoneOrderedStopEarly && i+1 < len(ws) && ws[i+1].bounded {
