@@ -2010,28 +2010,24 @@ func (e *Evaluator) evaluateUnparse(args []ast.Expr) Value {
 	return NewStringValue(expr.String())
 }
 
-// evaluateEval handles the eval() function which parses and evaluates a string expression
-// in the context of the current ClassAd.
-// eval(string_expr) - Parses the string as a ClassAd expression and evaluates it
+// evaluateEval handles the eval() function, which parses its argument as a
+// ClassAd expression and evaluates it in the context of the current ClassAd.
+//
+// The argument does not have to be a string. The reference engine converts it
+// first (convertValueToStringValue), so an integer, real, boolean, list or
+// nested ad is unparsed and the resulting text is parsed back: eval(0) is 0,
+// eval(1 + 1) is 2, eval({1, 2}) is { 1,2 }. Only undefined and error fail to
+// convert, and a failed conversion is ERROR -- so eval(undefined) is error,
+// not undefined.
 func (e *Evaluator) evaluateEval(args []ast.Expr) Value {
 	if len(args) != 1 {
 		return NewErrorValue()
 	}
 
-	// Evaluate the argument to get the string to parse
-	val := e.Evaluate(args[0])
-
-	if val.IsError() {
+	exprStr, ok := evalArgString(e.Evaluate(args[0]))
+	if !ok {
 		return NewErrorValue()
 	}
-	if val.IsUndefined() {
-		return NewUndefinedValue()
-	}
-	if !val.IsString() {
-		return NewErrorValue()
-	}
-
-	exprStr, _ := val.StringValue()
 
 	// The parser expects a full ClassAd, so we wrap the expression in a temporary attribute
 	// Parse it as "[__eval_tmp = <expression>]" and extract the expression

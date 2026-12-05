@@ -350,6 +350,29 @@ func unparseList(v Value) (string, bool) {
 	return b.String(), true
 }
 
+// evalArgString converts a value to the text eval() parses, the way the
+// reference engine's convertValueToStringValue does.
+//
+// A string is taken as it stands -- eval("1+1") parses `1+1` and is 2, not the
+// string "1+1" -- while every other convertible value is unparsed, so a list
+// or nested ad arrives as the source text it would print as. Undefined and
+// error do not convert at all (ok=false), and eval turns that into ERROR.
+//
+// This differs from classadString, which string() and strcat() use: there a
+// top-level string stays unquoted but so does a nested one, and undefined/error
+// are not distinguished from the other non-convertible values.
+func evalArgString(v Value) (string, bool) {
+	switch {
+	case v.IsUndefined(), v.IsError():
+		return "", false
+	case v.IsString():
+		s, _ := v.StringValue()
+		return s, true
+	default:
+		return unparseValueNested(v)
+	}
+}
+
 // classadString converts a value to the string form used by string(), strcat(),
 // strcmp()/stricmp() and toUpper()/toLower(): a bare scalar uses its plain
 // string form (a top-level string is unquoted), while a list is unparsed in
