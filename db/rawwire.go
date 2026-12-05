@@ -88,6 +88,19 @@ func (db *DB) QueryRawRedacted(constraint string) (iter.Seq[collections.RawAd], 
 	return gated(db, db.c.QueryRawRedacted(q)), nil
 }
 
+// QueryRawStats is QueryRaw (redact: QueryRawRedacted) that also fills stats (may be nil) with
+// the scan's work breakdown and, when stats.Phases is set, its phase timings.
+func (db *DB) QueryRawStats(constraint string, redact bool, stats *collections.ScanStats) (iter.Seq[collections.RawAd], error) {
+	if s := strings.TrimSpace(constraint); s == "" || strings.EqualFold(s, "true") {
+		return gated(db, db.c.ScanRawStats(redact, stats)), nil
+	}
+	q, err := parseTimed(constraint, stats)
+	if err != nil {
+		return nil, fmt.Errorf("classad-db: bad constraint %q: %w", constraint, err)
+	}
+	return gated(db, db.c.QueryRawStats(q, redact, stats)), nil
+}
+
 // QueryRawProjected is QueryRaw restricted to the projected attribute names,
 // applied inside the collection's decode walk: a non-projected attribute is
 // skipped before any name resolution or value rendering, and a hot-header-

@@ -171,6 +171,18 @@ func phaseCases() []phaseCase {
 			_, err := c.AggregateTable(ctx, "jobs", "JobStatus == 3", []string{"Owner"}, []AggSpec{{Func: db.AggSum, Arg: "RemoteWallClockTime"}})
 			return err
 		}},
+		{"topk: archive, cutoff narrows", []collections.Phase{collections.PhaseParse, collections.PhaseColumnar, collections.PhasePlan, collections.PhaseEncode, collections.PhaseWrite}, func(ctx context.Context, c *Client) error {
+			_, err := c.TopK(ctx, "history", "JobStatus == 4", proj, "CompletionDate", true, 50)
+			return err
+		}},
+		{"topk: archive, zone-ordered walk", []collections.Phase{collections.PhaseParse, collections.PhasePlan, collections.PhaseSnapshot, collections.PhaseRecords, collections.PhaseEncode}, func(ctx context.Context, c *Client) error {
+			_, err := c.TopK(ctx, "history", `Owner == "user3"`, proj, "CompletionDate", true, 50)
+			return err
+		}},
+		{"topk: table", []collections.Phase{collections.PhaseParse, collections.PhasePlan, collections.PhaseRecords, collections.PhaseEncode}, func(ctx context.Context, c *Client) error {
+			_, err := c.TopK(ctx, "jobs", "JobStatus == 4", proj, "ClusterId", false, 50)
+			return err
+		}},
 		{"topk rows: archive", []collections.Phase{collections.PhaseParse, collections.PhasePlan, collections.PhaseAggregate, collections.PhaseEncode}, func(ctx context.Context, c *Client) error {
 			_, err := c.TopKRowsPerGroupTable(ctx, "history", "JobStatus == 4", db.TopKRowsSpec{
 				GroupCols: []GroupCol{{Attr: "Owner"}}, OrderBy: []db.TopKOrderTerm{{Attr: "CompletionDate", Desc: true}},
