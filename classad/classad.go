@@ -1226,19 +1226,28 @@ func (c *ClassAd) GetTarget() *ClassAd {
 
 // EvaluateAttr evaluates an attribute and returns its value.
 func (c *ClassAd) EvaluateAttr(name string) (result Value) {
+	return c.evaluateAttr(name, false)
+}
+
+// evaluateAttr is EvaluateAttr, with the CurrentTime magic turned off when noClock is set (see
+// Evaluator.DisableCurrentTime).
+func (c *ClassAd) evaluateAttr(name string, noClock bool) (result Value) {
 	expr := c.lookupInternal(name)
 	if expr == nil {
 		// CurrentTime is a magic attribute: when the ad does not define it, it resolves as
 		// an expression referencing it does (see currenttime.go).
 		if IsCurrentTimeName(name) {
 			defer recoverCyclic(&result)
-			return NewEvaluator(c).evaluateCurrentTime(ast.NewAttributeReference(name, ast.NoScope))
+			ev := NewEvaluator(c)
+			ev.noClock = noClock
+			return ev.evaluateCurrentTime(ast.NewAttributeReference(name, ast.NoScope))
 		}
 		return NewUndefinedValue()
 	}
 
 	defer recoverCyclic(&result)
 	evaluator := NewEvaluator(c)
+	evaluator.noClock = noClock
 	return evaluator.Evaluate(expr)
 }
 

@@ -3,6 +3,7 @@ package vm
 import (
 	"cmp"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -18,11 +19,18 @@ import (
 // for that reason, and a ClassAd expression outside a script still finds none of them: `sort(L)` in
 // a query constraint is an unknown function and evaluates to ERROR, exactly as before.
 //
-// THEY NEVER CHANGE WHAT A NAME ALREADY MEANS. A name the expression language knows -- a built-in
-// or a registered function -- is resolved as it always was, before this table is consulted, so a
-// process that registers its own `sort` gets its own `sort` inside scripts too and the two never
-// disagree. A script's own `def` is tried before either, as it always was, so a script that defined
-// a helper called `append` before this table existed keeps calling its helper.
+// THEIR NAMES ARE RESERVED. A script built-in is resolved when the script compiles, so a function
+// registered under the same name afterwards would give the same source two meanings over the life of
+// the process. classad.RegisterFunction therefore refuses these names (classad.ScriptBuiltinName),
+// and no ClassAd built-in has one, so nothing outside a script answers to them and inside one they
+// mean one thing. A script's own `def` is still tried first, as it always was, so a script that
+// defined a helper called `sort` keeps calling its helper.
+//
+// THEY ARE CHARGED FOR THEIR WORK. The step budget is the engine's proxy for time (see step.go), and
+// a call is one step. A call that sorts or copies n elements costs more than one step, so each of
+// these reports the work it did beyond that -- elements compared, copied or produced, or eight bytes
+// of string produced -- and the executor adds it to the charge. A result that would exceed the hard
+// cap on a list's length or a string's size ends the run instead, as an exhausted budget does.
 //
 // THEY ARE ORDINARY STRICT CALLS once compiled: each argument is evaluated, the function sees
 // values, and the result is a value. The compiled call carries the function itself (funcInfo.fn),
@@ -38,8 +46,40 @@ import (
 type scriptBuiltin struct {
 	name     string // as documented
 	min, max int
-	fn       func(ev *classad.Evaluator, args []classad.Value) classad.Value
+	fn       scriptFn
 }
+
+// scriptFn is a script built-in's implementation: the value, and the work done beyond the one step
+// every call is charged, in steps. workOverCap means the result would exceed a hard cap.
+type scriptFn func(ev *classad.Evaluator, args []classad.Value) (classad.Value, int)
+
+// workOverCap is the work a call reports when its result would exceed a hard cap. No budget covers
+// it, so the run ends as an exhausted budget ends it: it does not finish, and a registered function
+// called on it returns ERROR.
+const workOverCap = math.MaxInt
+
+// The hard caps on what a script may build. Variables so a test can lower them; nothing else
+// writes them.
+var (
+	// maxScriptListLen is the most elements a list built by a script built-in may hold.
+	maxScriptListLen = 1 << 20
+	// maxScriptStringBytes is the longest string strcat may build in a script.
+	maxScriptStringBytes = 16 << 20
+)
+
+// chargeWork adds a call's work to steps, reporting false when that exhausts budget.
+func chargeWork(steps, work, budget int) (int, bool) {
+	if work <= 0 {
+		return steps, true
+	}
+	if work > budget-steps {
+		return budget + 1, false
+	}
+	return steps + work, true
+}
+
+// sortWork is the work of sorting n items: n times the comparisons per item, log2 n.
+func sortWork(n int) int { return n * bits.Len(uint(n)) }
 
 // scriptBuiltins is the table, by folded name.
 var scriptBuiltins = map[string]*scriptBuiltin{
@@ -50,20 +90,13 @@ var scriptBuiltins = map[string]*scriptBuiltin{
 	"sqrt":   {name: "sqrt", min: 1, max: 1, fn: builtinSqrt},
 }
 
-// lookupScriptBuiltin returns the script built-in a call names, or nil when the name is not one or
-// the expression language already gives it a meaning. See the file comment for why the second
-// condition is part of the lookup rather than a policy at the call site.
+// lookupScriptBuiltin returns the script built-in a call names, or nil.
 func lookupScriptBuiltin(name string) *scriptBuiltin {
-	b := scriptBuiltins[strings.ToLower(name)]
-	if b == nil || classad.KnownFunctionName(name) {
-		return nil
-	}
-	return b
+	return scriptBuiltins[strings.ToLower(name)]
 }
 
 // ScriptBuiltinNames returns the names of the functions a script can call beyond the ClassAd
-// built-ins, sorted. A name the process has registered as a function of its own is still listed:
-// the table is fixed, and the registration simply takes precedence where both apply.
+// built-ins, sorted. classad reserves exactly these (classad.ScriptBuiltinNames).
 func ScriptBuiltinNames() []string {
 	out := make([]string, 0, len(scriptBuiltins))
 	for _, b := range scriptBuiltins {
@@ -73,24 +106,25 @@ func ScriptBuiltinNames() []string {
 	return out
 }
 
-// applyFunc applies a compiled call. A script built-in carries its implementation; every other call
-// is a strict ClassAd function and goes to the reference.
-func applyFunc(ev *classad.Evaluator, f funcInfo, args []classad.Value) classad.Value {
+// applyFunc applies a compiled call, returning its value and the work it did beyond its one step. A
+// script built-in carries its implementation; every other call is a strict ClassAd function, goes to
+// the reference, and is charged its one step.
+func applyFunc(ev *classad.Evaluator, f funcInfo, args []classad.Value) (classad.Value, int) {
 	if f.fn != nil {
 		return f.fn(ev, args)
 	}
-	return classad.ApplyFunction(ev, f.name, args)
+	return classad.ApplyFunction(ev, f.name, args), 0
 }
 
 // listElems materializes a list value's elements. ok=false for anything that is not a list.
 //
-// A lazy list -- one read from an ad -- is evaluated in the scope it captured, which is what every
-// list-consuming ClassAd built-in does with one.
-func listElems(v classad.Value) ([]classad.Value, bool) {
+// A lazy list -- one read from an ad -- is evaluated in the scope it captured, as part of ev's
+// evaluation, which is what every list-consuming ClassAd built-in does with one.
+func listElems(ev *classad.Evaluator, v classad.Value) ([]classad.Value, bool) {
 	if !v.IsList() {
 		return nil, false
 	}
-	els, err := v.ListValue()
+	els, err := ev.ListElements(v)
 	return els, err == nil
 }
 
@@ -110,17 +144,19 @@ func listElems(v classad.Value) ([]classad.Value, bool) {
 //
 // UNDEFINED is UNDEFINED, ERROR is ERROR, and anything that is not an ad is ERROR. Only the ad's own
 // attributes are listed; a name it would resolve through a parent scope is not one of them.
-func builtinAttrs(_ *classad.Evaluator, args []classad.Value) classad.Value {
+//
+// Charged as sorting the names.
+func builtinAttrs(_ *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	v := args[0]
 	switch {
 	case v.IsUndefined():
-		return classad.NewUndefinedValue()
+		return classad.NewUndefinedValue(), 0
 	case !v.IsClassAd():
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	}
 	ad, err := v.ClassAdValue()
 	if err != nil || ad == nil {
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	}
 	names := ad.GetAttributes()
 	type keyed struct{ fold, name string }
@@ -133,14 +169,14 @@ func builtinAttrs(_ *classad.Evaluator, args []classad.Value) classad.Value {
 	for i, k := range ks {
 		out[i] = classad.NewStringValue(k.name)
 	}
-	return classad.NewListValue(out)
+	return classad.NewListValue(out), sortWork(len(ks))
 }
 
 // builtinSqrt is sqrt(x), defined as pow(x, 0.5) value for value -- including pow's treatment of
 // UNDEFINED as ERROR, a string as ERROR, and a negative number as NaN. Defining it by an expression
 // the reference engine already has is what gives it an oracle.
-func builtinSqrt(ev *classad.Evaluator, args []classad.Value) classad.Value {
-	return classad.ApplyFunction(ev, "pow", []classad.Value{args[0], classad.NewRealValue(0.5)})
+func builtinSqrt(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
+	return classad.ApplyFunction(ev, "pow", []classad.Value{args[0], classad.NewRealValue(0.5)}), 0
 }
 
 // builtinSort is sort(list): the list's elements in ascending order.
@@ -161,24 +197,24 @@ func builtinSqrt(ev *classad.Evaluator, args []classad.Value) classad.Value {
 //
 // THE SORT IS STABLE, so elements that compare equal -- 1 and 1.0, true and 1, "a" and "A" -- keep
 // the order they had, and each element keeps its own value and type. The empty list sorts to itself.
-// UNDEFINED is UNDEFINED and any other argument that is not a list is ERROR.
-func builtinSort(_ *classad.Evaluator, args []classad.Value) classad.Value {
+// UNDEFINED is UNDEFINED and any other argument that is not a list is ERROR. Charged n log n.
+func builtinSort(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	v := args[0]
 	if v.IsUndefined() {
-		return classad.NewUndefinedValue()
+		return classad.NewUndefinedValue(), 0
 	}
-	els, ok := listElems(v)
+	els, ok := listElems(ev, v)
 	if !ok {
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	}
 	out := append([]classad.Value(nil), els...)
 	if len(out) == 0 {
-		return classad.NewListValue(out)
+		return classad.NewListValue(out), 0
 	}
 	if out[0].IsString() {
 		for _, e := range out {
 			if !e.IsString() {
-				return classad.NewErrorValue()
+				return classad.NewErrorValue(), 0
 			}
 		}
 		slices.SortStableFunc(out, func(a, b classad.Value) int {
@@ -186,7 +222,7 @@ func builtinSort(_ *classad.Evaluator, args []classad.Value) classad.Value {
 			bs, _ := b.StringValue()
 			return classad.CompareStringsFold(as, bs)
 		})
-		return classad.NewListValue(out)
+		return classad.NewListValue(out), sortWork(len(out))
 	}
 	type num struct {
 		isInt bool
@@ -210,7 +246,7 @@ func builtinSort(_ *classad.Evaluator, args []classad.Value) classad.Value {
 			r, _ := e.RealValue()
 			nums[k] = num{r: r}
 		default:
-			return classad.NewErrorValue()
+			return classad.NewErrorValue(), 0
 		}
 	}
 	idx := make([]int, len(out))
@@ -233,7 +269,7 @@ func builtinSort(_ *classad.Evaluator, args []classad.Value) classad.Value {
 	for k, j := range idx {
 		sorted[k] = out[j]
 	}
-	return classad.NewListValue(sorted)
+	return classad.NewListValue(sorted), sortWork(len(sorted))
 }
 
 // strcatStep is one argument of a native strcat: the reference's strcat over the value accumulated
@@ -242,8 +278,20 @@ func builtinSort(_ *classad.Evaluator, args []classad.Value) classad.Value {
 // It is exact because strcat's result is the concatenation of each argument's string form with the
 // first UNDEFINED or ERROR winning, and acc is either a string -- every argument so far had one --
 // or that winning UNDEFINED or ERROR, which strcat(acc, arg) keeps.
-func strcatStep(ev *classad.Evaluator, acc, arg classad.Value) classad.Value {
-	return classad.ApplyFunction(ev, "strcat", []classad.Value{acc, arg})
+//
+// It is charged one step per eight bytes of the string it produces, and a string past
+// maxScriptStringBytes ends the run: the chain copies the accumulated string at every step, and
+// `s = strcat(s, s)` doubles one per trip.
+func strcatStep(ev *classad.Evaluator, acc, arg classad.Value) (classad.Value, int) {
+	v := classad.ApplyFunction(ev, "strcat", []classad.Value{acc, arg})
+	if !v.IsString() {
+		return v, 0
+	}
+	str, _ := v.StringValue()
+	if len(str) > maxScriptStringBytes {
+		return classad.NewErrorValue(), workOverCap
+	}
+	return v, len(str) / 8
 }
 
 // cmpIntReal compares an integer with a real by their exact values. A NaN real orders first.
@@ -275,40 +323,40 @@ func cmpIntReal(i int64, r float64) int {
 // UNDEFINED and ERROR included, exactly as an element of a list literal may: append({a, b}, v) is
 // {a, b, v}. A list argument that is UNDEFINED is UNDEFINED; one that is ERROR or not a list is
 // ERROR.
-func builtinAppend(_ *classad.Evaluator, args []classad.Value) classad.Value {
+func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	l, v := args[0], args[1]
 	if l.IsUndefined() {
-		return classad.NewUndefinedValue()
+		return classad.NewUndefinedValue(), 0
 	}
-	els, ok := listElems(l)
+	els, ok := listElems(ev, l)
 	if !ok {
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	}
 	out := make([]classad.Value, len(els), len(els)+1)
 	copy(out, els)
-	return classad.NewListValue(append(out, v))
+	return classad.NewListValue(append(out, v)), 0
 }
 
 // builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
 // then UNDEFINED if either is UNDEFINED, then ERROR unless both are lists.
-func builtinConcat(_ *classad.Evaluator, args []classad.Value) classad.Value {
-	return concatValues(args[0], args[1])
+func builtinConcat(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
+	return concatValues(ev, args[0], args[1])
 }
 
-func concatValues(a, b classad.Value) classad.Value {
+func concatValues(ev *classad.Evaluator, a, b classad.Value) (classad.Value, int) {
 	switch {
 	case a.IsError() || b.IsError():
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	case a.IsUndefined() || b.IsUndefined():
-		return classad.NewUndefinedValue()
+		return classad.NewUndefinedValue(), 0
 	}
-	as, okA := listElems(a)
-	bs, okB := listElems(b)
+	as, okA := listElems(ev, a)
+	bs, okB := listElems(ev, b)
 	if !okA || !okB {
-		return classad.NewErrorValue()
+		return classad.NewErrorValue(), 0
 	}
 	out := make([]classad.Value, 0, len(as)+len(bs))
-	return classad.NewListValue(append(append(out, as...), bs...))
+	return classad.NewListValue(append(append(out, as...), bs...)), 0
 }
 
 // opAddAssign is the operator `x += e` compiles to: `+`, except that a list on the left
@@ -327,7 +375,8 @@ const opAddAssign = "+="
 // on the value, and not by the compiler.
 func addAssign(ev *classad.Evaluator, x, e classad.Value) classad.Value {
 	if x.IsList() {
-		return concatValues(x, e)
+		v, _ := concatValues(ev, x, e)
+		return v
 	}
 	return ev.ApplyBinaryOp("+", x, e)
 }

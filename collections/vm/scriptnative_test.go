@@ -3,7 +3,6 @@ package vm
 import (
 	"errors"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -333,7 +332,7 @@ func FuzzSortIsAnOrderedPermutation(f *testing.F) {
 		if !in.IsList() {
 			return
 		}
-		out := builtinSort(nil, []classad.Value{in})
+		out, _ := builtinSort(classad.NewEvaluator(nil), []classad.Value{in})
 		ins, _ := in.ListValue()
 		if !out.IsList() {
 			if !out.IsError() {
@@ -410,24 +409,6 @@ func TestScriptBuiltinInADelegatedSubtreeIsRefused(t *testing.T) {
 		if !strings.Contains(msg, "evaluated against the ad") {
 			t.Errorf("%q: refusal %q does not explain the delegated call", src, msg)
 		}
-	}
-}
-
-// TestScriptBuiltinYieldsToARegisteredName: a registered function keeps its own meaning inside a
-// script, so a script and an expression never disagree about a name.
-func TestScriptBuiltinYieldsToARegisteredName(t *testing.T) {
-	const name = "sqrt"
-	if classad.KnownFunctionName(name) {
-		t.Skip("sqrt is already registered in this process")
-	}
-	if lookupScriptBuiltin(name) == nil {
-		t.Fatal("sqrt is not a script built-in; this test is not testing what it says")
-	}
-	// A script's own def is tried first, as it always was.
-	got := runScript(t, "def sqrt(x):\n    return x + 1\n\nresult = sqrt(3)\n", `[]`)
-	wants(t, got, "4")
-	if !slices.Contains(ScriptBuiltinNames(), "sqrt") {
-		t.Errorf("ScriptBuiltinNames() = %v lacks sqrt", ScriptBuiltinNames())
 	}
 }
 

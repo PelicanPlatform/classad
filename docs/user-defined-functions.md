@@ -525,11 +525,19 @@ two agree (`undefined` for `undefined`, `error` otherwise), and for any `x` that
 is not a list `+=` is `+`.
 
 They exist only in scripts: in a query constraint `sort(L)` is still an unknown
-function, which is `error`. A name the process has registered as a function, or a
-`def` in the script, takes precedence over a script built-in of the same name, so
-a script never disagrees with an expression about what a call means. A call to
+function, which is `error`. Their names are reserved: `classad.RegisterFunction`
+refuses them (`classad.ErrScriptBuiltinName`), so a call means the same thing in
+every script for the life of the process. A `def` in a script may still take one
+of the names, and inside that script the `def` is what a call means. A call to
 one inside a construct the evaluator runs (an ad literal, `eval`) is refused, as a
 call to a script's own function is.
+
+**They are charged for their work.** The step budget counts value operations,
+and a call is one. `sort` and `attrs` also charge n log n for n elements, and
+`strcat` in a script charges one step per eight bytes of the string it builds,
+so a loop that sorts a large list or doubles a string runs out of budget instead
+of running for minutes. A string longer than 16 MiB stops the run the way an
+exhausted budget does.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:
@@ -680,6 +688,13 @@ makes a script function useful there. A registration has no subject ad, so
 `def fits(requested, cap): return Optimistic` is refused rather than registered —
 along with `MY.RequestMemory`, a call to `random()` and an ad literal. Pass what
 the function needs as a parameter.
+
+**A registered script function has no clock.** `CurrentTime` is the wall clock
+when the ad being read does not define it, and a function's result must depend
+only on its arguments. Inside a registered function, `s.CurrentTime`,
+`s["CurrentTime"]` and an attribute of `s` written over `CurrentTime` are
+`undefined` unless `s` defines `CurrentTime`, in which case they are its value.
+Pass the time as an argument if the function needs it.
 
 A body may use the operators and constructs the compiler lowers natively, over
 its parameters: arithmetic and comparison, `&&` and `||`, `?:`, a ternary

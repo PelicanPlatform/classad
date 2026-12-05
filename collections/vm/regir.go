@@ -928,7 +928,12 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			for i, r := range srcs {
 				args[i] = regs[r]
 			}
-			regs[in.Dst] = applyFunc(ev, f, args)
+			var work int
+			var ok bool
+			regs[in.Dst], work = applyFunc(ev, f, args)
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			ip++
 		case RMakeList:
 			srcs := rp.args[in.Args]
@@ -1026,7 +1031,12 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			ip++
 		case RStrcatStep:
 			arg := regs[in.B]
-			regs[in.Dst] = strcatStep(ev, regs[in.A], arg)
+			var work int
+			var ok bool
+			regs[in.Dst], work = strcatStep(ev, regs[in.A], arg)
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			if arg.IsUndefined() || arg.IsError() {
 				ip = int(in.T)
 			} else {
