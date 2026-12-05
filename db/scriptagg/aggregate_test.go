@@ -613,8 +613,9 @@ func TestUnknownAggregateNameFailsTheQuery(t *testing.T) {
 	}
 }
 
-// medianSrc is an exact median, the aggregate list growth exists for: the state is every value seen,
-// grown with append and merged with concat, and the answer is read off sort().
+// medianSrc is an exact median whose state is every value seen, grown with append and merged with
+// concat. It is here for the merge laws, not as the way to compute a median: every add copies the
+// state, so a group of n rows costs O(n^2), and a large group wants a built-in aggregate.
 const medianSrc = `
 def init():
     return {}

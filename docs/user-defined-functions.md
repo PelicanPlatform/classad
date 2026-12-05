@@ -503,6 +503,22 @@ numbers and strings or holding `undefined`, `error`, a list or an ad, because
 type; `concat` is `error` if either argument is, before it is `undefined` if
 either is. A wrong argument count is refused when the script compiles.
 
+They exist only in scripts: in a query constraint `sort(L)` is still an unknown
+function, which is `error`. Their names are reserved: `classad.RegisterFunction`
+refuses them (`classad.ErrScriptBuiltinName`), so a call means the same thing in
+every script for the life of the process. A `def` in a script may still take one
+of the names, and inside that script the `def` is what a call means. A call to
+one inside a construct the evaluator runs (an ad literal, `eval`) is refused, as a
+call to a script's own function is.
+
+**They are charged for their work.** The step budget counts value operations,
+and a call is one. `sort` and `attrs` also charge n log n for n elements, and
+`strcat` in a script charges one step per eight bytes of the string it builds,
+so a loop that sorts a large list or doubles a string runs out of budget instead
+of running for minutes. `append`, `concat` and `+=` on a list charge the
+elements they produce. A string longer than 16 MiB, or a list longer than 2^20
+elements, stops the run the way an exhausted budget does.
+
 **Growing a list.** `list + list` is `error`, as it is in every ClassAd
 expression, and stays so in a script. Use `append` or `concat`, or `+=` on a
 local holding a list, which concatenates:
@@ -524,20 +540,14 @@ So `x += e` is `x = x + e` except in one case: when `x` and `e` are both lists,
 two agree (`undefined` for `undefined`, `error` otherwise), and for any `x` that
 is not a list `+=` is `+`.
 
-They exist only in scripts: in a query constraint `sort(L)` is still an unknown
-function, which is `error`. Their names are reserved: `classad.RegisterFunction`
-refuses them (`classad.ErrScriptBuiltinName`), so a call means the same thing in
-every script for the life of the process. A `def` in a script may still take one
-of the names, and inside that script the `def` is what a call means. A call to
-one inside a construct the evaluator runs (an ad literal, `eval`) is refused, as a
-call to a script's own function is.
-
-**They are charged for their work.** The step budget counts value operations,
-and a call is one. `sort` and `attrs` also charge n log n for n elements, and
-`strcat` in a script charges one step per eight bytes of the string it builds,
-so a loop that sorts a large list or doubles a string runs out of budget instead
-of running for minutes. A string longer than 16 MiB stops the run the way an
-exhausted budget does.
+**Growing a list costs a copy every time.** `append`, `concat` and `+=` build a
+new list, so building one of n elements one at a time copies about n²/2
+elements, and is charged for them. That is fine for tens or hundreds of
+elements and wrong for a large group: an aggregate whose state collects every
+value it sees copies the whole state on every row, so a group of n rows costs
+O(n²) time and allocation, and its state stops at the 2^20-element cap. For a
+median or a percentile over a large group, use the database's built-in
+aggregate rather than a script one.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:

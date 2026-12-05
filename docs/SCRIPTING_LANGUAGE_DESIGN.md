@@ -1790,6 +1790,21 @@ and a predicated and a loop shape in the batch-invariance law). It is an operato
 an opcode for the same reason: in every respect the compiler, the optimizer and the charge care
 about, it is a binary operator.
 
+**Each charges the elements it produces, and a list past 2^20 elements ends the run** (S6's
+mechanism). Charged one step, `L += L` built a GiB in 125 steps and thirty thousand appends ran
+five seconds inside the budget. Growth by copying is still quadratic in the number of appends, and
+that is now visible in the charge rather than hidden from it.
+
+**Aggregate state is not amortized, by decision.** `db/scriptagg` calls `add` once per row with a
+fresh budget, so an aggregate whose state collects every value copies the whole state per row: O(n²)
+over a group (40k rows measured at 5.4 s and 24.6 GiB). Appending in place would need proof that the
+engine holds the only reference to the state across the call -- an ownership analysis over the
+compiled function (the state parameter read once, consumed by the append, never aliased into another
+local or the result) plus a mutable list representation in `classad.Value`, which is immutable and
+shared freely today. That is neither contained nor parity-safe enough to add here, so list-growing
+state is documented as unsuitable for large groups, and medians and percentiles go to built-in
+aggregates.
+
 ### 11.3 Corrections — prose above that is now false
 
 1. **The header.** "Nothing implemented" is no longer true; see §11.1.

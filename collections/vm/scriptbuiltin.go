@@ -323,6 +323,9 @@ func cmpIntReal(i int64, r float64) int {
 // UNDEFINED and ERROR included, exactly as an element of a list literal may: append({a, b}, v) is
 // {a, b, v}. A list argument that is UNDEFINED is UNDEFINED; one that is ERROR or not a list is
 // ERROR.
+//
+// Charged the elements it produces, len(list)+1, so growing a list one append at a time is charged
+// the quadratic copying it does. A result longer than maxScriptListLen ends the run.
 func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	l, v := args[0], args[1]
 	if l.IsUndefined() {
@@ -332,13 +335,18 @@ func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 	if !ok {
 		return classad.NewErrorValue(), 0
 	}
+	if len(els)+1 > maxScriptListLen {
+		return classad.NewErrorValue(), workOverCap
+	}
 	out := make([]classad.Value, len(els), len(els)+1)
 	copy(out, els)
-	return classad.NewListValue(append(out, v)), 0
+	return classad.NewListValue(append(out, v)), len(out) + 1
 }
 
 // builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
 // then UNDEFINED if either is UNDEFINED, then ERROR unless both are lists.
+//
+// Charged the elements it produces; a result longer than maxScriptListLen ends the run.
 func builtinConcat(ev *classad.Evaluator, args []classad.Value) (classad.Value, int) {
 	return concatValues(ev, args[0], args[1])
 }
@@ -355,8 +363,12 @@ func concatValues(ev *classad.Evaluator, a, b classad.Value) (classad.Value, int
 	if !okA || !okB {
 		return classad.NewErrorValue(), 0
 	}
-	out := make([]classad.Value, 0, len(as)+len(bs))
-	return classad.NewListValue(append(append(out, as...), bs...)), 0
+	n := len(as) + len(bs)
+	if n > maxScriptListLen {
+		return classad.NewErrorValue(), workOverCap
+	}
+	out := make([]classad.Value, 0, n)
+	return classad.NewListValue(append(append(out, as...), bs...)), n
 }
 
 // opAddAssign is the operator `x += e` compiles to: `+`, except that a list on the left
@@ -373,18 +385,20 @@ const opAddAssign = "+="
 // the two differ for exactly one pair of operand types: a list added to a list, which `+` calls
 // ERROR and this concatenates. The type of x is known only per record, so the decision is made here,
 // on the value, and not by the compiler.
-func addAssign(ev *classad.Evaluator, x, e classad.Value) classad.Value {
+//
+// The work it reports is concat's on a list -- the elements produced -- and nothing otherwise.
+func addAssign(ev *classad.Evaluator, x, e classad.Value) (classad.Value, int) {
 	if x.IsList() {
-		v, _ := concatValues(ev, x, e)
-		return v
+		return concatValues(ev, x, e)
 	}
-	return ev.ApplyBinaryOp("+", x, e)
+	return ev.ApplyBinaryOp("+", x, e), 0
 }
 
-// applyBinop applies a compiled binary operator: the reference's, or addAssign for `+=`.
-func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) classad.Value {
+// applyBinop applies a compiled binary operator, returning its value and the work it did beyond its
+// one step: the reference's operator, which does none, or addAssign for `+=`.
+func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) (classad.Value, int) {
 	if op == opAddAssign {
 		return addAssign(ev, l, r)
 	}
-	return ev.ApplyBinaryOp(op, l, r)
+	return ev.ApplyBinaryOp(op, l, r), 0
 }

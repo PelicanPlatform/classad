@@ -904,7 +904,12 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			regs[in.Dst] = ev.ResolveRefNode(p.refs[in.Imm].node)
 			ip++
 		case RBinop:
-			regs[in.Dst] = applyBinop(ev, p.ops[in.Imm], regs[in.A], regs[in.B])
+			var work int
+			var ok bool
+			regs[in.Dst], work = applyBinop(ev, p.ops[in.Imm], regs[in.A], regs[in.B])
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			ip++
 		case RCombineAnd:
 			regs[in.Dst] = ev.ApplyBinaryOp("&&", regs[in.A], regs[in.B])
