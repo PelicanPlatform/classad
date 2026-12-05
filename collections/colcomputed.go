@@ -450,9 +450,13 @@ const colComputedColsMagic = 0x4c4f4343 // "CCOL" on disk (little-endian)
 
 // computedColOf returns field idx's computed cells in this block, or nil when it has none.
 func (b *columnarBlock) computedColOf(idx int) *computedCol {
-	for i := range b.ccols {
-		if b.ccols[i].idx == idx {
-			return &b.ccols[i]
+	if b.ext == nil {
+		return nil
+	}
+	ccols := b.ext.ccols
+	for i := range ccols {
+		if ccols[i].idx == idx {
+			return &ccols[i]
 		}
 	}
 	return nil
@@ -500,15 +504,17 @@ func (b *columnarBlock) valueZone(idx int) (blockZone, bool) {
 }
 
 // anyComputed reports whether the block keeps any computed value, in either form.
-func (b *columnarBlock) anyComputed() bool { return len(b.ccols) > 0 || len(b.computed) > 0 }
+func (b *columnarBlock) anyComputed() bool {
+	return b.ext != nil && (len(b.ext.ccols) > 0 || len(b.ext.computed) > 0)
+}
 
 // slotNode encodes record k's in-column value of field idx as a scalar literal node.
 func (b *columnarBlock) slotNode(k, idx int, bc *blockCache) ([]byte, bool) {
 	f := &b.schema.fields[idx]
 	switch f.kind {
 	case akBool:
-		base := k*b.bitsStride + b.schema.escBytes
-		return wire.AppendBoolNode(nil, testBit(b.bits[base:base+b.schema.boolBytes], f.boolBit)), true
+		base := k*b.stride() + b.schema.escBytes
+		return wire.AppendBoolNode(nil, testBit(b.bitsBytes()[base:base+b.schema.boolBytes], f.boolBit)), true
 	case akInt, akReal:
 		v, ok := b.fieldIntAt(k, idx, bc)
 		if !ok {
@@ -634,7 +640,7 @@ func (cb *computedBuild) apply(b *columnarBlock, recs [][]byte, coldRaw []byte, 
 			switch f.kind {
 			case akBool:
 				if lit.Bool {
-					setBit(b.bits[k*b.bitsStride+s.escBytes:], f.boolBit)
+					setBit(b.bitsBytes()[k*b.stride()+s.escBytes:], f.boolBit)
 				}
 			case akInt, akReal:
 				raw := lit.Int
@@ -642,7 +648,7 @@ func (cb *computedBuild) apply(b *columnarBlock, recs [][]byte, coldRaw []byte, 
 					raw = int64(math.Float64bits(lit.Real))
 				}
 				if start, hot := b.hotColStart(cell.idx); hot {
-					putIntLE(b.hotCol[start+k*f.width:], raw, f.width)
+					putIntLE(b.hotColBytes()[start+k*f.width:], raw, f.width)
 				} else if start, ok := b.coldFieldStart(cell.idx); ok {
 					putIntLE(coldRaw[start+k*f.width:], raw, f.width)
 				} else {
@@ -732,10 +738,13 @@ func (cb *computedBuild) apply(b *columnarBlock, recs [][]byte, coldRaw []byte, 
 		if !cc.exact || !numericKind(f.kind) {
 			cc.min, cc.max = 0, 0
 		}
-		b.ccols = append(b.ccols, *cc)
+		x := b.xw()
+		x.ccols = append(x.ccols, *cc)
 	}
-	sort.Slice(b.ccols, func(i, j int) bool { return b.ccols[i].idx < b.ccols[j].idx })
-	b.ccBlob = encodeComputedCols(b.ccols, b.n)
+	if x := b.ext; x != nil {
+		sort.Slice(x.ccols, func(i, j int) bool { return x.ccols[i].idx < x.ccols[j].idx })
+		x.ccBlob = encodeComputedCols(x.ccols, b.n)
+	}
 }
 
 // slotIntIn reads record k's raw numeric slot of field idx from the block's hot columns or from coldRaw,
@@ -743,7 +752,7 @@ func (cb *computedBuild) apply(b *columnarBlock, recs [][]byte, coldRaw []byte, 
 func (b *columnarBlock) slotIntIn(k, idx int, coldRaw []byte) (int64, bool) {
 	f := &b.schema.fields[idx]
 	if start, hot := b.hotColStart(idx); hot {
-		return readIntLE(b.hotCol[start+k*f.width:], f.width, f.unsigned), true
+		return readIntLE(b.hotColBytes()[start+k*f.width:], f.width, f.unsigned), true
 	}
 	if start, ok := b.coldFieldStart(idx); ok {
 		return readIntLE(coldRaw[start+k*f.width:], f.width, f.unsigned), true
@@ -886,9 +895,13 @@ type computedEntry struct {
 
 // computedEntryOf returns field idx's section in the block's legacy computed region.
 func (b *columnarBlock) computedEntryOf(idx int) (computedEntry, bool) {
-	i := sort.Search(len(b.computed), func(i int) bool { return b.computed[i].idx >= idx })
-	if i < len(b.computed) && b.computed[i].idx == idx {
-		return b.computed[i], true
+	if b.ext == nil {
+		return computedEntry{}, false
+	}
+	es := b.ext.computed
+	i := sort.Search(len(es), func(i int) bool { return es[i].idx >= idx })
+	if i < len(es) && es[i].idx == idx {
+		return es[i], true
 	}
 	return computedEntry{}, false
 }
@@ -897,7 +910,11 @@ func (b *columnarBlock) computedEntryOf(idx int) (computedEntry, bool) {
 // false when the cell is not computed -- or when its value cannot be read, which a caller treats exactly
 // the same way, since the record still holds the expression.
 func (b *columnarBlock) computedNode(k, idx int, bc *blockCache) ([]byte, bool) {
-	if len(b.ccols) > 0 {
+	x := b.ext
+	if x == nil {
+		return nil, false
+	}
+	if len(x.ccols) > 0 {
 		cc := b.computedColOf(idx)
 		if cc == nil || k < 0 || k >= b.n {
 			return nil, false
@@ -907,7 +924,7 @@ func (b *columnarBlock) computedNode(k, idx int, bc *blockCache) ([]byte, bool) 
 		}
 		return b.slotNode(k, idx, bc)
 	}
-	if len(b.computed) == 0 {
+	if len(x.computed) == 0 {
 		return nil, false
 	}
 	e, ok := b.computedEntryOf(idx)
@@ -983,16 +1000,16 @@ func appendComputedTrailer(dst []byte, blocks []*columnarBlock) []byte {
 	dst = appendU32(dst, colComputedTrailer)
 	dst = appendU32(dst, uint32(len(blocks)))
 	for _, b := range blocks {
-		if len(b.computed) > 0 {
-			dst = appendBytes(dst, b.computedComp)
-			dst = appendU32(dst, uint32(len(b.computed)))
-			for _, e := range b.computed {
+		if len(b.x().computed) > 0 {
+			dst = appendBytes(dst, b.x().computedComp)
+			dst = appendU32(dst, uint32(len(b.x().computed)))
+			for _, e := range b.x().computed {
 				dst = appendU32(dst, uint32(e.idx))
 				dst = appendU32(dst, e.start)
 			}
 			continue
 		}
-		dst = appendBytes(dst, b.ccBlob)
+		dst = appendBytes(dst, b.x().ccBlob)
 		dst = appendU32(dst, 0)
 	}
 	return dst
@@ -1052,11 +1069,16 @@ func readComputedTrailerPrefix(rest []byte, cs *colSegment, exact bool) (int, bo
 		return 0, false
 	}
 	for i, b := range cs.blocks {
-		if cols[i] != nil {
-			b.ccols, b.ccBlob = cols[i], comps[i]
-			continue
+		switch {
+		case cols[i] != nil:
+			x := b.xw()
+			x.ccols, x.ccBlob = cols[i], comps[i]
+		case len(entries[i]) > 0:
+			x := b.xw()
+			x.computedComp, x.computed = comps[i], entries[i]
 		}
-		b.computedComp, b.computed = comps[i], entries[i]
+		// A block with neither keeps no extension for them: the trailer lists every block of a segment
+		// in which any one computed a value.
 	}
 	return c.i, true
 }

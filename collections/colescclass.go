@@ -42,10 +42,10 @@ const (
 // escClassOf returns the field's escape class in this block, or escNone when the block predates the
 // classification (an older section that has not been rebuilt).
 func (b *columnarBlock) escClassOf(idx int) uint8 {
-	if idx < 0 || idx >= len(b.escClass) {
+	if idx < 0 || idx >= len(b.escClassBytes()) {
 		return escNone
 	}
-	return b.escClass[idx]
+	return b.escClassBytes()[idx]
 }
 
 // escapeIsMissing reports whether record k's escape of field idx is a MISSING attribute -- so the
@@ -174,10 +174,10 @@ func classifyEscapes(s *adSchema, recs [][]byte, coldToField map[uint32]int) ([]
 // proof, not a heuristic. A block that predates the classification always answers false, which is
 // the safe direction: the caller then does the work it would have done anyway.
 func (b *columnarBlock) fieldAbsentFromBlock(idx int) bool {
-	if idx < 0 || len(b.escAbsent) == 0 || idx>>3 >= len(b.escAbsent) {
+	if idx < 0 || len(b.escAbsentBytes()) == 0 || idx>>3 >= len(b.escAbsentBytes()) {
 		return false
 	}
-	return b.escAbsent[idx>>3]&(1<<uint(idx&7)) != 0
+	return b.escAbsentBytes()[idx>>3]&(1<<uint(idx&7)) != 0
 }
 
 // coldFieldIndex resolves a cold-tail id to its schema field index in whichever id space the tail was

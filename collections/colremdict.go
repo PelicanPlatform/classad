@@ -355,7 +355,7 @@ func expandRemnantWith(raw, region []byte, n int, list func(j uint64) ([]byte, b
 // neither on the block the record holds no reference and is returned as it is (expanded false); otherwise
 // see expandRemnantWith. A failure is counted.
 func (b *columnarBlock) expandRemnant(raw []byte, k int, bc *blockCache, dst []byte) ([]byte, bool, error) {
-	if b == nil || (b.remDictN == 0 && b.listMoved == 0) {
+	if b == nil || (b.remDictN == 0 && b.x().listMoved == 0) {
 		return raw, false, nil
 	}
 	var region []byte
@@ -368,7 +368,7 @@ func (b *columnarBlock) expandRemnant(raw []byte, k int, bc *blockCache, dst []b
 		region = r
 	}
 	var list func(j uint64) ([]byte, bool)
-	if b.listMoved > 0 {
+	if b.x().listMoved > 0 {
 		nodes, err := bc.listNodes(b)
 		if err != nil {
 			remnantRefFailures.Add(1)
@@ -404,7 +404,7 @@ func attachRemnantDicts(blocks []*columnarBlock, bodies [][]byte, codec Codec) {
 		}
 		if entries := buildRemnantDict(bodies[base : base+b.n]); len(entries) > 0 {
 			b.remDictN = len(entries)
-			b.remDictComp = codec.Compress(nil, remnantDictRegion(entries))
+			b.setBytes(&b.remDictCompS, codec.Compress(nil, remnantDictRegion(entries)))
 		}
 		base += b.n
 	}
@@ -416,7 +416,7 @@ func appendRemDictSection(dst []byte, blocks []*columnarBlock) []byte {
 	dst = appendU32(dst, colRemDictSection)
 	dst = appendU32(dst, uint32(len(blocks)))
 	for _, b := range blocks {
-		dst = appendBytes(dst, b.remDictComp)
+		dst = appendBytes(dst, b.remDictCompBytes())
 		dst = appendU32(dst, uint32(b.remDictN))
 	}
 	return dst
@@ -439,7 +439,8 @@ func readRemDictSection(c *cursor, cs *colSegment) bool {
 		if c.err != nil || n < 0 || n > 1<<24 || (n > 0) != (len(comp) > 0) {
 			return false
 		}
-		b.remDictComp, b.remDictN = comp, n
+		b.setBytes(&b.remDictCompS, comp)
+		b.remDictN = n
 	}
 	return c.err == nil
 }

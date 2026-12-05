@@ -10,6 +10,15 @@ import (
 	"unsafe"
 )
 
+// TestColumnarBlockSize pins the block struct at 224 bytes. A large archive keeps one resident per row
+// group, millions of them, so a field added here costs that many times its size: rare fields belong in
+// blockExt, and a byte stream is a colSpan of the block's store, not a slice header (colblockstore.go).
+func TestColumnarBlockSize(t *testing.T) {
+	if got := unsafe.Sizeof(columnarBlock{}); got > 224 {
+		t.Fatalf("unsafe.Sizeof(columnarBlock{}) = %d, want at most 224", got)
+	}
+}
+
 // TestGroupKeyIsPlainMemory pins every packed key type to fixed-size scalar fields, and pins its
 // WIDTH.
 //

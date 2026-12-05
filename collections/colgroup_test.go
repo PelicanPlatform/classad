@@ -101,7 +101,7 @@ func fatFixture(tb testing.TB, n int) (*Collection, uint32) {
 // quantity the group policy has to bound.
 func blockRecordBytes(tb testing.TB, b *columnarBlock) int {
 	tb.Helper()
-	total := len(b.bits) + len(b.hotCol)
+	total := len(b.bitsBytes()) + len(b.hotColBytes())
 	for _, kind := range []streamKind{kindColdNum, kindStr, kindCold} {
 		raw, err := b.regionRaw(kind)
 		if err != nil {
@@ -313,14 +313,14 @@ func TestColSegmentPersistMultiGroup(t *testing.T) {
 	}
 	for i := range cs.blocks {
 		a, b := cs.blocks[i], got.blocks[i]
-		if a.n != b.n || a.bitsStride != b.bitsStride {
-			t.Errorf("group %d: n/stride = %d/%d, want %d/%d", i, b.n, b.bitsStride, a.n, a.bitsStride)
+		if a.n != b.n || a.stride() != b.stride() {
+			t.Errorf("group %d: n/stride = %d/%d, want %d/%d", i, b.n, b.stride(), a.n, a.stride())
 		}
-		if !bytes.Equal(a.bits, b.bits) || !bytes.Equal(a.hotCol, b.hotCol) {
+		if !bytes.Equal(a.bitsBytes(), b.bitsBytes()) || !bytes.Equal(a.hotColBytes(), b.hotColBytes()) {
 			t.Errorf("group %d: hot region differs after round-trip", i)
 		}
-		if !bytes.Equal(a.strComp, b.strComp) || !bytes.Equal(a.coldComp, b.coldComp) ||
-			!bytes.Equal(a.coldNumComp, b.coldNumComp) {
+		if !bytes.Equal(a.strCompBytes(), b.strCompBytes()) || !bytes.Equal(a.coldCompBytes(), b.coldCompBytes()) ||
+			!bytes.Equal(a.coldNumCompBytes(), b.coldNumCompBytes()) {
 			t.Errorf("group %d: a compressed stream differs after round-trip", i)
 		}
 	}
@@ -461,7 +461,7 @@ func TestRowGroupsNoRunts(t *testing.T) {
 				blocks++
 				// A non-final block should either be alignment-driven and substantial, or contain one of
 				// the enormous records. Either way it must not be a runt.
-				nbytes := blk.n*blk.bitsStride + len(blk.hotCol)
+				nbytes := blk.n*blk.stride() + len(blk.hotColBytes())
 				if r, ok := blockRegionBytes(blk); ok {
 					nbytes += r
 				}
@@ -487,8 +487,8 @@ func blockRegionBytes(b *columnarBlock) (int, bool) {
 	// The string DICTIONARY counts. Leaving it out made this report runts that were not: a fixture whose huge
 	// blob repeats across a block's records now stores that blob ONCE in the dictionary instead of once per
 	// record, so the positional region collapsed to 54 bytes while the block still held the same data.
-	return len(b.coldNumComp) + len(b.strComp) + len(b.coldComp) +
-		len(b.strDictComp) + len(b.strCodeComp), true
+	return len(b.coldNumCompBytes()) + len(b.strCompBytes()) + len(b.coldCompBytes()) +
+		len(b.strDictCompBytes()) + len(b.strCodeCompBytes()), true
 }
 
 // incompressible builds a deterministic n-byte string a compressor cannot shrink, from a simple LCG so

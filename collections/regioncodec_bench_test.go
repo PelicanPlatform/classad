@@ -55,7 +55,7 @@ func BenchmarkRegionCodecAggregate(b *testing.B) {
 					func(dst, w []byte) ([]byte, bool) { return c.recordToInternedDict(d, dst, w) })
 				c.installColblk(seg, &colSegment{blocks: bl, offsB: packU32s(offs)})
 				for _, blk := range bl {
-					bytes += len(blk.coldNumComp) + len(blk.strComp) + len(blk.coldComp)
+					bytes += len(blk.coldNumCompBytes()) + len(blk.strCompBytes()) + len(blk.coldCompBytes())
 				}
 			}
 		}

@@ -44,7 +44,8 @@ func requireCacheServes(t *testing.T, label string, bc *blockCache) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blk := &columnarBlock{id: colBlockSeq.Add(1), codec: codec, coldComp: codec.Compress(nil, []byte("probe region"))}
+	blk := &columnarBlock{id: colBlockSeq.Add(1), codec: codec}
+	blk.setBytes(&blk.coldCompS, codec.Compress(nil, []byte("probe region")))
 	if _, err := bc.stream(blk, kindCold); err != nil {
 		t.Fatal(err)
 	}
