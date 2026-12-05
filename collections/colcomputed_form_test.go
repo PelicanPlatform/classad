@@ -808,11 +808,11 @@ func TestComputedColumnOlderBuildView(t *testing.T) {
 				}
 			}
 			for _, b := range cn.seg.blocks {
-				if len(b.computed) != 0 {
+				if len(b.x().computed) != 0 {
 					t.Fatal("a block written now carries legacy sections")
 				}
-				dropped += len(b.ccols)
-				b.ccols, b.ccBlob = nil, nil
+				dropped += len(b.x().ccols)
+				b.xw().ccols, b.xw().ccBlob = nil, nil
 			}
 		}
 	}

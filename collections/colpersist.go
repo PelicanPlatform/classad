@@ -421,7 +421,7 @@ func appendColSegmentAs(dst []byte, cs *colSegment, nameOf func(uint32) (string,
 					cold[id], _ = nameOf(b.remap.current(id))
 				}
 			}
-			for id := range b.coldIDs {
+			for id := range b.x().coldIDs {
 				add(id)
 			}
 			if b.remap != nil {
@@ -522,17 +522,17 @@ func appendColSegmentAs(dst []byte, cs *colSegment, nameOf func(uint32) (string,
 // reach both or a reloaded group column would be silently short.
 func appendColBlock(dst []byte, b *columnarBlock) []byte {
 	dst = appendU32(dst, uint32(b.n))
-	dst = appendBytes(dst, b.bits)
-	dst = appendBytes(dst, b.hotCol)
-	dst = appendBytes(dst, b.coldNumComp)
-	dst = appendBytes(dst, b.strComp)
-	dst = appendBytes(dst, b.coldComp)
+	dst = appendBytes(dst, b.bitsBytes())
+	dst = appendBytes(dst, b.hotColBytes())
+	dst = appendBytes(dst, b.coldNumCompBytes())
+	dst = appendBytes(dst, b.strCompBytes())
+	dst = appendBytes(dst, b.coldCompBytes())
 	// The offsets are already packed little-endian u32 (b.strOffB/coldOffB): write the count then the
 	// bytes verbatim, byte-identical to the old int-by-int encoding.
-	dst = appendU32(dst, uint32(len(b.strOffB)/4))
-	dst = append(dst, b.strOffB...)
-	dst = appendU32(dst, uint32(len(b.coldOffB)/4))
-	dst = append(dst, b.coldOffB...)
+	dst = appendU32(dst, uint32(len(b.strOffBytes())/4))
+	dst = append(dst, b.strOffBytes()...)
+	dst = appendU32(dst, uint32(len(b.coldOffBytes())/4))
+	dst = append(dst, b.coldOffBytes()...)
 	// The zone and dictionary records in idx order: a block this build encoded, or one from a payload that
 	// promises it, verbatim; one from an older payload that stored them out of order, sorted. Every payload
 	// from colPayloadVersionSortedMeta on promises the order, and this is where that is kept.
@@ -541,13 +541,13 @@ func appendColBlock(dst []byte, b *columnarBlock) []byte {
 	dst = append(dst, zones...)
 	// Per-field escape classes, then the exceptional-record lists of whatever fields are mixed, in idx
 	// order (encodeEscExc) so the sidecar is reproducible.
-	dst = appendBytes(dst, b.escClass)
-	dst = appendBytes(dst, b.escAbsent)
+	dst = appendBytes(dst, b.escClassBytes())
+	dst = appendBytes(dst, b.escAbsentBytes())
 	dst = appendU32(dst, uint32(b.escExcCount()))
-	dst = append(dst, b.escExcB...)
+	dst = append(dst, b.escExcBytes()...)
 	// String dictionaries: the two compressed regions, then where each field lives in them.
-	dst = appendBytes(dst, b.strDictComp)
-	dst = appendBytes(dst, b.strCodeComp)
+	dst = appendBytes(dst, b.strDictCompBytes())
+	dst = appendBytes(dst, b.strCodeCompBytes())
 	dst = appendU32(dst, uint32(len(dict)/strDictEntrySize))
 	dst = append(dst, dict...)
 	return dst
@@ -563,44 +563,60 @@ func readColBlock(c *cursor, s *adSchema, layout *colLayout, codec Codec, v uint
 	if n < 0 || c.err != nil {
 		return nil
 	}
-	b := &columnarBlock{id: colBlockSeq.Add(1), schema: s, codec: codec, n: n, layout: layout, bitsStride: layout.bitsStride}
-	// Both alias data (the mmap): read-only, scanned in place. The hot numerics being columnar means a
+	// Every block read through this cursor shares one store over its buffer: each stream is a span of it.
+	if c.colStore == nil {
+		c.colStore = newSharedStore(c.b)
+	}
+	b := &columnarBlock{id: colBlockSeq.Add(1), schema: s, codec: codec, n: n, layout: layout, store: c.colStore}
+	// All alias data (the mmap): read-only, scanned in place. The hot numerics being columnar means a
 	// whole column is one contiguous span OF THE MMAP, which is what a vector load needs.
-	b.bits = c.bytes()
-	b.hotCol = c.bytes()
-	b.coldNumComp = c.bytes()
-	b.strComp = c.bytes()
-	b.coldComp = c.bytes()
-	b.strOffB = c.u32SliceBytes()
-	b.coldOffB = c.u32SliceBytes()
+	b.setBytes(&b.bitsS, c.bytes())
+	b.setBytes(&b.hotColS, c.bytes())
+	b.setBytes(&b.coldNumCompS, c.bytes())
+	b.setBytes(&b.strCompS, c.bytes())
+	b.setBytes(&b.coldCompS, c.bytes())
+	b.setBytes(&b.strOffS, c.u32SliceBytes())
+	b.setBytes(&b.coldOffS, c.u32SliceBytes())
+	// The per-record offsets are cumulative. Ones that run backwards make a record's length negative,
+	// which every reader would have to guard against; such a block is malformed.
+	if !u32sAscending(b.strOffBytes()) || !u32sAscending(b.coldOffBytes()) {
+		return nil
+	}
 	// The zone, exception and dictionary tables alias the cursor's buffer like the streams above: they
 	// are validated here, not decoded (see colblockmeta.go).
-	var ok bool
 	nf := len(s.fields)
-	if b.zoneB, ok = readBlockMeta(c, zoneEntrySize, nf, func(r []byte) bool {
+	zones, ok := readBlockMeta(c, zoneEntrySize, nf, func(r []byte) bool {
 		return int(binary.LittleEndian.Uint32(r)) < nf
-	}); !ok {
+	})
+	if !ok {
 		return nil
 	}
-	b.escClass = c.bytes()
-	if len(b.escClass) != 0 && len(b.escClass) != nf {
+	b.setBytes(&b.zoneS, zones)
+	escClass := c.bytes()
+	if len(escClass) != 0 && len(escClass) != nf {
 		return nil // a class per field, or none at all
 	}
-	b.escAbsent = c.bytes()
-	if len(b.escAbsent) != 0 && len(b.escAbsent) != (nf+7)/8 {
+	b.setBytes(&b.escClassS, escClass)
+	escAbsent := c.bytes()
+	if len(escAbsent) != 0 && len(escAbsent) != (nf+7)/8 {
 		return nil
 	}
-	if b.escExcB, ok = readEscExc(c, nf, n); !ok {
+	b.setBytes(&b.escAbsentS, escAbsent)
+	escExc, ok := readEscExc(c, nf, n)
+	if !ok {
 		return nil
 	}
-	b.strDictComp = c.bytes()
-	b.strCodeComp = c.bytes()
-	if b.strDictB, ok = readBlockMeta(c, strDictEntrySize, nf, func(r []byte) bool {
+	b.setBytes(&b.escExcS, escExc)
+	b.setBytes(&b.strDictCompS, c.bytes())
+	b.setBytes(&b.strCodeCompS, c.bytes())
+	strDict, ok := readBlockMeta(c, strDictEntrySize, nf, func(r []byte) bool {
 		w := binary.LittleEndian.Uint32(r[8:])
 		return int(binary.LittleEndian.Uint32(r)) < nf && (w == 1 || w == 2)
-	}); !ok {
+	})
+	if !ok {
 		return nil
 	}
+	b.setBytes(&b.strDictS, strDict)
 	// A payload from colPayloadVersionSortedMeta on promises idx order. Anything older -- including every
 	// sidecar section, which is read as version colPayloadVersion -- is checked block by block on first
 	// lookup (metaTables), since a writer before e88e4684 stored zones in map-iteration order.
@@ -891,6 +907,16 @@ func remnantSetOf(names []string, internName func(string) uint32) *remnantSet {
 		r.ids[internName(nm)] = struct{}{}
 	}
 	return r
+}
+
+// u32sAscending reports whether packed little-endian u32s never decrease.
+func u32sAscending(p []byte) bool {
+	for i := 4; i+4 <= len(p); i += 4 {
+		if binary.LittleEndian.Uint32(p[i:]) < binary.LittleEndian.Uint32(p[i-4:]) {
+			return false
+		}
+	}
+	return true
 }
 
 // packU32s encodes a uint32 slice as packed little-endian bytes -- the form colSegment.offsB and a

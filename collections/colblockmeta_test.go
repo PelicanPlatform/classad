@@ -58,8 +58,8 @@ func (m metaRef) apply(b *columnarBlock, nFields int) {
 	slices.SortFunc(zs, func(a, b blockZoneEntry) int { return a.idx - b.idx })
 	b.setZones(zs)
 	b.setStrDict(sortStrDict(m.dicts))
-	b.escExcB = encodeEscExc(m.exc)
-	b.escClass = bytes.Repeat([]byte{escMixedCls}, nFields)
+	b.setBytes(&b.escExcS, encodeEscExc(m.exc))
+	b.setBytes(&b.escClassS, bytes.Repeat([]byte{escMixedCls}, nFields))
 }
 
 // shuffleMeta permutes the zone and dictionary records of a block's tables in place, as a writer that
@@ -74,8 +74,8 @@ func shuffleMeta(r *rand.Rand, b *columnarBlock) {
 			copy(tab[j*size:(j+1)*size], tmp)
 		})
 	}
-	shuffle(b.zoneB, zoneEntrySize)
-	shuffle(b.strDictB, strDictEntrySize)
+	shuffle(b.zoneBytes(), zoneEntrySize)
+	shuffle(b.strDictBytes(), strDictEntrySize)
 }
 
 // checkMeta compares every lookup on b with m, for every field index and one either side of the schema.
@@ -142,14 +142,14 @@ func TestBlockMetaMatchesDecoded(t *testing.T) {
 			t.Fatal("an older payload's block was settled before its first lookup")
 		}
 		checkMeta(t, "unsorted", rb, m, nf)
-		if !recsSorted(rb.zoneB, zoneEntrySize) || !recsSorted(rb.strDictB, strDictEntrySize) {
+		if !recsSorted(rb.zoneBytes(), zoneEntrySize) || !recsSorted(rb.strDictBytes(), strDictEntrySize) {
 			if rb.metaState() != metaResorted {
 				t.Fatalf("trial %d: an out-of-order block answered without its sorted copy", trial)
 			}
 		}
 		// Written again, it is in order whatever it was read as.
 		again := readColBlock(&cursor{b: appendColBlock(nil, rb)}, s, layout, identityCodec{}, colPayloadVersionSortedMeta)
-		if !recsSorted(again.zoneB, zoneEntrySize) || !recsSorted(again.strDictB, strDictEntrySize) {
+		if !recsSorted(again.zoneBytes(), zoneEntrySize) || !recsSorted(again.strDictBytes(), strDictEntrySize) {
 			t.Fatal("appendColBlock wrote an out-of-order table")
 		}
 		checkMeta(t, "rewritten", again, m, nf)
@@ -162,7 +162,7 @@ func reverseMetaTables(b *columnarBlock) (reversed int) {
 	for _, tab := range []struct {
 		b    []byte
 		size int
-	}{{b.zoneB, zoneEntrySize}, {b.strDictB, strDictEntrySize}} {
+	}{{b.zoneBytes(), zoneEntrySize}, {b.strDictBytes(), strDictEntrySize}} {
 		n := len(tab.b) / tab.size
 		for i := range n / 2 {
 			j := n - 1 - i
@@ -184,7 +184,7 @@ func TestBlockMetaSortedAtBuild(t *testing.T) {
 	defer c.Close()
 	cs := metaHeapSegment(t, c, 8, 16)
 	for _, b := range cs.blocks {
-		if b.metaState() != metaSorted || !recsSorted(b.zoneB, zoneEntrySize) || !recsSorted(b.strDictB, strDictEntrySize) {
+		if b.metaState() != metaSorted || !recsSorted(b.zoneBytes(), zoneEntrySize) || !recsSorted(b.strDictBytes(), strDictEntrySize) {
 			t.Fatal("an encoded block's tables are not in idx order")
 		}
 		if b.zoneCount() < 30 || b.strDictCount() == 0 || b.escExcCount() == 0 {
@@ -223,7 +223,7 @@ func TestBlockMetaVersion4UnsortedPayload(t *testing.T) {
 		if b.metaState() != metaUnchecked {
 			t.Fatal("a version 4 block was checked at open")
 		}
-		if recsSorted(b.zoneB, zoneEntrySize) {
+		if recsSorted(b.zoneBytes(), zoneEntrySize) {
 			t.Fatal("setup: the reopened block's zones are in order")
 		}
 		for idx := -1; idx <= len(b.schema.fields); idx++ {
@@ -268,7 +268,7 @@ func TestBlockMetaVersion4UnsortedPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	for bi, b := range back.blocks {
-		if b.metaState() != metaSorted || !recsSorted(b.zoneB, zoneEntrySize) || !recsSorted(b.strDictB, strDictEntrySize) {
+		if b.metaState() != metaSorted || !recsSorted(b.zoneBytes(), zoneEntrySize) || !recsSorted(b.strDictBytes(), strDictEntrySize) {
 			t.Fatalf("block %d of the version 5 rewrite is not in promised order", bi)
 		}
 		if b.zoneCount() != cs.blocks[bi].zoneCount() || b.strDictCount() != cs.blocks[bi].strDictCount() {

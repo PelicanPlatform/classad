@@ -807,7 +807,7 @@ func (cs *colSegment) bindDictRemap(c *Collection, d *segDictHandle) bool {
 // cold-tail entry. The per-record offsets are cumulative, so the last one is the tail's whole length.
 func (cs *colSegment) hasColdTail() bool {
 	tail := func(b *columnarBlock) bool {
-		return b != nil && (len(b.coldOffB) < (b.n+1)*4 || b.coldOffAt(b.n) != 0)
+		return b != nil && (len(b.coldOffBytes()) < (b.n+1)*4 || b.coldOffAt(b.n) != 0)
 	}
 	for _, b := range cs.blocks {
 		if tail(b) {

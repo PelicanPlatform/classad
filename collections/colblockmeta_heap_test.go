@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/PelicanPlatform/classad/collections/wire"
 )
 
 // metaHeapAd is a job-ad-shaped record: 36 numeric attributes (a zone each), low-cardinality strings
@@ -31,16 +33,41 @@ func metaHeapAd(i int) string {
 // metaHeapSegment encodes nBlocks blocks of perBlock metaHeapAd records each.
 func metaHeapSegment(t *testing.T, c *Collection, nBlocks, perBlock int) *colSegment {
 	t.Helper()
+	return metaHeapSegmentComputed(t, c, nBlocks, perBlock, false)
+}
+
+// metaHeapSegmentComputed is metaHeapSegment, with one computed cell in the first block when computed is
+// set -- record 3, whose Mixed is out of slot -- so the payload carries a computed trailer listing every
+// block.
+func metaHeapSegmentComputed(t *testing.T, c *Collection, nBlocks, perBlock int, computed bool) *colSegment {
+	t.Helper()
 	var wires [][]byte
 	for i := range nBlocks * perBlock {
 		wires = append(wires, mustEncodeAd(c.encodeAd(mustAdOld(t, metaHeapAd(i)).AST())))
 	}
 	s := buildAdSchema(wires, adSchemaOpts{Presence: 0.50, Fit: 0.90, Strings: true})
 	layout := resolveColLayout(s, hotHalf(s))
+	mixed := -1
+	for i, f := range s.fields {
+		if nm, _ := c.intern.Name(f.id); nm == "Mixed" {
+			mixed = i
+		}
+	}
 	cs := &colSegment{offsB: make([]byte, len(wires)*4)}
 	for b := range nBlocks {
 		rows := encodeRows(s, wires[b*perBlock:(b+1)*perBlock])
-		cs.blocks = append(cs.blocks, encodeColumnarBlock(s, rows, layout, identityCodec{}, nil))
+		var cells [][]computedCell
+		if computed && b == 0 {
+			if mixed < 0 || perBlock < 4 {
+				t.Fatal("fixture: no escaped Mixed to compute")
+			}
+			cells = make([][]computedCell, perBlock)
+			cells[3] = []computedCell{{idx: mixed, node: wire.AppendIntNode(nil, 42)}}
+		}
+		cs.blocks = append(cs.blocks, encodeColumnarBlockComputed(s, rows, cells, layout, identityCodec{}, nil))
+	}
+	if computed && !cs.blocks[0].anyComputed() {
+		t.Fatal("fixture: the first block keeps no computed value")
 	}
 	return cs
 }
@@ -79,19 +106,22 @@ func heapRetainedBy(build func() any) (uint64, any) {
 // calls). The blobs are built first and held outside the measurement, as the mmap is.
 //
 // Blocks are job-ad shaped at ~16 records each, the size a production archive seals at. With the zone,
-// dictionary and exception tables decoded into Go slices and maps a block kept ~2 KB here; aliasing the
-// stored records leaves the block struct itself.
+// dictionary and exception tables decoded into Go slices and maps a block kept ~2.5 KB here; aliasing the
+// stored records left the block struct itself, ~714 B with a slice header per stream; spans of one shared
+// store bring that to ~234 B (see colblockstore.go).
 func TestColBlockMetaHeapPerBlock(t *testing.T) {
 	c := New(Options{Shards: 1})
 	defer c.Close()
 	const nBlocks, perBlock = 2000, 16
 	cs := metaHeapSegment(t, c, nBlocks, perBlock)
-	if z, d := metaCounts(cs.blocks[0]); z < 30 || d == 0 || len(cs.blocks[0].escClass) == 0 {
+	if z, d := metaCounts(cs.blocks[0]); z < 30 || d == 0 || len(cs.blocks[0].escClassBytes()) == 0 {
 		t.Fatalf("fixture blocks carry %d zones and %d dictionaries, want job-ad-shaped metadata", z, d)
 	}
 	payload := marshalColPayload(cs, c.intern.Name)
 	sidecar := marshalColSegment(cs, c.intern.Name)
 	cs = nil //nolint:ineffassign,wastedassign // drop the encoded blocks before measuring
+	// One computed cell makes the payload carry a computed trailer, which names every block.
+	withComputed := marshalColPayload(metaHeapSegmentComputed(t, c, nBlocks, perBlock, true), c.intern.Name)
 	runtime.GC()
 
 	perBlockHeap := map[string]float64{}
@@ -107,6 +137,13 @@ func TestColBlockMetaHeapPerBlock(t *testing.T) {
 			return got
 		}},
 		{"sidecar", func() *colSegment { return unmarshalColSegment(sidecar, identityCodec{}, c.intern.Intern) }},
+		{"payload with a computed trailer", func() *colSegment {
+			got, err := unmarshalColPayload(withComputed, identityCodec{}, c.intern.Intern)
+			if err != nil || !got.hasComputed() {
+				t.Fatalf("computed payload: %v, computed=%v", err, got != nil && got.hasComputed())
+			}
+			return got
+		}},
 	} {
 		var got *colSegment
 		bytes, kept := heapRetainedBy(func() any {
@@ -125,11 +162,12 @@ func TestColBlockMetaHeapPerBlock(t *testing.T) {
 		perBlockHeap[path.name] = float64(bytes) / nBlocks
 		t.Logf("%s: %d blocks of %d records retain %d heap bytes, %.0f per block", path.name, nBlocks, perBlock, bytes, perBlockHeap[path.name])
 	}
-	// The block struct is a few hundred bytes. The decoded tables were several times that, so a bound
-	// well under them fails if any of the three comes back.
+	// The block struct with its streams as spans is 224 bytes, plus its slot in the segment's block list.
+	// A slice header per stream was ~700 B and the decoded tables several times that, so the bound fails if
+	// either comes back.
 	for name, v := range perBlockHeap {
-		if v > 1024 {
-			t.Errorf("%s: %.0f heap bytes per reopened block, want at most 1024", name, v)
+		if v > 320 {
+			t.Errorf("%s: %.0f heap bytes per reopened block, want at most 320", name, v)
 		}
 	}
 }

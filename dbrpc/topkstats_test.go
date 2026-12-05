@@ -55,8 +55,14 @@ func TestTopKStatsOverRPC(t *testing.T) {
 	if stats.RecordsVisited == 0 {
 		t.Error("stats.RecordsVisited = 0: the cutoff scan was not reported over the wire")
 	}
-	if stats.RowsMatched != matched {
-		t.Errorf("stats.RowsMatched = %d, want %d", stats.RowsMatched, matched)
+	// ClusterId rises with the append order, so the zone-ordered cutoff reads the newest segment and
+	// skips the rest; the skip count rides the trailer too.
+	if stats.RowsMatched == 0 || stats.RowsMatched > matched {
+		t.Errorf("stats.RowsMatched = %d, want 1..%d", stats.RowsMatched, matched)
+	}
+	if stats.SegmentsOrderSkipped == 0 ||
+		stats.SegmentsTotal != stats.SegmentsPruned+stats.SegmentsScanned+stats.SegmentsOrderSkipped {
+		t.Errorf("segment counts over the wire: %+v", stats)
 	}
 	t.Logf("top-K cutoff scan stats: %+v", stats)
 }

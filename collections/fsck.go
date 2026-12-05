@@ -915,16 +915,16 @@ func fsckListSection(s *FsckSegment, cs *colSegment) {
 		return
 	}
 	for i, b := range cs.blocks {
-		if len(b.listIDs) == 0 {
+		if len(b.x().listIDs) == 0 {
 			continue
 		}
-		raw, err := codec.Decompress(nil, b.listComp)
+		raw, err := codec.Decompress(nil, b.x().listComp)
 		if err != nil {
 			s.ListSectionDamage = fmt.Sprintf("block %d's list columns do not decompress: %v", i, err)
 			return
 		}
 		if _, ok := renderListNodes(b, raw); !ok {
-			s.ListSectionDamage = fmt.Sprintf("block %d's list columns (%s) do not parse", i, strings.Join(b.listNames, ", "))
+			s.ListSectionDamage = fmt.Sprintf("block %d's list columns (%s) do not parse", i, strings.Join(b.x().listNames, ", "))
 			return
 		}
 	}

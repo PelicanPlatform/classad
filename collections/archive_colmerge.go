@@ -639,7 +639,7 @@ func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTabl
 		}
 		var region []byte
 		if b.remDictN > 0 {
-			r, err := b.codec.Decompress(nil, b.remDictComp)
+			r, err := b.codec.Decompress(nil, b.remDictCompBytes())
 			if err != nil {
 				return nil, "a remnant dictionary does not decompress"
 			}
@@ -667,7 +667,8 @@ func (c *Collection) transcodeBodies(src *colMergeSource, table *wire.InternTabl
 			}
 			raws[j] = tr
 		}
-		b.remDictN, b.remDictComp = 0, nil
+		b.remDictN = 0
+		b.setBytes(&b.remDictCompS, nil)
 		if c.writeRemnantDict() {
 			attachRemnantDicts([]*columnarBlock{b}, raws, c.regionCodec())
 		}
@@ -900,18 +901,18 @@ func (src *colMergeSource) storedName(c *Collection) func(uint32) (string, bool)
 // so nothing published is touched. Reports false when a tail does not parse or an id does not map.
 func rekeyColdTails(cs *colSegment, mapID func(stored uint32) (uint32, bool)) bool {
 	rekey := func(b *columnarBlock) bool {
-		if b == nil || (len(b.coldOffB) >= (b.n+1)*4 && b.coldOffAt(b.n) == 0) {
+		if b == nil || (len(b.coldOffBytes()) >= (b.n+1)*4 && b.coldOffAt(b.n) == 0) {
 			return true // no record has a cold-tail entry
 		}
-		if len(b.coldOffB) < (b.n+1)*4 {
+		if len(b.coldOffBytes()) < (b.n+1)*4 {
 			return false
 		}
-		tail, err := b.codec.Decompress(nil, b.coldComp)
+		tail, err := b.codec.Decompress(nil, b.coldCompBytes())
 		if err != nil {
 			return false
 		}
 		out := make([]byte, 0, len(tail)+len(tail)/8)
-		offs := make([]byte, 0, len(b.coldOffB))
+		offs := make([]byte, 0, len(b.coldOffBytes()))
 		offs = binary.LittleEndian.AppendUint32(offs, 0)
 		for k := range b.n {
 			lo, hi := b.coldOffAt(k), b.coldOffAt(k+1)
@@ -939,8 +940,8 @@ func rekeyColdTails(cs *colSegment, mapID func(stored uint32) (uint32, bool)) bo
 			}
 			offs = binary.LittleEndian.AppendUint32(offs, uint32(len(out)))
 		}
-		b.coldComp = b.codec.Compress(nil, out)
-		b.coldOffB = offs
+		b.setBytes(&b.coldCompS, b.codec.Compress(nil, out))
+		b.setBytes(&b.coldOffS, offs)
 		return true
 	}
 	for _, b := range cs.blocks {

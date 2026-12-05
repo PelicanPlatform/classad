@@ -89,13 +89,13 @@ func breakColdNumStream(t *testing.T, c *Collection) int {
 				continue
 			}
 			for _, blk := range cs.blocks {
-				if len(blk.coldFields()) == 0 || len(blk.coldNumComp) == 0 {
+				if len(blk.coldFields()) == 0 || len(blk.coldNumCompBytes()) == 0 {
 					continue
 				}
 				if _, hot := blk.hotColStart(cs.schema().byID[mustIntern(t, c, "JobStatus")]); !hot {
 					t.Fatal("fixture: JobStatus is not hot")
 				}
-				blk.coldNumComp = []byte("not a compressed stream")
+				blk.setBytes(&blk.coldNumCompS, []byte("not a compressed stream"))
 				blk.id = colBlockSeq.Add(1)
 				releaseWindows(wins)
 				return blk.n

@@ -171,8 +171,16 @@ func TestArchiveTopKColumnarMatchesBrute(t *testing.T) {
 	if stats.RecordsVisited == 0 {
 		t.Error("TopKStats: RecordsVisited = 0, cutoff scan not recorded")
 	}
-	if stats.RowsMatched != wantMatched {
-		t.Errorf("TopKStats: RowsMatched = %d, want %d", stats.RowsMatched, wantMatched)
+	// The cutoff walks the segments in zone order and stops once none left can beat the k-th
+	// value, so it matches at most the ProcId<5 set -- every one of it only when nothing was
+	// skipped -- and accounts for every segment.
+	if stats.RowsMatched == 0 || stats.RowsMatched > wantMatched ||
+		(stats.SegmentsOrderSkipped == 0 && stats.RowsMatched != wantMatched) {
+		t.Errorf("TopKStats: RowsMatched = %d (%d segments skipped), want at most %d", stats.RowsMatched, stats.SegmentsOrderSkipped, wantMatched)
+	}
+	if stats.SegmentsTotal != stats.SegmentsPruned+stats.SegmentsScanned+stats.SegmentsOrderSkipped {
+		t.Errorf("TopKStats: segments total %d != pruned %d + scanned %d + order-skipped %d",
+			stats.SegmentsTotal, stats.SegmentsPruned, stats.SegmentsScanned, stats.SegmentsOrderSkipped)
 	}
 }
 

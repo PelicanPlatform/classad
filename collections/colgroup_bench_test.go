@@ -292,7 +292,7 @@ func BenchmarkRowGroupBlockBytes(b *testing.B) {
 						continue
 					}
 					for _, blk := range cs.blocks {
-						bytes += len(blk.bits) + len(blk.hotCol) + len(blk.coldNumComp) + len(blk.strComp) + len(blk.coldComp)
+						bytes += len(blk.bitsBytes()) + len(blk.hotColBytes()) + len(blk.coldNumCompBytes()) + len(blk.strCompBytes()) + len(blk.coldCompBytes())
 						blocks++
 						recs += blk.n
 					}

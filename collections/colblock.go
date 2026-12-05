@@ -220,6 +220,15 @@ type columnarBlock struct {
 	schema *adSchema
 	codec  Codec // the REGION codec (dictionary id 0), not the segment's record codec
 	n      int
+	// layout is the hot/cold field partition and per-field column offsets, DERIVED from (schema, hot
+	// set) and SHARED by every block built under them (all base blocks of a segment; each group's
+	// blocks). It replaces per-block hotNum/coldNum/hotColStart/coldFieldStart -- ~100K blocks each
+	// carried those maps, gigabytes of live heap for state that is one value per (schema, hot set).
+	layout *colLayout
+
+	// store holds the bytes every span below indexes (see colblockstore.go): the payload or sidecar a
+	// reopened block was read from, shared with the rest of its segment, or a buffer of its own.
+	store *colStore
 
 	// The uncompressed region, split by what each part is indexed BY. The bitsets are per-record -- one
 	// bit per field -- so they stay row-major; the numerics are per-field, so they are columnar, each
@@ -229,98 +238,64 @@ type columnarBlock struct {
 	// a scalar read -- a constant stride is what a prefetcher is for, and the dominant traffic is the
 	// widening store into the caller's int64 buffer either way, both measured at 1.00x -- but a SIMD load
 	// cannot address a stride AT ALL. This is a capability change, not a speed one on its own.
-	bits       []byte // escape bitmap + bool bitset, bitsStride bytes per record
-	bitsStride int
-	// layout is the hot/cold field partition and per-field column offsets, DERIVED from (schema, hot
-	// set) and SHARED by every block built under them (all base blocks of a segment; each group's
-	// blocks). It replaces per-block hotNum/coldNum/hotColStart/coldFieldStart -- ~100K blocks each
-	// carried those maps, gigabytes of live heap for state that is one value per (schema, hot set).
-	layout *colLayout
-	hotCol []byte // hot int/real fields, COLUMNAR: field i's values contiguous
+	bitsS   colSpan // escape bitmap + bool bitset, stride() bytes per record (bitsBytes)
+	hotColS colSpan // hot int/real fields, COLUMNAR: field i's values contiguous (hotColBytes)
 
-	coldNumComp []byte // cold numeric fields, columnar, Codec-compressed
+	coldNumCompS colSpan // cold numeric fields, columnar, Codec-compressed (coldNumCompBytes)
 
-	strComp, coldComp []byte // per-record string regions / cold tails, concatenated + compressed
-	// strOffB/coldOffB are the per-record cumulative offsets (n+1 entries) into the decompressed
-	// streams, packed as little-endian uint32 -- the exact on-disk form. A reopened block ALIASES the
-	// mmap here (zero heap); a freshly built one holds a compact heap buffer. Read via strOffAt/
-	// coldOffAt. They were []int (8 bytes/entry, materialized on read); the packed bytes halve that
-	// and let the reopen alias instead of copy.
-	strOffB, coldOffB []byte
+	strCompS, coldCompS colSpan // per-record string regions / cold tails, concatenated + compressed
+	// strOffS/coldOffS are the per-record cumulative offsets (n+1 entries) into the decompressed
+	// streams, packed as little-endian uint32 -- the exact on-disk form. Read via strOffAt/coldOffAt.
+	strOffS, coldOffS colSpan
 
 	// Per-field string dictionaries and their code columns (see strdict.go): a string predicate compares
 	// codes instead of walking the positional string region. Empty when no string field in this block had
-	// values repetitive enough to be worth one.
-	// strDictB is the per-field dictionary descriptors as their stored fixed-width records, keyed by
-	// field index (see colblockmeta.go and strDictOf). A reopened block aliases the payload here.
-	strDictB    []byte
-	strDictComp []byte // the distinct values, fold-sorted, compressed
-	strCodeComp []byte // the code columns, columnar, compressed
+	// values repetitive enough to be worth one. strDictS is the per-field dictionary descriptors as their
+	// stored fixed-width records, keyed by field index (see colblockmeta.go and strDictOf).
+	strDictS     colSpan
+	strDictCompS colSpan // the distinct values, fold-sorted, compressed
+	strCodeCompS colSpan // the code columns, columnar, compressed
 
-	// zones is the per-field [min,max] of this block's NUMERIC columns, keyed by schema field index,
+	// zoneS is the per-field [min,max] of this block's NUMERIC columns, keyed by schema field index,
 	// so a scan can skip the whole block when no value in it could satisfy a predicate. It is the
 	// row-group equivalent of the per-segment zone map, and row groups are what make it worth having:
 	// a segment-wide range over a 1 GiB segment rules out almost nothing, while a ~1 MiB group's does.
 	//
 	// Computed while encoding, where the values are already in hand -- a separate pass would cost the
-	// scan it is meant to save.
-	//
-	// Held as the stored fixed-width records, keyed by field index (see colblockmeta.go and zone()). A
-	// reopened block aliases the payload here, so its zones cost no heap.
-	zoneB []byte
-	// meta says whether zoneB and strDictB are known to be in idx order, and holds sorted copies for a
-	// block from an older payload whose records were not (see metaTables).
+	// scan it is meant to save. Held as the stored fixed-width records (see colblockmeta.go and zone()).
+	zoneS colSpan
+	// meta says whether the zone and dictionary records are known to be in idx order, and holds sorted
+	// copies for a block from an older payload whose records were not (see metaTables).
 	meta atomic.Pointer[sortedMeta]
 
-	// escClass says, per schema field, whether this block's escapes of it are all MISSING (the
+	// escClassS says, per schema field, whether this block's escapes of it are all MISSING (the
 	// attribute is absent, so the escape bit proves it undefined), all EXCEPTIONAL (present but
-	// out of slot, so always in the cold tail), or mixed. escExcB lists the exceptional records
+	// out of slot, so always in the cold tail), or mixed. escExcS lists the exceptional records
 	// of the mixed fields only, as stored (see colblockmeta.go). See colescclass.go for why this is
 	// per field rather than a second per-record bitmap.
-	escClass []uint8
-	escExcB  []byte
-	// escAbsent has a bit per schema field, set when NO record in this block carries it -- an exact
+	escClassS colSpan
+	escExcS   colSpan
+	// escAbsentS has a bit per schema field, set when NO record in this block carries it -- an exact
 	// whole-block proof that the attribute is undefined here.
-	escAbsent []byte
+	escAbsentS colSpan
+
+	// remDictCompS is the block's remnant dictionary, compressed, and remDictN its entry count: the nodes
+	// its records' remnants repeat, each stored once and referenced in place (see colremdict.go). Empty
+	// for a block with none, and always for a block that is not part of a columnarized segment.
+	remDictCompS colSpan
+	remDictN     int
+
 	// remap translates between the ids this block's cold tail was written with and the current
 	// process's. nil when the two coincide.
 	remap *idRemap
-	// coldIDs are the attribute ids this block's cold tail holds. A segment with no dictionary has
-	// no durable id space of its own, so the section names these instead; see marshalColSegment.
-	coldIDs map[uint32]struct{}
 	// native is the columnarized segment this block belongs to, and segBase its first record's index
 	// in that segment, so the block can ask which of its cells the records still hold (heldAt). nil
 	// for a sidecar block.
 	native  *colSegment
 	segBase int
 
-	// ccols marks, per field, the escaped cells of a columnarized segment's base block whose slot (or
-	// dictionary code) holds the value of the expression the record keeps, computed when the segment was
-	// columnarized (see colcomputed.go), sorted by field index. ccBlob is their persisted form, which the
-	// bitmaps alias. Both empty for every other block.
-	ccols  []computedCol
-	ccBlob []byte
-	// computed and computedComp are a LEGACY block's computed values, kept beside the column in a
-	// compressed region of per-field sections; read, never written (see LEGACY COMPUTED REGIONS).
-	computed     []computedEntry
-	computedComp []byte
-
-	// listIDs and listNames are the list-valued attributes this block keeps a typed copy of, in the
-	// order listComp lays them out, and listComp that copy, compressed (see collist.go). All empty for a
-	// block with none, and always for a block that is not a columnarized segment's base block.
-	listIDs   []uint32
-	listNames []string
-	listComp  []byte
-	// listMoved is how many of this block's records' list cells live ONLY in listComp: their records hold
-	// a placeholder where the list was (collistmove.go), and a read puts the list back. 0 when every list
-	// is still in its record, and then listComp is a copy.
-	listMoved int
-
-	// remDictComp is the block's remnant dictionary, compressed, and remDictN its entry count: the nodes
-	// its records' remnants repeat, each stored once and referenced in place (see colremdict.go). Empty
-	// for a block with none, and always for a block that is not part of a columnarized segment.
-	remDictComp []byte
-	remDictN    int
+	// ext is what few blocks carry (see blockExt); nil for the rest. Read through x, written through xw.
+	ext *blockExt
 }
 
 // blockZone is one numeric column's range within a block.
@@ -431,10 +406,8 @@ func (b *columnarBlock) coldFieldStart(i int) (int, bool) {
 
 // strOffAt / coldOffAt read record k's cumulative offset from the packed little-endian u32 arrays
 // (which alias the mmap on a reopened block).
-func (b *columnarBlock) strOffAt(k int) int { return int(binary.LittleEndian.Uint32(b.strOffB[k*4:])) }
-func (b *columnarBlock) coldOffAt(k int) int {
-	return int(binary.LittleEndian.Uint32(b.coldOffB[k*4:]))
-}
+func (b *columnarBlock) strOffAt(k int) int  { return b.store.u32At(b.strOffS, k) }
+func (b *columnarBlock) coldOffAt(k int) int { return b.store.u32At(b.coldOffS, k) }
 
 func encodeColumnarBlock(s *adSchema, recs [][]byte, layout *colLayout, regionCodec Codec, coldToField map[uint32]int) *columnarBlock {
 	return encodeColumnarBlockComputed(s, recs, nil, layout, regionCodec, coldToField)
@@ -444,7 +417,6 @@ func encodeColumnarBlock(s *adSchema, recs [][]byte, layout *colLayout, regionCo
 // recs[k], or nil for none) into their columns (see colcomputed.go).
 func encodeColumnarBlockComputed(s *adSchema, recs [][]byte, cells [][]computedCell, layout *colLayout, regionCodec Codec, coldToField map[uint32]int) *columnarBlock {
 	b := &columnarBlock{id: colBlockSeq.Add(1), schema: s, codec: regionCodec, n: len(recs), layout: layout}
-	b.bitsStride = layout.bitsStride
 	cp := 0
 	for _, i := range b.coldFields() {
 		cp += s.fields[i].width * len(recs)
@@ -453,8 +425,8 @@ func encodeColumnarBlockComputed(s *adSchema, recs [][]byte, cells [][]computedC
 	for _, i := range b.hotFields() {
 		hp += s.fields[i].width * len(recs)
 	}
-	b.bits = make([]byte, 0, b.bitsStride*len(recs))
-	b.hotCol = make([]byte, hp)
+	bits := make([]byte, 0, b.stride()*len(recs))
+	hotCol := make([]byte, hp)
 	coldRaw := make([]byte, cp)
 	// Decided BEFORE the record loop, because the positional region omits whatever the dictionary owns and
 	// the loop is what writes that region.
@@ -465,14 +437,16 @@ func encodeColumnarBlockComputed(s *adSchema, recs [][]byte, cells [][]computedC
 	dicts, dictRaw, codeRaw := buildStrDictsComputed(s, recs, len(recs), cbuild.stringsFor())
 	var strCat, coldCat []byte
 	coldIDs := map[uint32]struct{}{}
-	b.strOffB = binary.LittleEndian.AppendUint32(b.strOffB[:0], 0)
-	b.coldOffB = binary.LittleEndian.AppendUint32(b.coldOffB[:0], 0)
+	strOff := make([]byte, 0, 4*(len(recs)+1))
+	coldOff := make([]byte, 0, 4*(len(recs)+1))
+	strOff = binary.LittleEndian.AppendUint32(strOff, 0)
+	coldOff = binary.LittleEndian.AppendUint32(coldOff, 0)
 	for k, r := range recs {
-		b.bits = append(b.bits, r[:s.escBytes+s.boolBytes]...) // escape bitmap then bool bitset
+		bits = append(bits, r[:s.escBytes+s.boolBytes]...) // escape bitmap then bool bitset
 		for _, i := range b.hotFields() {
 			off := s.escBytes + s.fields[i].off
 			start, _ := b.hotColStart(i)
-			copy(b.hotCol[start+k*s.fields[i].width:], r[off:off+s.fields[i].width])
+			copy(hotCol[start+k*s.fields[i].width:], r[off:off+s.fields[i].width])
 		}
 		for _, i := range b.coldFields() {
 			off := s.escBytes + s.fields[i].off
@@ -490,26 +464,44 @@ func encodeColumnarBlockComputed(s *adSchema, recs [][]byte, cells [][]computedC
 		}
 		coldCat = append(coldCat, cold...)
 		collectColdIDs(cold, coldIDs)
-		b.strOffB = binary.LittleEndian.AppendUint32(b.strOffB, uint32(len(strCat)))
-		b.coldOffB = binary.LittleEndian.AppendUint32(b.coldOffB, uint32(len(coldCat)))
+		strOff = binary.LittleEndian.AppendUint32(strOff, uint32(len(strCat)))
+		coldOff = binary.LittleEndian.AppendUint32(coldOff, uint32(len(coldCat)))
 	}
-	b.coldIDs = coldIDs
-	// Into the columns before any of them is compressed. The zones and escape classes below are built from
-	// recs, in which a computed cell is escaped, so they keep their meaning: literals only.
+	if len(coldIDs) > 0 {
+		b.xw().coldIDs = coldIDs
+	}
+	// Into the columns before any of them is compressed: apply writes computed cells into the bits and the
+	// hot columns where the block holds them. The zones and escape classes below are built from recs, in
+	// which a computed cell is escaped, so they keep their meaning: literals only.
+	b.setStreams(streamInit{&b.bitsS, bits}, streamInit{&b.hotColS, hotCol})
 	cbuild.apply(b, recs, coldRaw, dicts, dictRaw, codeRaw)
-	b.setZones(numericZones(s, b, recs))
-	b.markMetaSorted() // numericZones and sortStrDict both sort by idx
-	var excRecs map[int][]uint32
-	b.escClass, excRecs, b.escAbsent = classifyEscapes(s, recs, coldToField)
-	b.escExcB = encodeEscExc(excRecs)
+	zones := encodeZones(numericZones(s, b, recs))
+	escClass, excRecs, escAbsent := classifyEscapes(s, recs, coldToField)
+	var strDict, strDictComp, strCodeComp []byte
 	if dicts != nil {
-		b.setStrDict(sortStrDict(dicts))
-		b.strDictComp = regionCodec.Compress(nil, dictRaw)
-		b.strCodeComp = regionCodec.Compress(nil, codeRaw)
+		strDict = encodeStrDict(sortStrDict(dicts))
+		strDictComp = regionCodec.Compress(nil, dictRaw)
+		strCodeComp = regionCodec.Compress(nil, codeRaw)
 	}
-	b.coldNumComp = regionCodec.Compress(nil, coldRaw)
-	b.strComp = regionCodec.Compress(nil, strCat)
-	b.coldComp = regionCodec.Compress(nil, coldCat)
+	// Every stream in one allocation sized for them (the bits and hot columns are copied out of the store
+	// apply wrote them in).
+	b.setStreams(
+		streamInit{&b.bitsS, b.bitsBytes()},
+		streamInit{&b.hotColS, b.hotColBytes()},
+		streamInit{&b.coldNumCompS, regionCodec.Compress(nil, coldRaw)},
+		streamInit{&b.strCompS, regionCodec.Compress(nil, strCat)},
+		streamInit{&b.coldCompS, regionCodec.Compress(nil, coldCat)},
+		streamInit{&b.strOffS, strOff},
+		streamInit{&b.coldOffS, coldOff},
+		streamInit{&b.strDictS, strDict},
+		streamInit{&b.strDictCompS, strDictComp},
+		streamInit{&b.strCodeCompS, strCodeComp},
+		streamInit{&b.zoneS, zones},
+		streamInit{&b.escClassS, escClass},
+		streamInit{&b.escExcS, encodeEscExc(excRecs)},
+		streamInit{&b.escAbsentS, escAbsent},
+	)
+	b.markMetaSorted() // numericZones and sortStrDict both sort by idx
 	return b
 }
 
@@ -845,7 +837,7 @@ func (b *columnarBlock) loadIntBatch(fieldIdx int, bc *blockCache, dst []int64) 
 	}
 	if start, hot := b.hotColStart(fieldIdx); hot {
 		// Contiguous, so the stride is the field width -- the same call the cold path makes.
-		loadIntsTyped(dst, b.hotCol[start:], f.width, 0, f.width, f.unsigned, b.n)
+		loadIntsTyped(dst, b.hotColBytes()[start:], f.width, 0, f.width, f.unsigned, b.n)
 		return true
 	}
 	start, ok := b.coldFieldStart(fieldIdx)
@@ -918,10 +910,11 @@ func (b *columnarBlock) rawColumn(fieldIdx int, bc *blockCache) ([]byte, bool) {
 	}
 	need := b.n * f.width
 	if start, hot := b.hotColStart(fieldIdx); hot {
-		if start+need > len(b.hotCol) {
+		hotCol := b.hotColBytes()
+		if start+need > len(hotCol) {
 			return nil, false
 		}
-		return b.hotCol[start : start+need], true
+		return hotCol[start : start+need], true
 	}
 	start, ok := b.coldFieldStart(fieldIdx)
 	if !ok {
@@ -957,13 +950,15 @@ func (b *columnarBlock) scanInt(fieldIdx int, bc *blockCache, fn func(rec int, p
 	f := b.schema.fields[fieldIdx]
 	// A computed cell is escaped and its value is in the slot (colcomputed.go), so it is present here.
 	cb := b.computedBits(fieldIdx)
+	ev := b.escapes()
 	if start, hot := b.hotColStart(fieldIdx); hot {
+		hotCol := b.hotColBytes()
 		for k := 0; k < b.n; k++ {
-			if testBit(b.escapeAt(k), fieldIdx) && (cb == nil || !testBit(cb, k)) {
+			if testBit(ev.at(k), fieldIdx) && (cb == nil || !testBit(cb, k)) {
 				fn(k, false, 0)
 				continue
 			}
-			fn(k, true, readIntLE(b.hotCol[start+k*f.width:], f.width, f.unsigned))
+			fn(k, true, readIntLE(hotCol[start+k*f.width:], f.width, f.unsigned))
 		}
 		return nil
 	}
@@ -976,7 +971,7 @@ func (b *columnarBlock) scanInt(fieldIdx int, bc *blockCache, fn func(rec int, p
 		return err
 	}
 	for k := 0; k < b.n; k++ {
-		if testBit(b.escapeAt(k), fieldIdx) && (cb == nil || !testBit(cb, k)) {
+		if testBit(ev.at(k), fieldIdx) && (cb == nil || !testBit(cb, k)) {
 			fn(k, false, 0)
 			continue
 		}
@@ -991,11 +986,12 @@ func (b *columnarBlock) appendStrings(rec []byte, k int, strRaw []byte, bc *bloc
 	s := b.schema
 	esc := b.escapeAt(k)
 	pos := strRaw[b.strOffAt(k):b.strOffAt(k+1)]
+	owned := b.metaDict()
 	for i := range s.fields {
 		if s.fields[i].kind != akString || testBit(esc, i) {
 			continue
 		}
-		if !b.dictOwns(i) {
+		if !dictOwnsIn(owned, i) {
 			l, m := binary.Uvarint(pos)
 			if m <= 0 || m+int(l) > len(pos) {
 				return nil, errBadColBlock
@@ -1025,8 +1021,8 @@ func (b *columnarBlock) appendStrings(rec []byte, k int, strRaw []byte, bc *bloc
 
 // escapeAt returns record k's escape bitmap, from the per-record bitsets region.
 func (b *columnarBlock) escapeAt(k int) []byte {
-	base := k * b.bitsStride
-	return b.bits[base : base+b.schema.escBytes]
+	base := k * b.stride()
+	return b.bitsBytes()[base : base+b.schema.escBytes]
 }
 
 // reconstruct rebuilds record k's row form (identical to the adSchema.encode input), so
@@ -1051,21 +1047,28 @@ func (b *columnarBlock) reconstructInto(dst []byte, k int, bc *blockCache) ([]by
 		return nil, err
 	}
 	coldRaw, strRaw, tailRaw := ds.coldNum, ds.str, ds.cold
-	need := s.escBytes + s.fixedLen + (b.strOffAt(k+1) - b.strOffAt(k)) + (b.coldOffAt(k+1) - b.coldOffAt(k))
+	strLo, strHi := b.strOffAt(k), b.strOffAt(k+1)
+	coldLo, coldHi := b.coldOffAt(k), b.coldOffAt(k+1)
+	// Offsets that run backwards or past their region are a damaged block: an error, not a panic.
+	if strLo > strHi || strHi > len(strRaw) || coldLo > coldHi || coldHi > len(tailRaw) {
+		return nil, errBadColBlock
+	}
+	need := s.escBytes + s.fixedLen + (strHi - strLo) + (coldHi - coldLo)
 	if cap(dst) < need {
 		dst = make([]byte, 0, need)
 	}
 	rec := dst[:s.escBytes+s.fixedLen]
 	clear(rec)
-	base := k * b.bitsStride
-	copy(rec[:s.escBytes+s.boolBytes], b.bits[base:base+s.escBytes+s.boolBytes]) // escape then bools
+	base := k * b.stride()
+	copy(rec[:s.escBytes+s.boolBytes], b.bitsBytes()[base:base+s.escBytes+s.boolBytes]) // escape then bools
 	// The cost of a columnar hot region: one gather per field rather than one span. Identical in shape to
 	// the cold loop below, which has always done this.
+	hotCol := b.hotColBytes()
 	for _, i := range b.hotFields() {
 		w := s.fields[i].width
 		cs, _ := b.hotColStart(i)
 		st := cs + k*w
-		copy(rec[s.escBytes+s.fields[i].off:], b.hotCol[st:st+w])
+		copy(rec[s.escBytes+s.fields[i].off:], hotCol[st:st+w])
 	}
 	for _, i := range b.coldFields() {
 		w := s.fields[i].width
@@ -1074,15 +1077,15 @@ func (b *columnarBlock) reconstructInto(dst []byte, k int, bc *blockCache) ([]by
 	}
 	// The positional region omits whatever a dictionary owns, so rebuilding the canonical record form means
 	// walking the schema's string fields in order and taking each from whichever side holds it.
-	if len(b.strDictB) == 0 {
-		rec = append(rec, strRaw[b.strOffAt(k):b.strOffAt(k+1)]...)
+	if len(b.strDictBytes()) == 0 {
+		rec = append(rec, strRaw[strLo:strHi]...)
 	} else {
 		var err error
 		if rec, err = b.appendStrings(rec, k, strRaw, bc); err != nil {
 			return nil, err
 		}
 	}
-	rec = append(rec, tailRaw[b.coldOffAt(k):b.coldOffAt(k+1)]...)
+	rec = append(rec, tailRaw[coldLo:coldHi]...)
 	return rec, nil
 }
 

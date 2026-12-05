@@ -161,11 +161,11 @@ func TestAggTierTrailerIsAppended(t *testing.T) {
 	st := collections.ScanStats{SegmentsTotal: 1, SegmentsPruned: 2, SegmentsScanned: 3, RecordsVisited: 4,
 		RecordsColumnDecided: 5, RecordsReassembled: 6, RowsMatched: 7,
 		SegmentsIndexed: 8, SegmentsIndexSkipped: 9, SegmentsUnindexed: 10, IndexCandidates: 11,
-		Tier: collections.TierColumnar}
+		Tier: collections.TierColumnar, SegmentsOrderSkipped: 12}
 
 	full := putScanStats(nil, st)
-	if len(full) != 12*4 {
-		t.Fatalf("trailer is %d bytes, want %d (eleven counts plus the tier)", len(full), 12*4)
+	if len(full) != 13*4 {
+		t.Fatalf("trailer is %d bytes, want %d (eleven counts, the tier, the order-skipped count)", len(full), 13*4)
 	}
 	r := &reader{b: full}
 	if got := readScanStats(r); got != st || r.err != nil {
@@ -177,6 +177,7 @@ func TestAggTierTrailerIsAppended(t *testing.T) {
 	r = &reader{b: full}
 	want := st
 	want.Tier = collections.TierUnreported
+	want.SegmentsOrderSkipped = 0
 	if got := readScanStatsElevenCount(r); got != want {
 		t.Errorf("eleven-count read of a tiered trailer: %+v, want %+v", got, want)
 	}
@@ -189,6 +190,14 @@ func TestAggTierTrailerIsAppended(t *testing.T) {
 	}
 	if got.IndexCandidates != 11 || got.RowsMatched != 7 {
 		t.Errorf("eleven-count trailer lost counts: %+v", got)
+	}
+
+	// The order-skipped count is appended after the tier the same way: a twelve-count trailer from
+	// a server older than it reads its tier and leaves the count at zero.
+	r = &reader{b: full[:12*4]}
+	got = readScanStats(r)
+	if r.err != nil || got.Tier != collections.TierColumnar || got.SegmentsOrderSkipped != 0 {
+		t.Errorf("twelve-count trailer: %+v (%v)", got, r.err)
 	}
 
 	// And the seven-count trailer older still, which must keep reading as it always did.

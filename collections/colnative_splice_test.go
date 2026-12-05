@@ -98,8 +98,8 @@ func TestSpliceRefusesMalformedColdTail(t *testing.T) {
 			last := blk.n - 1
 			if blk.n > 0 && blk.coldOffAt(last+1) > blk.coldOffAt(last) {
 				nb := cloneColumnarBlock(blk)
-				nb.coldOffB = slices.Clone(blk.coldOffB)
-				binary.LittleEndian.PutUint32(nb.coldOffB[(last+1)*4:], uint32(blk.coldOffAt(last+1)-1))
+				nb.setBytes(&nb.coldOffS, slices.Clone(blk.coldOffBytes()))
+				binary.LittleEndian.PutUint32(nb.coldOffBytes()[(last+1)*4:], uint32(blk.coldOffAt(last+1)-1))
 				cs := *cn.seg
 				cs.blocks = slices.Clone(cn.seg.blocks)
 				cs.blocks[bi] = nb

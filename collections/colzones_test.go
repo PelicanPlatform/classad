@@ -63,7 +63,7 @@ func stripZones(c *Collection) int {
 			if cs := seg.colblk.Load(); cs != nil {
 				for _, blk := range cs.blocks {
 					if blk.zoneCount() > 0 {
-						blk.zoneB = nil
+						blk.setBytes(&blk.zoneS, nil)
 						n++
 					}
 				}
