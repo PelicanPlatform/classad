@@ -906,7 +906,11 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 		case RBinop:
 			var work int
 			var ok bool
-			regs[in.Dst], work = applyBinop(ev, p.ops[in.Imm], regs[in.A], regs[in.B])
+			l, r := regs[in.A], regs[in.B]
+			regs[in.Dst], work = applyBinop(ev, p.ops[in.Imm], l, r)
+			if p.script {
+				work = addWork(work, addWork(inputWork(l), inputWork(r)))
+			}
 			if steps, ok = chargeWork(steps, work, budget); !ok {
 				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
 			}

@@ -333,6 +333,7 @@ func (q *Query) VecEval(src ColumnSource, n int, scratch *VecScratch) (*Vec, boo
 
 func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecScratch, budget int64) (*Vec, bool) {
 	s.reset(n)
+	s.script = p.script
 	if p.hasLoopJump {
 		// A `break` or a `continue`. This executor reads control flow by REGION -- an If by the
 		// jumps that end its arms, a While by the back edge at its header -- and both of those
@@ -438,6 +439,11 @@ func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecS
 			}
 		case OpBinop:
 			right, left := s.pop(), s.top()
+			// A script charges an operator for a string operand of 64 bytes or more, per record,
+			// and this executor bills per instruction; such a batch goes to the per-record path.
+			if s.script && (hasChargedString(left, s.n) || hasChargedString(right, s.n)) {
+				return nil, false
+			}
 			if !binopVec(ev, p.ops[in.A], left, right) {
 				return nil, false
 			}
@@ -618,7 +624,10 @@ type VecScratch struct {
 	stack []*Vec
 	depth int
 	n     int
-	ev    *classad.Evaluator
+	// script is set for the evaluation of a script program, whose operators and calls are charged
+	// for their inputs (see inputWork). Set by execVec.
+	script bool
+	ev     *classad.Evaluator
 	// codeBits is OpMember's per-block bitset over a dictionary's codes (see memberCodes).
 	codeBits []uint64
 

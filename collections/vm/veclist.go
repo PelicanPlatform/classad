@@ -180,6 +180,11 @@ func listFusion(p *Program, ip int) (fn string, argc, span int, ok bool) {
 // fuses and the source can serve the column. handled=false leaves everything to the ordinary path;
 // handled with ok=false declines the whole evaluation.
 func (s *VecScratch) tryListFused(p *Program, ip int, src ColumnSource) (next int, handled, ok bool) {
+	// A script charges a list built-in for the list's length (inputWork), which the fused loops do
+	// not bill; the ordinary path declines a list attribute and the per-record path charges it.
+	if s.script {
+		return 0, false, true
+	}
 	ls, isList := src.(ListColumnSource)
 	if !isList {
 		return 0, false, true

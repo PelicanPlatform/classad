@@ -516,7 +516,10 @@ and a call is one. `sort` and `attrs` also charge n log n for n elements, and
 `strcat` in a script charges one step per eight bytes of the string it builds,
 so a loop that sorts a large list or doubles a string runs out of budget instead
 of running for minutes. `append`, `concat` and `+=` on a list charge the
-elements they produce.
+elements they produce. ClassAd's own built-ins and operators, called from a
+script, are charged for their inputs too: about one step per element of a list
+operand and one per 64 bytes of a string operand, so `sum(L)` over a long list
+or `==` on long strings costs in proportion. (Outside a script nothing changes.)
 
 **Growing a list.** `list + list` is `error`, as it is in every ClassAd
 expression, and stays so in a script. Use `append` or `concat`, or `+=` on a

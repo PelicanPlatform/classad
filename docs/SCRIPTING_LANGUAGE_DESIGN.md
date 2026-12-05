@@ -1817,6 +1817,20 @@ shared freely today. That is neither contained nor parity-safe enough to add her
 state is documented as unsuitable for large groups, and medians and percentiles go to built-in
 aggregates.
 
+**S8 — ClassAd's own built-ins and operators are charged for their inputs in a script.** S6 charged the
+script built-ins, and that left the old ones: `sum`, `member`, `join`, `split`, the string functions,
+and `==`/`=?=` over long strings or lists all do O(n) work for one step, so a loop of `sum(L)` over a
+2^19-element list ran 1000 iterations in about 2 s on a million steps -- a full budget near a hundred
+CPU-minutes. In a script, every ClassAd call and operator also charges `inputWork` of its operands:
+a list's footprint in 8-byte units, a string's length in 64-byte units. It is the stack and register
+executors' charge alike; ordinary expressions are untouched (`funcInfo.script`, `Program.script`).
+
+The vector executor stays exact by declining rather than billing: no `Vec` holds a list, and a string
+under 64 bytes is free, so a script over ordinary attribute values keeps the vector path with a batch
+charge equal to the per-record sum; a call or operator over a 64-byte-or-longer string declines the
+batch, and the fused list-column loops are not taken in a script, since they bill a list built-in
+one step.
+
 ### 11.3 Corrections — prose above that is now false
 
 1. **The header.** "Nothing implemented" is no longer true; see §11.1.

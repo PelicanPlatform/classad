@@ -84,6 +84,9 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			stack = stack[:n-1]
 			var work int
 			stack[n-2], work = applyBinop(ev, p.ops[in.A], left, right)
+			if p.script {
+				work = addWork(work, addWork(inputWork(left), inputWork(right)))
+			}
 			var ok bool
 			if steps, ok = chargeWork(steps, work, budget); !ok {
 				return classad.NewErrorValue(), stack, steps, false

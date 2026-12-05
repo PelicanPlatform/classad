@@ -137,7 +137,7 @@ func applyFunc(ev *classad.Evaluator, f funcInfo, args []classad.Value) (classad
 	if !f.script {
 		return v, 0
 	}
-	return produced(v, 0)
+	return produced(v, inputsWork(args))
 }
 
 // listElems materializes a list value's elements. ok=false for anything that is not a list.
@@ -438,4 +438,66 @@ func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) (classad.V
 		return produced(addAssign(ev, l, r))
 	}
 	return ev.ApplyBinaryOp(op, l, r), 0
+}
+
+// INPUT CHARGES FOR CLASSAD'S OWN OPERATIONS IN A SCRIPT. A ClassAd built-in or operator over a list
+// or a long string does work in proportion to it -- sum walks every element, == compares every byte
+// -- for the one step its instruction is charged, so a loop of them over a capped list ran a full
+// budget for something like a hundred CPU-minutes. In a script each such call and operator is also
+// charged for its inputs: a list operand's footprint in eight-byte units (about one step an
+// element), a string operand's length in 64-byte units.
+//
+// Strings shorter than 64 bytes are free, and no vector element is a list, so over the attribute
+// values a vector holds the charge is almost always zero; where it is not, the vector executor
+// declines the batch to the per-record path rather than bill a per-element amount it has no place
+// for. An ordinary expression is never charged this way: it answers what classad.Eval answers.
+
+// stringChargeBytes is how many bytes of a string operand cost one step.
+const stringChargeBytes = 64
+
+// inputWork is the input charge for one operand.
+func inputWork(v classad.Value) int {
+	switch {
+	case v.IsString():
+		if s, err := v.StringValue(); err == nil {
+			return len(s) / stringChargeBytes
+		}
+	case v.IsList():
+		return int(min(v.Footprint()/8, int64(math.MaxInt32)))
+	}
+	return 0
+}
+
+// inputsWork is the input charge for a call's or an operator's operands, saturating.
+func inputsWork(args []classad.Value) int {
+	w := 0
+	for _, a := range args {
+		w = addWork(w, inputWork(a))
+	}
+	return w
+}
+
+// addWork adds two charges, saturating at workOverCap.
+func addWork(a, b int) int {
+	if a > workOverCap-b {
+		return workOverCap
+	}
+	return a + b
+}
+
+// hasChargedString reports whether any of the first n elements of v is a string that inputWork
+// charges for.
+func hasChargedString(v *Vec, n int) bool {
+	if v.Mask || (rawSupported && v.Raw != nil) {
+		return false
+	}
+	if v.Const {
+		n = min(n, 1)
+	}
+	for i := 0; i < n; i++ {
+		if st, _, str := v.Cell(i); st == VsString && len(str) >= stringChargeBytes {
+			return true
+		}
+	}
+	return false
 }
