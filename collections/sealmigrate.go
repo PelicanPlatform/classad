@@ -33,8 +33,12 @@ import (
 //   - CRASH-SAFE, because each segment is replaced whole: the reseal writes a new file and the swap
 //     installs it under the shard lock, so an interrupted run leaves every segment either fully migrated
 //     or untouched. A partly-written replacement is never installed.
-//   - RESUMABLE follows from the first two. The marker below is only an optimization -- deleting it
-//     costs a scan, not correctness.
+//   - RESUMABLE follows from the first two, with one record: the dictionary rotation below. A pass
+//     that does not finish leaves sealed-attrs.progress naming the policy and the dictionaries it is
+//     retiring, and the next pass for that policy keeps them instead of rotating again -- a second
+//     rotation would make every segment the first pass rewrote a candidate once more. The marker
+//     below is only an optimization -- deleting it costs a scan, not correctness; deleting the
+//     record costs a rotation and the rewrite of every segment on the dictionary it replaces.
 //
 // A trained compression dictionary is part of what has to be migrated. Its content is literally a
 // concatenation of sampled records, so one trained while values were in the clear holds those values,
@@ -69,21 +73,56 @@ var sealMigrateHook func(stage string)
 // resealed under a dictionary that could hold plaintext.
 const sealMigrationVersion = 2
 
+// MigrateSealedOptions configures one MigrateSealedAttrsWith pass. The zero value is usable.
+type MigrateSealedOptions struct {
+	// Workers bounds the concurrent segment rewrites; <= 0 takes a default derived from GOMAXPROCS.
+	// Rewriting is decompress + re-encode + compress per record, so it is CPU-bound and worth
+	// parallelizing on a store with many segments -- but each rewrite also holds a whole new segment
+	// in memory, which is why it is bounded rather than one goroutine per segment.
+	Workers int
+	// ReportProgress reports the pass through OpenProgressHook as phase OpenSealMigrate, with the
+	// collection's directory as Dir. For a caller that runs the pass as part of opening the store,
+	// where it can be most of the open and would otherwise be its one silent stretch.
+	ReportProgress bool
+}
+
+// MigrateSealedResult reports one MigrateSealedAttrsWith pass.
+type MigrateSealedResult struct {
+	// Rewritten is how many segments the pass rewrote; Examined, how many it looked at in all.
+	Rewritten int
+	Examined  int
+	// Complete reports that the store holds nothing the current policy seals in the clear and the
+	// marker says so, so later passes cost a file read until the policy widens. When it is false the
+	// next pass resumes: a shard skipped for a live delta, a segment that would not rewrite, a stop
+	// or a policy widened mid-pass leave work behind, and only that work is redone.
+	Complete bool
+	// Resumed reports that the pass continued one an earlier pass left incomplete under the same
+	// policy, keeping the dictionary that pass rotated to rather than rotating again.
+	Resumed bool
+}
+
 // MigrateSealedAttrs rewrites every sealed segment that still holds a value this collection would seal,
 // so a store written before sealing was turned on stops carrying private attributes in the clear.
-// Returns the number of segments rewritten.
-//
-// Safe to call on a store that needs nothing: the scan finds no candidate and it returns 0. Safe to call
-// twice, and safe to interrupt (see the file comment). A collection with no sealer, or no persistence,
-// has nothing to migrate.
-//
-// workers bounds the concurrent rewrites; <= 0 takes a default derived from GOMAXPROCS. Rewriting is
-// decompress + re-encode + compress per record, so it is CPU-bound and worth parallelizing on a store
-// with many segments -- but each rewrite also holds a whole new segment in memory, which is why it is
-// bounded rather than one goroutine per segment.
+// Returns the number of segments rewritten. See MigrateSealedAttrsWith.
 func (c *Collection) MigrateSealedAttrs(workers int) int {
+	return c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: workers}).Rewritten
+}
+
+// MigrateSealedAttrsWith is MigrateSealedAttrs with its options and a full report.
+//
+// Safe to call on a store that needs nothing: the scan finds no candidate and it rewrites nothing.
+// Safe to call twice, and safe to interrupt (see the file comment). A collection with no sealer, or no
+// persistence, has nothing to migrate.
+//
+// An incomplete pass is resumed rather than repeated. The pass records, before its first rewrite, the
+// policy it is for and the lowest dictionary id it did not create (sealed-attrs.progress, the record
+// an archive's migration keeps). Without it, every pass that did not finish -- one shard holding a
+// live delta that will not collapse is enough -- was followed by one that rotated the dictionary
+// again, which made every segment the previous pass had just rewritten a candidate once more: each
+// start rewrote the whole store and still could not finish.
+func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSealedResult {
 	if c.sealer == nil || c.dir == "" {
-		return 0 // nothing to seal with, or nothing durable to rewrite
+		return MigrateSealedResult{Complete: true} // nothing to seal with, or nothing durable to rewrite
 	}
 	// The policy this pass establishes, read once: the explicit set can be widened while the pass
 	// runs (SetEncryptedAttrs), and records copied before the widen are not sealed under it. So the
@@ -93,11 +132,12 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 	stamp := c.sealMigrationStamp()
 	if c.sealMarkerCertifies(stamp) {
 		c.sealCleanGen.Store(int64(gen))
-		return 0
+		return MigrateSealedResult{Complete: true}
 	}
 	c.maintMu.Lock()
 	defer c.maintMu.Unlock()
 
+	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 		if workers > 4 {
@@ -113,15 +153,24 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 	if sealMigrateHook != nil {
 		sealMigrateHook("collapsed")
 	}
-	codec, retiredBelow, rotated := c.rotateDictForSeal()
+	codec, retiredBelow, retiring, resumed := c.sealMigrationDict(stamp)
+	res := MigrateSealedResult{Resumed: resumed}
 	// complete stays true only if every candidate was rewritten and installed. Anything less leaves
-	// plaintext behind, and the marker must not say otherwise: the pass is one-shot per store.
+	// plaintext behind, and the marker must not say otherwise.
 	complete := true
-	migrated := 0
+
+	// Every shard's segments first, then one pool over all of them. Rewriting shard by shard capped
+	// the parallelism at one shard's segment count and waited on each shard's slowest rewrite.
+	type sealJob struct {
+		sh      *shard
+		src     *segment
+		carries bool
+	}
+	var jobs []sealJob
 	for _, sh := range c.shards {
 		if c.maintStopping() {
-			// Between shards nothing is mid-rewrite: each shard's segments are swapped whole or
-			// not at all. What is left is the next pass's, and the marker stays unwritten.
+			// Nothing is mid-rewrite yet. What is left is the next pass's, and the marker stays
+			// unwritten.
 			complete = false
 			break
 		}
@@ -146,16 +195,13 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 		// plaintext still in it, which is the failure this pass exists to prevent. writeRecord
 		// allocates a fresh segment when act is nil, so the next write is unaffected.
 		sh.act = nil
-		var srcs []*segment
-		// A segment whose trailer carries a copy of a dictionary the pass is replacing is rewritten
-		// too: the copy is that dictionary's bytes, and deleting dicts/ alone would leave them there.
-		carries := map[*segment]bool{}
+		var mine []sealJob
 		for _, s := range sh.segs {
 			if s != nil && s.used > 0 {
-				srcs = append(srcs, s)
-				if rotated && segCarriesDictBelow(s, retiredBelow) {
-					carries[s] = true
-				}
+				// A segment whose trailer carries a copy of a dictionary the pass is replacing is
+				// rewritten too: the copy is that dictionary's bytes, and deleting dicts/ alone would
+				// leave them there.
+				mine = append(mine, sealJob{sh: sh, src: s, carries: retiring && segCarriesDictBelow(s, retiredBelow)})
 			}
 		}
 		horizonNeed := sh.commitSeq
@@ -167,67 +213,51 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 			complete = false
 			continue
 		}
+		jobs = append(jobs, mine...)
+	}
 
-		// Scan and rewrite off the shard lock; only the swap takes it.
-		type result struct {
-			src, dst *segment
-		}
-		var (
-			wg      sync.WaitGroup
-			sem     = make(chan struct{}, workers)
-			mu      sync.Mutex
-			results []result
-		)
-		for _, src := range srcs {
-			src := src
-			wg.Add(1)
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				if !c.onRetiredDict(src, rotated) && !carries[src] && !c.segmentHasUnsealedValue(src, src.used) {
-					return
-				}
-				dst := c.resealOneSegment(sh, src, codec)
+	// Scan and rewrite off the shard locks; only each swap takes its shard's. A segment is swapped as
+	// soon as its rewrite is done, so a crash or a stop part way through keeps every finished one.
+	prog := newSealMigrateProgress(opts.ReportProgress, c.dir, len(jobs))
+	var (
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, workers)
+		mu  sync.Mutex // guards res and complete
+	)
+	for _, j := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer prog.step()
+			if c.maintStopping() {
 				mu.Lock()
-				if dst != nil {
-					results = append(results, result{src: src, dst: dst})
-				} else {
-					complete = false
-				}
+				complete = false
 				mu.Unlock()
-			}()
-		}
-		wg.Wait()
-		if sealMigrateHook != nil {
-			sealMigrateHook("resealed")
-		}
-
-		var toReap []*segment
-		for _, r := range results {
-			sh.mu.Lock()
-			// Swap only if the source still occupies its slot and has not become the write target again
-			// -- the same defence the dict transcode takes against a concurrent reseal or rotate.
-			if int(r.src.id) < len(sh.segs) && sh.segs[r.src.id] == r.src && sh.act != r.src {
-				carrySupersedes(r.src, r.dst)
-				sh.segs[r.src.id] = r.dst
-				sh.segsChanged()
-				migrated++
-				if r.src.retire() {
-					toReap = append(toReap, r.src)
-				}
-			} else {
-				r.dst.retire()
-				r.dst.reapAndHook() //nolint:errcheck // slot moved under us: drop the fresh file rather than leak it
+				return
+			}
+			rewrite := c.onRetiredDict(j.src, retiring, retiredBelow) || j.carries ||
+				c.segmentHasUnsealedValue(j.src, j.src.used)
+			ok := true
+			if rewrite {
+				dst := c.resealOneSegment(j.sh, j.src, codec)
+				ok = dst != nil && c.swapResealed(j.sh, j.src, dst)
+			}
+			mu.Lock()
+			res.Examined++
+			if rewrite && ok {
+				res.Rewritten++
+			}
+			if !ok {
 				complete = false
 			}
-			sh.mu.Unlock()
-		}
-		for _, seg := range toReap {
-			seg.reapAndHook() //nolint:errcheck // munmap + unlink the superseded file, off-lock
-		}
+			mu.Unlock()
+		}()
 	}
-	if migrated > 0 {
+	wg.Wait()
+
+	if res.Rewritten > 0 {
 		// EVERY STRUCTURE THAT NAMES A (segment, offset) IS NOW STALE. A reseal re-encodes each record
 		// and sizes the new segment exactly, so the same key sits at a different offset -- and the old
 		// offset may be past the end of the new, smaller file.
@@ -246,19 +276,126 @@ func (c *Collection) MigrateSealedAttrs(workers int) int {
 		// this pass simply did not, which is the whole defect.
 		c.reindexAfterCompaction()
 	}
-	if migrated > 0 || rotated {
+	if res.Rewritten > 0 || retiring {
 		c.pruneDicts()
 	}
-	if rotated && complete {
+	if complete && retiring {
 		// Only once nothing references them: an incomplete pass leaves segments on an older
-		// dictionary, and those still need it to be read. The next pass deletes it.
+		// dictionary, and those still need it to be read. The pass that completes deletes it.
 		c.deleteDictsBelow(retiredBelow)
 	}
-	if complete {
-		c.markSealMigrationDone(stamp)
+	if complete && c.markSealMigrationDone(stamp) {
 		c.sealCleanGen.Store(int64(gen))
+		// The marker now certifies what the progress file was for.
+		_ = os.Remove(c.sealProgressPath()) //nolint:errcheck // a stale one names a policy the marker covers
+		res.Complete = true
 	}
-	return migrated
+	return res
+}
+
+// sealMigrationDict returns the codec a pass reseals under and the dictionaries it retires: every
+// trained dictionary with an id below retiredBelow, when retiring. A pass resuming one for the same
+// policy keeps that pass's record; any other starts a migration, rotating the write codec to a
+// dictionary trained from sealed samples (rotateDictForSeal), and records it before the first rewrite.
+//
+// A dictionary registered after the record was made is not retired on resume: the rotation trained it
+// from sealed samples, and a retrain since resealed its samples under a policy at least as wide (a
+// narrowing rewrites the record's policy, see narrowSealProgressLocked).
+func (c *Collection) sealMigrationDict(stamp string) (codec Codec, retiredBelow uint32, retiring, resumed bool) {
+	c.sealMarkerMu.Lock()
+	prog := c.loadSealProgress()
+	if prog != nil && prog.Stamp != stamp && sealStampCovers(prog.Stamp, stamp) {
+		// Narrowed since the record was made: what it established under the wider set holds here.
+		prog.Stamp = stamp
+		c.saveSealProgress(prog)
+	}
+	c.sealMarkerMu.Unlock()
+	if prog != nil && prog.Stamp == stamp {
+		codec = c.currentCodec()
+		if id, ok := c.dicts.idFor(codec); prog.RetiredBelow > 0 && ok && id != 0 && id < prog.RetiredBelow {
+			// Writing under a dictionary the migration retires: move off it, keeping the record's
+			// bound, since every dictionary at or above it is clean.
+			codec, _, _ = c.rotateDictForSeal()
+		}
+		return codec, prog.RetiredBelow, prog.RetiredBelow > 0, true
+	}
+	codec, retiredBelow, retiring = c.rotateDictForSeal()
+	// Recorded under the policy in force now, if a narrowing landed since stamp was read: a record
+	// naming a wider set than records were written under would vouch for them after a widen back.
+	c.sealMarkerMu.Lock()
+	rec := stamp
+	if cur := c.sealMigrationStamp(); cur != stamp && sealStampCovers(stamp, cur) {
+		rec = cur
+	}
+	c.saveSealProgress(&sealProgress{Version: sealProgressVersion, Stamp: rec, RetiredBelow: retiredBelow})
+	c.sealMarkerMu.Unlock()
+	return codec, retiredBelow, retiring, false
+}
+
+// narrowSealProgressLocked rewrites a migration's progress record to the policy want when the record's
+// policy covers it, as narrowSealMarkerLocked does for the marker. A record left naming the wider set
+// would be resumed after a widen back to it, trusting dictionaries trained while the set was narrower.
+// The caller holds sealMarkerMu.
+func (c *Collection) narrowSealProgressLocked(want string) {
+	if c.dir == "" {
+		return
+	}
+	prog := c.loadSealProgress()
+	if prog != nil && prog.Stamp != want && sealStampCovers(prog.Stamp, want) {
+		prog.Stamp = want
+		c.saveSealProgress(prog)
+	}
+}
+
+// swapResealed installs dst, the rewrite of src, in src's slot. It reports false, and drops dst, when
+// the slot no longer holds src or src has become the write target again -- the same defence the dict
+// transcode takes against a concurrent reseal or rotate.
+func (c *Collection) swapResealed(sh *shard, src, dst *segment) bool {
+	if sealMigrateHook != nil {
+		sealMigrateHook("resealed")
+	}
+	sh.mu.Lock()
+	if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
+		carrySupersedes(src, dst)
+		sh.segs[src.id] = dst
+		sh.segsChanged()
+		reap := src.retire()
+		sh.mu.Unlock()
+		if reap {
+			src.reapAndHook() //nolint:errcheck // munmap + unlink the superseded file, off-lock
+		}
+		return true
+	}
+	sh.mu.Unlock()
+	dst.retire()
+	dst.reapAndHook() //nolint:errcheck // slot moved under us: drop the fresh file rather than leak it
+	return false
+}
+
+// sealMigrateProgress reports a pass's progress through OpenProgressHook from its concurrent workers.
+// A nil one reports nothing.
+type sealMigrateProgress struct {
+	mu   sync.Mutex
+	r    *openProgressReporter
+	done int
+}
+
+func newSealMigrateProgress(report bool, dir string, total int) *sealMigrateProgress {
+	if !report || OpenProgressHook == nil || total == 0 {
+		return nil
+	}
+	return &sealMigrateProgress{r: newOpenProgress(dir, OpenSealMigrate, total)}
+}
+
+// step counts one segment examined, rewritten or not.
+func (p *sealMigrateProgress) step() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.done++
+	p.r.step(p.done)
+	p.mu.Unlock()
 }
 
 // carrySupersedes marks superseded in dst every record that is superseded in src.
@@ -374,13 +511,14 @@ func (c *Collection) trainedDictInUse() bool {
 	return false
 }
 
-// onRetiredDict reports whether seg is compressed under a trained dictionary the pass is replacing.
-func (c *Collection) onRetiredDict(seg *segment, rotated bool) bool {
-	if !rotated || seg.codec == c.currentCodec() {
+// onRetiredDict reports whether seg is compressed under a trained dictionary the pass is retiring: one
+// with an id below retiredBelow.
+func (c *Collection) onRetiredDict(seg *segment, retiring bool, retiredBelow uint32) bool {
+	if !retiring {
 		return false
 	}
 	id, ok := c.dicts.idFor(seg.codec)
-	return ok && id != 0
+	return ok && id != 0 && id < retiredBelow
 }
 
 // sealedSamples returns up to n recent records in inline wire form with every value this collection
@@ -629,13 +767,10 @@ func (c *Collection) sealMarkerCertifies(stamp string) bool {
 
 // narrowSealMarkerLocked rewrites the marker to the stamp of next when the marker certifies a set that
 // covers next, before next is installed. Without it a narrowing followed by a widen back would find
-// the old wider marker and skip the records written in between. The caller holds sealMarkerMu.
+// the old wider marker and skip the records written in between. A migration's progress record is
+// narrowed the same way (narrowSealProgressLocked). The caller holds sealMarkerMu.
 func (c *Collection) narrowSealMarkerLocked(next map[string]struct{}) {
 	if c.dir == "" {
-		return
-	}
-	got, err := os.ReadFile(c.sealMigrationPath())
-	if err != nil {
 		return
 	}
 	names := make([]string, 0, len(next))
@@ -644,6 +779,11 @@ func (c *Collection) narrowSealMarkerLocked(next map[string]struct{}) {
 	}
 	sort.Strings(names)
 	want := sealStampFor(names)
+	c.narrowSealProgressLocked(want) // a migration under way has no marker yet, only its record
+	got, err := os.ReadFile(c.sealMigrationPath())
+	if err != nil {
+		return
+	}
 	if string(got) != want && sealStampCovers(string(got), want) {
 		c.writeSealMarkerLocked(want)
 	}

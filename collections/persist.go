@@ -733,6 +733,13 @@ func Open(opts Options) (*Collection, error) {
 	if err := c.persistOpenHorizons(); err != nil {
 		return nil, errors.Join(err, c.releaseLoadedSegments())
 	}
+	// Records written from here on are sealed under the policy this open was given; a migration's
+	// progress record naming a wider one is narrowed to it, as the marker is below.
+	if c.SealsValues() {
+		c.sealMarkerMu.Lock()
+		c.narrowSealProgressLocked(c.sealMigrationStamp())
+		c.sealMarkerMu.Unlock()
+	}
 	// A store that opens with no records holds no value in the clear that its policy names, so nothing
 	// columnarized from here on can derive from one until the policy is widened (see computedTrusted).
 	if c.storeHoldsNoRecords() {
