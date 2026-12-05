@@ -59,6 +59,10 @@ type ScanStats struct {
 	SegmentsTotal   int // segments in the snapshot
 	SegmentsPruned  int // dropped by zone maps before any record was read
 	SegmentsScanned int // segments actually walked
+	// SegmentsOrderSkipped counts the segments an ordered top-K walk never reached: its zone bound on
+	// the order attribute could not beat the k-th value already in hand. They are in SegmentsTotal
+	// and in neither of the two counts above, so Total = Pruned + Scanned + OrderSkipped.
+	SegmentsOrderSkipped int
 
 	RecordsVisited       int // records the scan iterated
 	RecordsColumnDecided int // WHERE answered without reassembling the record to test it
@@ -182,6 +186,14 @@ func (s *ScanStats) segments(total, pruned int) {
 	}
 }
 
+// orderSkipped records n segments an ordered top-K walk left unread (see SegmentsOrderSkipped).
+func (s *ScanStats) orderSkipped(n int) {
+	if s != nil {
+		s.SegmentsTotal += n
+		s.SegmentsOrderSkipped += n
+	}
+}
+
 // mergeWorker folds a parallel worker's private counts into s.
 //
 // Only the per-RECORD counters. The segment verdicts (total, pruned, and the index ones) are
@@ -221,4 +233,5 @@ func (s *ScanStats) Add(o ScanStats) {
 	s.SegmentsIndexSkipped += o.SegmentsIndexSkipped
 	s.SegmentsUnindexed += o.SegmentsUnindexed
 	s.IndexCandidates += o.IndexCandidates
+	s.SegmentsOrderSkipped += o.SegmentsOrderSkipped
 }

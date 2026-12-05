@@ -849,6 +849,24 @@ func (a *Archive) TopKOrderThreshold(q *vm.Query, orderAttr string, desc bool, k
 	return a.c.TopKOrderThreshold(q, orderAttr, desc, k, stats)
 }
 
+// TopKOrderCutoff is TopKOrderThreshold walking the segments in zone order and stopping early (see
+// Collection.TopKOrderCutoff).
+func (a *Archive) TopKOrderCutoff(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats) (float64, int, bool) {
+	return a.c.TopKOrderCutoff(q, orderAttr, desc, k, stats)
+}
+
+// TopKOrderCutoffRedacted is TopKOrderCutoff read with no key.
+func (a *Archive) TopKOrderCutoffRedacted(q *vm.Query, orderAttr string, desc bool, k int, stats *ScanStats) (float64, int, bool) {
+	return a.c.TopKOrderCutoffRedacted(q, orderAttr, desc, k, stats)
+}
+
+// QueryProjectZoneOrdered is QueryProjectStats visiting the segments in zone order of orderAttr; see
+// Collection.QueryProjectZoneOrdered. redact reads with no key, as QueryProjectStatsRedacted does.
+func (a *Archive) QueryProjectZoneOrdered(q *vm.Query, attrs []string, orderAttr string, desc, redact bool, stats *ScanStats,
+	visit func(ZoneBound) bool, emit func(ScanPos, []classad.Value) bool) bool {
+	return a.c.QueryProjectZoneOrdered(q, attrs, orderAttr, desc, redact, stats, visit, emit)
+}
+
 // SidecarSizes reports the archive's sealed-segment sidecar index bytes (mmap-backed,
 // evictable page cache), broken out by structure. An operator diagnostic.
 func (a *Archive) SidecarSizes() SidecarSizes { return a.c.SidecarSizes() }
