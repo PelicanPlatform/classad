@@ -126,6 +126,9 @@ func (c *Collection) sealMigratePass(opts SealMigrateOptions) SealMigrateResult 
 		prog.Stamp = stamp
 		c.saveSealProgress(prog)
 	}
+	if prog != nil && prog.Stamp == stamp {
+		c.dicts.reserveFrom(prog.RetiredBelow) // ids below the bound are retired: never reissue one
+	}
 	if prog == nil || prog.Stamp != stamp {
 		// A new migration, or the policy changed under the last one: what it verified was verified
 		// against another set. Every dictionary trained so far is suspect, so the write codec moves

@@ -33,6 +33,13 @@ const (
 	// sidecars all adopted, which is to say it is not a phase an operator can be left
 	// guessing about.
 	OpenRebuildDir OpenPhase = "rebuild_dir"
+	// OpenSealMigrate is the seal migration a store that still holds private attributes in the
+	// clear runs when it is opened (MigrateSealedAttrsWith with ReportProgress): each segment is
+	// read and, if it holds such a value or is on a dictionary the migration retires, rewritten.
+	// Done and Total count segments examined over the whole collection, and Dir is the
+	// collection's directory rather than a shard's. It runs after the other phases, and only on
+	// an open that has something to migrate.
+	OpenSealMigrate OpenPhase = "seal_migrate"
 )
 
 // OpenProgress is one progress report from a persistent Open.
@@ -54,7 +61,7 @@ type OpenProgress struct {
 // nothing a count every few seconds does not. A few seconds is short enough that a phase that
 // has genuinely stopped is distinguishable from one that is merely slow -- the actual question
 // -- and long enough that the callback cost is irrelevant next to an mmap.
-const openProgressInterval = 5 * time.Second
+var openProgressInterval = 5 * time.Second // a var so a test can report every step
 
 // OpenProgressHook, when non-nil, is called during each persistent Collection Open with the
 // progress of the phase in flight, at most once per openProgressInterval per phase. Set it
