@@ -317,7 +317,7 @@ func (c *Client) QueryStats(ctx context.Context, table string) (*QueryStatsRepor
 }
 
 // ResetQueryStats clears the aggregate and restarts the observation window, returning
-// the report as it stood before the reset. DAEMON-authorized.
+// the report as it stood before the reset. Requires ADMINISTRATOR or DAEMON authorization.
 func (c *Client) ResetQueryStats(ctx context.Context, table string) (*QueryStatsReport, error) {
 	return c.queryStats(ctx, table, true)
 }

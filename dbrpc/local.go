@@ -20,10 +20,11 @@ import (
 // trip: a read encodes its columns into a frame, copies them through the pipe, and decodes them
 // back into the columns it started as, which measured at about a third of the read.
 //
-// What a read is actually authorized by is one bit. ServeOptions.ReadOnly and .Privileged gate
-// writes and admin ops; a read is governed by IncludePrivate alone, decided once when the session
-// is opened. The two places it is consulted -- forcing redaction, and refusing a constraint that
-// reads a private attribute -- are called from here, not reimplemented.
+// What a read is actually authorized by is one bit. ServeOptions.ReadOnly, .Privileged and
+// .Administrator gate writes and admin ops; a read is governed by IncludePrivate alone, decided
+// once when the session is opened. The two places it is consulted -- forcing redaction, and
+// refusing a constraint that reads a private attribute -- are called from here, not
+// reimplemented.
 //
 // What the connection loop does BESIDES authorization is the part worth being careful about, and
 // is kept: the shutdown barrier, so Close cannot race a read that is touching the catalog; panic

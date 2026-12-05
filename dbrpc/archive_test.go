@@ -137,14 +137,14 @@ func TestArchiveAdminOverRPC(t *testing.T) {
 		t.Error("encrypt.set accepted an indexed attribute")
 	}
 
-	// Admin is DAEMON-gated: a non-privileged connection is refused.
+	// Admin is gated at ADMINISTRATOR or DAEMON: a WRITE-level connection is refused.
 	rc, rcleanup := catServerPair(t, ServeOptions{})
 	defer rcleanup()
 	// rc has its own catalog, so this may or may not have to create the table; either way the
 	// next call is what the test is about.
 	_ = rc.CreateArchiveTable(ctx, "history", db.ArchiveConfig{}) //nolint:errcheck // see above
 	if _, err := rc.AdminTable(ctx, "history", "codec.retrain"); err == nil {
-		t.Error("archive admin should require DAEMON authorization")
+		t.Error("archive admin should require ADMINISTRATOR or DAEMON authorization")
 	}
 }
 

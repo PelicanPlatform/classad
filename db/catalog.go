@@ -448,8 +448,8 @@ func (cat *Catalog) CreateTableInMemory(name string) (*DB, error) {
 //
 // It is a no-op when the catalog itself is in-memory or the table is already RAM-only. Like
 // Rewrite, it takes a consistent snapshot but does not globally quiesce writers, so a write
-// that races the swap can be lost -- run it during low write activity. DAEMON-level: it
-// changes a table's durability, so callers gate it above ordinary WRITE.
+// that races the swap can be lost -- run it during low write activity. ADMINISTRATOR- or
+// DAEMON-level: it changes a table's durability, so callers gate it above ordinary WRITE.
 func (cat *Catalog) ConvertTableToMemory(name string) error {
 	cat.mu.Lock()
 	defer cat.mu.Unlock()

@@ -169,8 +169,8 @@ func (db *DB) snapshotTo(bw *bufio.Writer) ([]byte, error) {
 }
 
 // Truncate removes every ad from the DB, atomically against all writers (it takes the
-// DB-wide lock exclusively). A DAEMON-level operation -- the first half of a restore, or
-// a deliberate wipe.
+// DB-wide lock exclusively). An ADMINISTRATOR- or DAEMON-level operation -- the first half
+// of a restore, or a deliberate wipe.
 func (db *DB) Truncate() {
 	defer db.lockSnapExclusive()()
 	db.c.Truncate()
