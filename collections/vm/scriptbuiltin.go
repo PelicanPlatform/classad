@@ -43,9 +43,11 @@ type scriptBuiltin struct {
 
 // scriptBuiltins is the table, by folded name.
 var scriptBuiltins = map[string]*scriptBuiltin{
-	"attrs": {name: "attrs", min: 1, max: 1, fn: builtinAttrs},
-	"sort":  {name: "sort", min: 1, max: 1, fn: builtinSort},
-	"sqrt":  {name: "sqrt", min: 1, max: 1, fn: builtinSqrt},
+	"append": {name: "append", min: 2, max: 2, fn: builtinAppend},
+	"attrs":  {name: "attrs", min: 1, max: 1, fn: builtinAttrs},
+	"concat": {name: "concat", min: 2, max: 2, fn: builtinConcat},
+	"sort":   {name: "sort", min: 1, max: 1, fn: builtinSort},
+	"sqrt":   {name: "sqrt", min: 1, max: 1, fn: builtinSqrt},
 }
 
 // lookupScriptBuiltin returns the script built-in a call names, or nil when the name is not one or
@@ -259,4 +261,81 @@ func cmpIntReal(i int64, r float64) int {
 		return cmp.Compare(i, ti)
 	}
 	return cmp.Compare(t, r)
+}
+
+// LIST GROWTH. ClassAd has no way to make a list longer: `list + list` is ERROR in the reference
+// engine, and `+` keeps that meaning everywhere, a script included. A script accumulating values --
+// an aggregate's state, above all -- grows a list with these two functions, or with `+=` on a
+// list-valued local, which concatenates (see addAssign).
+//
+// Both build a new, eager list and leave their arguments alone: a list value is shared freely, so
+// growing one in place would change it for every holder.
+
+// builtinAppend is append(list, v): list with v added as its last element. v may be any value,
+// UNDEFINED and ERROR included, exactly as an element of a list literal may: append({a, b}, v) is
+// {a, b, v}. A list argument that is UNDEFINED is UNDEFINED; one that is ERROR or not a list is
+// ERROR.
+func builtinAppend(_ *classad.Evaluator, args []classad.Value) classad.Value {
+	l, v := args[0], args[1]
+	if l.IsUndefined() {
+		return classad.NewUndefinedValue()
+	}
+	els, ok := listElems(l)
+	if !ok {
+		return classad.NewErrorValue()
+	}
+	out := make([]classad.Value, len(els), len(els)+1)
+	copy(out, els)
+	return classad.NewListValue(append(out, v))
+}
+
+// builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
+// then UNDEFINED if either is UNDEFINED, then ERROR unless both are lists.
+func builtinConcat(_ *classad.Evaluator, args []classad.Value) classad.Value {
+	return concatValues(args[0], args[1])
+}
+
+func concatValues(a, b classad.Value) classad.Value {
+	switch {
+	case a.IsError() || b.IsError():
+		return classad.NewErrorValue()
+	case a.IsUndefined() || b.IsUndefined():
+		return classad.NewUndefinedValue()
+	}
+	as, okA := listElems(a)
+	bs, okB := listElems(b)
+	if !okA || !okB {
+		return classad.NewErrorValue()
+	}
+	out := make([]classad.Value, 0, len(as)+len(bs))
+	return classad.NewListValue(append(append(out, as...), bs...))
+}
+
+// opAddAssign is the operator `x += e` compiles to: `+`, except that a list on the left
+// concatenates. It is an operator string rather than an opcode because it is a binary operator in
+// every respect the compiler and the executors care about -- two operands, one value, one charged
+// step -- and differs from `+` only in the value it computes for one pair of operand types.
+const opAddAssign = "+="
+
+// addAssign is the value of `x += e`, given x and e.
+//
+// THE ONE EXCEPTION TO `x += e` BEING `x = x + e`: when x is a list, the value is concat(x, e).
+// For every other left operand it is `+`, unchanged. And because concat answers as `+` does for
+// every right operand that is not a list -- UNDEFINED for UNDEFINED, ERROR for ERROR or a scalar --
+// the two differ for exactly one pair of operand types: a list added to a list, which `+` calls
+// ERROR and this concatenates. The type of x is known only per record, so the decision is made here,
+// on the value, and not by the compiler.
+func addAssign(ev *classad.Evaluator, x, e classad.Value) classad.Value {
+	if x.IsList() {
+		return concatValues(x, e)
+	}
+	return ev.ApplyBinaryOp("+", x, e)
+}
+
+// applyBinop applies a compiled binary operator: the reference's, or addAssign for `+=`.
+func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) classad.Value {
+	if op == opAddAssign {
+		return addAssign(ev, l, r)
+	}
+	return ev.ApplyBinaryOp(op, l, r)
 }
