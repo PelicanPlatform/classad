@@ -577,6 +577,11 @@ func readColBlock(c *cursor, s *adSchema, layout *colLayout, codec Codec, v uint
 	b.setBytes(&b.coldCompS, c.bytes())
 	b.setBytes(&b.strOffS, c.u32SliceBytes())
 	b.setBytes(&b.coldOffS, c.u32SliceBytes())
+	// The per-record offsets are cumulative. Ones that run backwards make a record's length negative,
+	// which every reader would have to guard against; such a block is malformed.
+	if !u32sAscending(b.strOffBytes()) || !u32sAscending(b.coldOffBytes()) {
+		return nil
+	}
 	// The zone, exception and dictionary tables alias the cursor's buffer like the streams above: they
 	// are validated here, not decoded (see colblockmeta.go).
 	nf := len(s.fields)
@@ -902,6 +907,16 @@ func remnantSetOf(names []string, internName func(string) uint32) *remnantSet {
 		r.ids[internName(nm)] = struct{}{}
 	}
 	return r
+}
+
+// u32sAscending reports whether packed little-endian u32s never decrease.
+func u32sAscending(p []byte) bool {
+	for i := 4; i+4 <= len(p); i += 4 {
+		if binary.LittleEndian.Uint32(p[i:]) < binary.LittleEndian.Uint32(p[i-4:]) {
+			return false
+		}
+	}
+	return true
 }
 
 // packU32s encodes a uint32 slice as packed little-endian bytes -- the form colSegment.offsB and a

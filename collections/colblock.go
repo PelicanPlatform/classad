@@ -1047,7 +1047,13 @@ func (b *columnarBlock) reconstructInto(dst []byte, k int, bc *blockCache) ([]by
 		return nil, err
 	}
 	coldRaw, strRaw, tailRaw := ds.coldNum, ds.str, ds.cold
-	need := s.escBytes + s.fixedLen + (b.strOffAt(k+1) - b.strOffAt(k)) + (b.coldOffAt(k+1) - b.coldOffAt(k))
+	strLo, strHi := b.strOffAt(k), b.strOffAt(k+1)
+	coldLo, coldHi := b.coldOffAt(k), b.coldOffAt(k+1)
+	// Offsets that run backwards or past their region are a damaged block: an error, not a panic.
+	if strLo > strHi || strHi > len(strRaw) || coldLo > coldHi || coldHi > len(tailRaw) {
+		return nil, errBadColBlock
+	}
+	need := s.escBytes + s.fixedLen + (strHi - strLo) + (coldHi - coldLo)
 	if cap(dst) < need {
 		dst = make([]byte, 0, need)
 	}
@@ -1072,14 +1078,14 @@ func (b *columnarBlock) reconstructInto(dst []byte, k int, bc *blockCache) ([]by
 	// The positional region omits whatever a dictionary owns, so rebuilding the canonical record form means
 	// walking the schema's string fields in order and taking each from whichever side holds it.
 	if len(b.strDictBytes()) == 0 {
-		rec = append(rec, strRaw[b.strOffAt(k):b.strOffAt(k+1)]...)
+		rec = append(rec, strRaw[strLo:strHi]...)
 	} else {
 		var err error
 		if rec, err = b.appendStrings(rec, k, strRaw, bc); err != nil {
 			return nil, err
 		}
 	}
-	rec = append(rec, tailRaw[b.coldOffAt(k):b.coldOffAt(k+1)]...)
+	rec = append(rec, tailRaw[coldLo:coldHi]...)
 	return rec, nil
 }
 
