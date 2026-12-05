@@ -109,8 +109,9 @@ func (c *Collection) publishSidecarRead(seg *segment, p *sidecarPrep) bool {
 	mm := p.mm
 	// Columnar accelerator block (v2 container). Derived like the attribute index: any
 	// doubt (unparseable / wrong record count) leaves it unpublished, so the segment simply
-	// row-scans until the block is rebuilt. The unmarshal COPIES its streams, so the block is
-	// independent of this mapping.
+	// row-scans until the block is rebuilt. The unmarshal ALIASES this mapping -- the block's
+	// streams and its zone, dictionary and exception tables -- so the block must not outlive it
+	// (sidecarMapped), the same contract as the mmap'd attribute index.
 	var cs *colSegment
 	if body := p.col; body != nil {
 		cs = unmarshalColSegment(body, c.regionCodec(), c.intern.Intern)

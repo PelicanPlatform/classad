@@ -278,8 +278,7 @@ func TestBlockMetaVersion4UnsortedPayload(t *testing.T) {
 }
 
 // TestBlockMetaPayloadVersions: version 5 round-trips with its flags word, a payload marked raw reads
-// back marked raw, an unknown flag is malformed, and version 6 is refused as a version this build does
-// not read.
+// back marked raw, and an unknown flag is refused like version 6, as something a newer build wrote.
 func TestBlockMetaPayloadVersions(t *testing.T) {
 	c := New(Options{Shards: 1})
 	defer c.Close()
@@ -303,8 +302,8 @@ func TestBlockMetaPayloadVersions(t *testing.T) {
 	// The flags word is the last thing in this body: nothing follows the list section but it.
 	bad := bytes.Clone(blob)
 	binary.LittleEndian.PutUint32(bad[len(bad)-4:], 1<<7)
-	if _, err := unmarshalColPayload(bad, identityCodec{}, c.intern.Intern); !errors.Is(err, errColPayloadMalformed) {
-		t.Fatalf("an unknown payload flag read as %v, want malformed", err)
+	if _, err := unmarshalColPayload(bad, identityCodec{}, c.intern.Intern); !errors.Is(err, ErrUnsupportedColumnarVersion) {
+		t.Fatalf("an unknown payload flag read as %v, want ErrUnsupportedColumnarVersion", err)
 	}
 	future := bytes.Clone(blob)
 	binary.LittleEndian.PutUint32(future[4:], colPayloadVersionSortedMeta+1)

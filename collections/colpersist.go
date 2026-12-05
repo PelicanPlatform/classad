@@ -157,11 +157,37 @@ func payloadVersionFor(*colSegment) uint32 {
 	return colPayloadVersionSortedMeta
 }
 
-// colPayloadAdmitsRaw reports whether a payload's version is one a build that cannot read raw records
-// refuses, so the segment it is written into may hold them. Every version from 4 on is.
+// colPayloadAdmitsRaw reports whether a payload says its segment's records may be stored raw, so the
+// segment it is written into may hold them: version 4 by being version 4, version 5 by its raw flag.
+// A build that cannot read raw records refuses both.
 func colPayloadAdmitsRaw(blob []byte) bool {
-	_, v, err := splitColPayload(blob)
-	return err == nil && v >= colPayloadVersionRaw
+	body, v, err := splitColPayload(blob)
+	switch {
+	case err != nil:
+		return false
+	case v == colPayloadVersionRaw:
+		return true
+	case v < colPayloadVersionSortedMeta:
+		return false
+	}
+	flags, ok := colPayloadFlags(body)
+	return ok && flags&colPayloadFlagRaw != 0
+}
+
+// colPayloadFlags reads a version 5 body's flags word. It sits after the variable-length sections, so
+// this parses the body, with a name table of its own; ok is false for a body that does not parse.
+func colPayloadFlags(body []byte) (flags uint32, ok bool) {
+	var unknown uint32
+	cs := unmarshalColSegmentFlags(body, identityCodec{}, fsckInterner(), colPayloadVersionSortedMeta, &unknown)
+	switch {
+	case unknown != 0:
+		return unknown, true
+	case cs == nil:
+		return 0, false
+	case cs.rawRecords:
+		return colPayloadFlagRaw, true
+	}
+	return 0, true
 }
 
 // splitColPayload reads a payload's header, returning its body and version. A payload without the
@@ -197,7 +223,14 @@ func unmarshalColPayload(blob []byte, codec Codec, internName func(string) uint3
 	}
 	// Versions 0 and 1 share one body layout; version 2 adds the remnant-dictionary section, which it
 	// must then carry, and version 3 the list section after it.
-	cs := unmarshalColSegmentAs(body, codec, internName, version)
+	var unknown uint32
+	cs := unmarshalColSegmentFlags(body, codec, internName, version, &unknown)
+	if unknown != 0 {
+		// The payload verified, so a flag this build does not know was written by a newer build: refused
+		// like a version it does not read, not taken for damage.
+		return nil, fmt.Errorf("%w: version %d payload carries flags %#x, this build knows %#x",
+			ErrUnsupportedColumnarVersion, version, unknown, uint32(colPayloadFlagRaw))
+	}
 	if cs == nil {
 		return nil, errColPayloadMalformed
 	}
@@ -597,6 +630,13 @@ func unmarshalColSegment(data []byte, codec Codec, internName func(string) uint3
 
 // unmarshalColSegmentAs is unmarshalColSegment for a body of payload version v (see appendColSegmentAs).
 func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uint32, v uint32) *colSegment {
+	var unknown uint32
+	return unmarshalColSegmentFlags(data, codec, internName, v, &unknown)
+}
+
+// unmarshalColSegmentFlags is unmarshalColSegmentAs reporting, through unknown, the flags of a version 5
+// flags word this build does not know. The segment is then nil: what such a flag means cannot be guessed.
+func unmarshalColSegmentFlags(data []byte, codec Codec, internName func(string) uint32, v uint32, unknown *uint32) *colSegment {
 	c := &cursor{b: data}
 	s := readAdSchema(c, internName)
 	if s == nil {
@@ -740,8 +780,12 @@ func unmarshalColSegmentAs(data []byte, codec Codec, internName func(string) uin
 	cs.rawRecords = v == colPayloadVersionRaw
 	if v >= colPayloadVersionSortedMeta {
 		flags := c.u32()
-		if c.err != nil || flags&^uint32(colPayloadFlagRaw) != 0 {
-			return nil // a flag this build does not know: the version says it cannot be written
+		if c.err != nil {
+			return nil
+		}
+		if u := flags &^ uint32(colPayloadFlagRaw); u != 0 {
+			*unknown = u
+			return nil
 		}
 		cs.rawRecords = flags&colPayloadFlagRaw != 0
 	}

@@ -46,12 +46,13 @@ func payloadFixture(t *testing.T, dir string) []string {
 		if i%50 == 1 {
 			cid = `"cluster-as-text"` // a type exception, so it lands in a cold tail
 		}
-		text := fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; JobStatus=%d; RequestMemory=%d ]`,
-			lead, cid, i%10, i%7, i%6, (i%16)*1024)
+		// Owner and Site are low-cardinality strings, so blocks carry two dictionaries.
+		text := fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; Site="s%d"; JobStatus=%d; RequestMemory=%d ]`,
+			lead, cid, i%10, i%7, i%4, i%6, (i%16)*1024)
 		if i%211 == 5 {
 			// An expression in a schema'd field: it stays in the remnant.
-			text = fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; JobStatus=%d; RequestMemory=ProcId*512+7 ]`,
-				lead, cid, i%10, i%7, i%6)
+			text = fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; Site="s%d"; JobStatus=%d; RequestMemory=ProcId*512+7 ]`,
+				lead, cid, i%10, i%7, i%4, i%6)
 		}
 		if i%3 == 0 {
 			// The bundle that becomes a group schema; RanExit occasionally escapes.
@@ -59,8 +60,8 @@ func payloadFixture(t *testing.T, dir string) []string {
 			if i%150 == 0 {
 				exit = `"aborted"`
 			}
-			text = fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; JobStatus=%d; RequestMemory=%d; RanStart=%d; RanEnd=%d; RanHost="h%d"; RanExit=%s ]`,
-				lead, cid, i%10, i%7, i%6, (i%16)*1024, i, i+10, i%50, exit)
+			text = fmt.Sprintf(`[ %sClusterId=%s; ProcId=%d; Owner="user%d"; Site="s%d"; JobStatus=%d; RequestMemory=%d; RanStart=%d; RanEnd=%d; RanHost="h%d"; RanExit=%s ]`,
+				lead, cid, i%10, i%7, i%4, i%6, (i%16)*1024, i, i+10, i%50, exit)
 		}
 		ad, err := classad.Parse(text)
 		if err != nil {
@@ -240,7 +241,10 @@ func TestColPayloadVersions(t *testing.T) {
 	want := payloadFixture(t, base)
 	t.Run("current", func(t *testing.T) { testColPayloadCurrentVersionRoundTrip(t, copyStore(t, base), want) })
 	t.Run("legacy", func(t *testing.T) { testColPayloadLegacyUnversionedReads(t, copyStore(t, base), want) })
-	t.Run("v4-unsorted", func(t *testing.T) { testColPayloadUnsortedVersion4Reads(t, copyStore(t, base), want) })
+	t.Run("v4-unsorted", func(t *testing.T) {
+		testColPayloadUnsortedVersion4Reads(t, copyStore(t, base), copyStore(t, base), want)
+	})
+	t.Run("unknown-flag", func(t *testing.T) { testColPayloadUnknownFlagRefused(t, copyStore(t, base), want) })
 	t.Run("future", func(t *testing.T) { testColPayloadFutureVersionRefused(t, copyStore(t, base), want) })
 	t.Run("future-damaged", func(t *testing.T) { testColPayloadFutureVersionRepairLeavesDamagedSegment(t, copyStore(t, base)) })
 }
@@ -675,9 +679,10 @@ func payloadAsVersion(t *testing.T, blob []byte, v uint32) []byte {
 
 // testColPayloadUnsortedVersion4Reads: a store whose payloads are version 4 with every block's zone and
 // dictionary records out of order -- as the writer before e88e4684 could leave zones -- opens, reads every
-// ad as written, and finds every zone and dictionary. Nothing about the order is checked at Open.
-func testColPayloadUnsortedVersion4Reads(t *testing.T, dir string, want []string) {
-	reversed := 0
+// ad as written, finds every zone and dictionary, and answers filtering queries exactly as the same store
+// in order (control) does. Nothing about the order is checked at Open.
+func testColPayloadUnsortedVersion4Reads(t *testing.T, dir, control string, want []string) {
+	reversed, multi := 0, 0
 	changed := editPayloads(t, dir, func(p string, blob []byte) []byte {
 		nb := payloadAsVersion(t, blob, colPayloadVersionRaw)
 		intern, _ := privateIntern()
@@ -685,16 +690,126 @@ func testColPayloadUnsortedVersion4Reads(t *testing.T, dir string, want []string
 		if err != nil {
 			t.Fatal(err)
 		}
-		forEachPayloadBlock(cs, func(b *columnarBlock) { reversed += reverseMetaTables(b) }) // in nb, where they alias
+		forEachPayloadBlock(cs, func(b *columnarBlock) {
+			if b.zoneCount() >= 2 && b.strDictCount() >= 2 {
+				multi++
+			}
+			reversed += reverseMetaTables(b) // in nb, where they alias
+		})
 		return nb
 	})
-	if len(changed) == 0 || reversed == 0 {
-		t.Fatalf("setup: %d payloads rewritten, %d tables reversed", len(changed), reversed)
+	if len(changed) == 0 || reversed == 0 || multi == 0 {
+		t.Fatalf("setup: %d payloads rewritten, %d tables reversed, %d blocks with two zones and two dictionaries",
+			len(changed), reversed, multi)
 	}
 	assertReadsEveryAd(t, dir, want)
 	if unchecked, resorted := assertBlockMetaLookups(t, dir); unchecked == 0 || resorted == 0 {
 		t.Errorf("%d blocks unchecked at open, %d resorted on lookup; want both", unchecked, resorted)
 	}
+	// Queries a block's zones prune and its dictionaries answer, against the in-order store.
+	exprs := []string{
+		`RequestMemory >= 12288`, `RequestMemory < 2048 && JobStatus == 3`, `ProcId > 7`,
+		`Owner == "user3"`, `Site == "s2"`, `Owner == "user5" && Site != "s1"`, `Site == "s0" && RequestMemory > 8000`,
+		`RanHost == "h7"`, `RanStart > 1500 && Owner == "user1"`,
+	}
+	open := func(d string) *Collection {
+		c, err := Open(payloadFixtureOpts(d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	got, ref := open(dir), open(control)
+	defer got.Close()
+	defer ref.Close()
+	for _, e := range exprs {
+		g, r := readAll(t, got, e), readAll(t, ref, e)
+		sort.Strings(g)
+		sort.Strings(r)
+		if len(r) == 0 || len(r) == len(want) {
+			t.Fatalf("%s: the control matches %d of %d ads; the query filters nothing", e, len(r), len(want))
+		}
+		if strings.Join(g, "\n") != strings.Join(r, "\n") {
+			t.Errorf("%s: %d ads from the out-of-order store, %d from the control", e, len(g), len(r))
+		}
+	}
+}
+
+// testColPayloadUnknownFlagRefused: a version 5 payload carrying a flag this build does not know verifies,
+// so a newer build wrote it. Open refuses the collection as it does a version it does not read, fsck
+// reports the segment unsupported rather than damaged, and Repair leaves it alone. Taking it for damage
+// would have opened the store with that segment's rows missing from every read.
+func testColPayloadUnknownFlagRefused(t *testing.T, dir string, want []string) {
+	const flag = 1 << 1
+	var target string
+	editPayloads(t, dir, func(p string, blob []byte) []byte {
+		if target != "" {
+			return nil
+		}
+		target = p
+		intern, nameOf := privateIntern()
+		cs, err := unmarshalColPayload(blob, identityCodec{}, intern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cs.hasComputed() {
+			t.Fatal("setup: a computed trailer follows the flags word")
+		}
+		// The flags word ends the body before the remnant-name trailer.
+		cs.remnants = nil
+		at := len(marshalColPayload(cs, nameOf)) - 4
+		if binary.LittleEndian.Uint32(blob[at:])&^colPayloadFlagRaw != 0 {
+			t.Fatal("setup: the flags word is not where it should be")
+		}
+		nb := bytes.Clone(blob)
+		binary.LittleEndian.PutUint32(nb[at:], binary.LittleEndian.Uint32(nb[at:])|flag)
+		return nb
+	})
+	if target == "" {
+		t.Fatal("no payload to forge")
+	}
+	original := snapshotFiles(t, dir)
+	c, err := Open(payloadFixtureOpts(dir))
+	if err == nil {
+		got := readAll(t, c, "true")
+		c.Close()
+		t.Fatalf("Open accepted a payload with an unknown flag and reads %d of %d ads", len(got), len(want))
+	}
+	if !errors.Is(err, ErrUnsupportedColumnarVersion) || !strings.Contains(err.Error(), filepath.Base(target)) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%#x", flag)) {
+		t.Fatalf("Open failed with %v, want ErrUnsupportedColumnarVersion naming the segment and the flag", err)
+	}
+	assertFilesUnchanged(t, original, "the refused Open")
+	r, err := Fsck(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for i := range r.Segments {
+		s := &r.Segments[i]
+		if s.Path != target {
+			continue
+		}
+		found = true
+		if !s.ColumnarUnsupported || s.ColumnarMismatch != "" || len(s.Damage) != 0 {
+			t.Errorf("fsck: unsupported=%v mismatch=%q damage=%v, want unsupported and nothing else",
+				s.ColumnarUnsupported, s.ColumnarMismatch, s.Damage)
+		}
+	}
+	if !found {
+		t.Fatal("fsck did not report the forged segment")
+	}
+	if !strings.Contains(r.String(), fmt.Sprintf("flags %#x", flag)) {
+		t.Errorf("the fsck report does not name the flag:\n%s", r)
+	}
+	rep, err := Repair(dir, RepairOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Unsupported) != 1 || rep.Unsupported[0] != target {
+		t.Errorf("repair Unsupported = %v, want [%s]", rep.Unsupported, target)
+	}
+	assertFilesUnchanged(t, original, "Repair")
 }
 
 // forEachPayloadBlock calls fn with every base and group block of cs.

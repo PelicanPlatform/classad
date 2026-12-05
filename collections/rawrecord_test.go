@@ -761,6 +761,40 @@ func TestColPayloadRefusedBesideUnmarkedRaw(t *testing.T) {
 	}
 }
 
+// TestColPayloadRawFlagGuardsAppend: every payload is version 5, so beside a raw record appendCol decides
+// by the payload's raw flag, not its version: a payload whose flag is clear is refused there, one whose
+// flag is set is written, and a segment with no raw record takes either.
+func TestColPayloadRawFlagGuardsAppend(t *testing.T) {
+	c := New(Options{Shards: 1})
+	defer c.Close()
+	cs := metaHeapSegment(t, c, 1, 16)
+	cs.rawRecords = false
+	unmarked := marshalColPayload(cs, c.intern.Name)
+	cs.rawRecords = true
+	marked := marshalColPayload(cs, c.intern.Name)
+	for _, blob := range [][]byte{unmarked, marked} {
+		if _, v, err := splitColPayload(blob); err != nil || v != colPayloadVersionSortedMeta {
+			t.Fatalf("setup: payload version %d, err %v", v, err)
+		}
+	}
+	newRaw := func() *segment {
+		s := newSegment(0, 1<<20, identityCodec{})
+		if _, ok := s.appendFlagged(1, noLoc, []byte("k"), []byte("tiny"), colFlag|rawFlag); !ok {
+			t.Fatal("append")
+		}
+		return s
+	}
+	if newRaw().appendCol(unmarked) {
+		t.Error("a payload not marked raw was written beside a raw record")
+	}
+	if !newRaw().appendCol(marked) {
+		t.Error("a payload marked raw was refused beside a raw record")
+	}
+	if !newSegment(0, 1<<20, identityCodec{}).appendCol(unmarked) {
+		t.Error("a segment with no raw record refused a payload not marked raw")
+	}
+}
+
 // TestRecBodyReadsTheFlag: recBody hands back rawCodec for a raw record and the segment's codec for any
 // other, and the flag does not leak into the key length.
 func TestRecBodyReadsTheFlag(t *testing.T) {
