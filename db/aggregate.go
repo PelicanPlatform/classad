@@ -544,7 +544,7 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 			break // client gone: stop the scan
 		}
 		for i := range groupCols {
-			if groupExprs != nil && groupExprs[i] != nil {
+			if len(groupExprs) > 0 && groupExprs[i] != nil {
 				rowGroup[i] = groupExprs[i].value(groupScope, vals)
 			} else {
 				rowGroup[i] = vals[groupCol[i]]

@@ -43,14 +43,14 @@ func TestGroupExprOverRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 40; i++ {
-		if err := tx.NewClassAd(ctx, fmt.Sprint(i), groupExprRecord(i)); err != nil {
+		if err = tx.NewClassAd(ctx, fmt.Sprint(i), groupExprRecord(i)); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.ArchiveAppend(ctx, "history", groupExprRecord(i)); err != nil {
+		if err = c.ArchiveAppend(ctx, "history", groupExprRecord(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,9 +70,9 @@ func TestGroupExprOverRPC(t *testing.T) {
 			return c.ArchiveAggregateStats(ctx, "history", "true", groups, aggs, &stats)
 		},
 	} {
-		rows, err := run()
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+		rows, runErr := run()
+		if runErr != nil {
+			t.Fatalf("%s: %v", name, runErr)
 		}
 		got := groupMap(rows)
 		if fmt.Sprint(got) != fmt.Sprint(want) {
