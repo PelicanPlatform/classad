@@ -236,17 +236,26 @@ func builtinSort(ev *classad.Evaluator, args []classad.Value) (classad.Value, in
 		return classad.NewListValue(out), 0
 	}
 	if out[0].IsString() {
-		for _, e := range out {
-			if !e.IsString() {
+		// The strings are read once, up front: a sort compares each element many times, and an
+		// element that is not a string is an answer, not a comparison.
+		strs := make([]string, len(out))
+		for k, e := range out {
+			s, err := e.StringValue()
+			if err != nil {
 				return classad.NewErrorValue(), 0
 			}
+			strs[k] = s
 		}
-		slices.SortStableFunc(out, func(a, b classad.Value) int {
-			as, _ := a.StringValue()
-			bs, _ := b.StringValue()
-			return classad.CompareStringsFold(as, bs)
-		})
-		return classad.NewListValue(out), sortWork(len(out))
+		idx := make([]int, len(out))
+		for k := range idx {
+			idx[k] = k
+		}
+		slices.SortStableFunc(idx, func(a, b int) int { return classad.CompareStringsFold(strs[a], strs[b]) })
+		sorted := make([]classad.Value, len(out))
+		for k, j := range idx {
+			sorted[k] = out[j]
+		}
+		return classad.NewListValue(sorted), sortWork(len(sorted))
 	}
 	type num struct {
 		isInt bool
@@ -255,21 +264,28 @@ func builtinSort(ev *classad.Evaluator, args []classad.Value) (classad.Value, in
 	}
 	nums := make([]num, len(out))
 	for k, e := range out {
+		var err error
 		switch {
 		case e.IsInteger():
-			i, _ := e.IntValue()
+			var i int64
+			i, err = e.IntValue()
 			nums[k] = num{isInt: true, i: i, r: float64(i)}
 		case e.IsBool():
-			b, _ := e.BoolValue()
+			var b bool
+			b, err = e.BoolValue()
 			i := int64(0)
 			if b {
 				i = 1
 			}
 			nums[k] = num{isInt: true, i: i, r: float64(i)}
 		case e.IsReal():
-			r, _ := e.RealValue()
+			var r float64
+			r, err = e.RealValue()
 			nums[k] = num{r: r}
 		default:
+			return classad.NewErrorValue(), 0
+		}
+		if err != nil {
 			return classad.NewErrorValue(), 0
 		}
 	}
@@ -311,7 +327,10 @@ func strcatStep(ev *classad.Evaluator, acc, arg classad.Value) (classad.Value, i
 	if !v.IsString() {
 		return v, 0
 	}
-	str, _ := v.StringValue()
+	str, err := v.StringValue()
+	if err != nil {
+		return v, 0
+	}
 	return produced(v, len(str)/8)
 }
 

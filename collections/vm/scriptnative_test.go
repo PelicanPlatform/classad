@@ -194,8 +194,7 @@ func TestNativeStrcatAgreesWithEval(t *testing.T) {
 	for _, a := range args {
 		calls = append(calls, "strcat("+a+")")
 		for _, b := range args {
-			calls = append(calls, "strcat("+a+", "+b+")")
-			calls = append(calls, "strcat("+a+", "+b+", Self)")
+			calls = append(calls, "strcat("+a+", "+b+")", "strcat("+a+", "+b+", Self)")
 		}
 	}
 	calls = append(calls, `strcat(strcat(Owner, Missing), Self)`, `strcat(Owner, strcat(Cpus, "y"), R)`,
