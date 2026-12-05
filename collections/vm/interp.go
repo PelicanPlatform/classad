@@ -181,8 +181,12 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			// is safe in both directions: no built-in retains or mutates its args (every
 			// list a built-in returns is freshly allocated), and the result is already a
 			// value by the time the stack is truncated under it.
-			res := classad.ApplyFunction(ev, f.name, stack[base:])
+			res, work := applyFunc(ev, f, stack[base:])
 			stack = append(stack[:base], res)
+			var ok bool
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), stack, steps, false
+			}
 			ip++
 		case OpMakeList:
 			base := len(stack) - int(in.A)
@@ -228,6 +232,24 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			stack = stack[:n-1]
 			stack[n-2] = ev.ApplySubscript(container, index)
 			ip++
+		case OpSelect:
+			stack[len(stack)-1] = ev.ApplySelect(stack[len(stack)-1], p.selAttrs[in.A])
+			ip++
+		case OpStrcatStep:
+			n := len(stack)
+			arg, acc := stack[n-1], stack[n-2]
+			stack = stack[:n-1]
+			var work int
+			stack[n-2], work = strcatStep(ev, acc, arg)
+			var ok bool
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), stack, steps, false
+			}
+			if arg.IsUndefined() || arg.IsError() {
+				ip = int(in.A)
+			} else {
+				ip++
+			}
 		case OpStrListMember:
 			stack[len(stack)-1] = p.strLists[in.A].eval(stack[len(stack)-1])
 			ip++

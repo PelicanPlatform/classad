@@ -15,6 +15,11 @@ import (
 type funcInfo struct {
 	name string // already lower-cased, as classad matches built-in names
 	argc int
+
+	// fn is a SCRIPT built-in's implementation, and nil for every call classad answers. Carrying
+	// the function rather than a flag is what keeps every executor on one dispatch: applyFunc. See
+	// scriptbuiltin.go.
+	fn scriptFn
 }
 
 // condTargets is where OpBranchCond goes for each condition state other than true, which falls
@@ -77,6 +82,9 @@ type Program struct {
 	nodeLocals [][]localBind
 	funcs      []funcInfo    // OpCallFunc
 	conds      []condTargets // OpBranchCond
+
+	// selAttrs are the attribute names OpSelect selects, indexed by its operand.
+	selAttrs []string
 
 	// members are the constant lists of member/identicalMember calls (OpMember).
 	members []*memberSet

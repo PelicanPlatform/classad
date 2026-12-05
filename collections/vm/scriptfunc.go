@@ -235,6 +235,13 @@ func (s *Script) isScriptFunc(name string) bool {
 	return s.funcs[strings.ToLower(name)] != nil
 }
 
+// isScriptFuncOrBuiltin reports whether a call to name means something only the script compiler
+// knows: one of this script's functions, or a script built-in. The tree-walking evaluator knows
+// neither, which is why a delegated subtree calling one is refused.
+func (s *Script) isScriptFuncOrBuiltin(name string) bool {
+	return s.isScriptFunc(name) || lookupScriptBuiltin(name) != nil
+}
+
 // expandCall is the compiler's hook back into the script: it expands v in place and reports whether
 // the name was one of the script's functions.
 //
@@ -533,7 +540,8 @@ func (e *ScriptCallCaptureError) Error() string { return "vm: script: " + e.deta
 
 func (e *ScriptCallCaptureError) detail() string {
 	return fmt.Sprintf("%s calls %s, but this construct is evaluated against the ad, where a script "+
-		"function does not exist; call it from a statement and use the local instead", e.Expr, e.Func)
+		"function or a script built-in does not exist; call it from a statement and use the local "+
+		"instead", e.Expr, e.Func)
 }
 
 // callsScriptFunc reports the first script function a subtree calls, if any.

@@ -493,7 +493,9 @@ func (e *Evaluator) ApplySubscript(container, index Value) Value {
 		if err != nil {
 			return NewErrorValue()
 		}
-		return ad.EvaluateAttr(key)
+		// An evaluator with the clock off keeps it off for the attribute it reads, CurrentTime
+		// itself included. Otherwise this is exactly EvaluateAttr.
+		return ad.evaluateAttr(key, e.noClock)
 	}
 
 	return NewErrorValue()

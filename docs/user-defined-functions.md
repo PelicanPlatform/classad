@@ -460,18 +460,59 @@ the end of a list is `error` rather than `undefined`, which is the reference
 engine's answer, so `?:` — which defaults only an `undefined` — does not catch
 it.
 
-**A local reads the same everywhere it appears.** A few constructs are handed to
-the tree-walking evaluator rather than compiled — a selection, a lazy built-in
-such as `strcat` — and they run with the script's locals overlaid on the ad, so a
-bare bound name there is the local:
+**A local ad can be selected from.** `rec = MY.Stats` followed by `rec.Count`
+reads the field, exactly as `.` does in an expression: a list of ads projects
+(`{[A = 1], [A = 2]}.A` is `{1, 2}`), and a field the ad lacks resolves through
+the ad the script runs against. In a registered function there is no such ad,
+so a missing field is `undefined`.
+
+**`strcat` keeps its short-circuit.** It is compiled in a script rather than
+evaluated, so its arguments read locals like any other expression, and it still
+stops at the first `undefined` or `error` argument without evaluating the rest:
 
 ```
 x = Cpus + 1
-result = strcat(x, " cpus")     # the lazy call reads the LOCAL x
+result = strcat(x, " cpus")
 ```
 
-`MY.x` is the attribute there as everywhere, which is how you say you meant the
-ad.
+**A local reads the same everywhere it appears.** The few constructs still handed
+to the tree-walking evaluator rather than compiled — a built-in that needs the
+scope, such as `eval` — run with the script's locals overlaid on the ad, so a
+bare bound name there is the local. `MY.x` is the attribute there as everywhere,
+which is how you say you meant the ad.
+
+**Script built-ins.** A script can call three functions a ClassAd expression
+cannot:
+
+| function | result |
+|---|---|
+| `attrs(ad)` | the names of the ad's own attributes, as strings, ordered by name compared case-insensitively |
+| `sort(list)` | the list in ascending order: all numbers (integers, reals, booleans as 0/1) by exact value, or all strings case-insensitively; stable |
+| `sqrt(x)` | `pow(x, 0.5)`, value for value |
+
+`attrs` orders by name because an ad has no order of its own that survives being
+copied or sent: one parsed from text keeps the order written, one sent over the
+wire the order it was serialized in. `sort` refuses — `error` — a list mixing
+numbers and strings or holding `undefined`, `error`, a list or an ad, because
+`<` orders none of those; filter first. `sqrt` inherits `pow`'s rules, so
+`sqrt(undefined)` is `error` and `sqrt(-1)` is NaN. Each is `undefined` for an
+`undefined` argument except `sqrt`, and `error` for an argument of the wrong
+type. A wrong argument count is refused when the script compiles.
+
+They exist only in scripts: in a query constraint `sort(L)` is still an unknown
+function, which is `error`. Their names are reserved: `classad.RegisterFunction`
+refuses them (`classad.ErrScriptBuiltinName`), so a call means the same thing in
+every script for the life of the process. A `def` in a script may still take one
+of the names, and inside that script the `def` is what a call means. A call to
+one inside a construct the evaluator runs (an ad literal, `eval`) is refused, as a
+call to a script's own function is.
+
+**They are charged for their work.** The step budget counts value operations,
+and a call is one. `sort` and `attrs` also charge n log n for n elements, and
+`strcat` in a script charges one step per eight bytes of the string it builds,
+so a loop that sorts a large list or doubles a string runs out of budget instead
+of running for minutes. A string longer than 16 MiB stops the run the way an
+exhausted budget does.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:
@@ -574,7 +615,7 @@ Three things a script function will not do:
   registered; whether the name is free is answered by the registry, as
   `ErrFunctionExists`.
 - **Being called from a construct that is evaluated rather than compiled** — a
-  list or ad literal, a selection, a lazy built-in. That evaluator resolves a
+  list or ad literal, or a built-in that needs the scope, such as `eval`. That evaluator resolves a
   function name against the built-ins and the registered functions, and a
   script's own function is in neither, so the call would be `error`. The refusal
   carries a line and column. Call the function from a statement and use the
@@ -620,12 +661,20 @@ examplePct(Used, Label)     error
 the body does not bind is an attribute of the subject ad, and that is most of what
 makes a script function useful there. A registration has no subject ad, so
 `def fits(requested, cap): return Optimistic` is refused rather than registered —
-along with `MY.RequestMemory`, a call to `random()`, an ad literal and a
-selection. Pass what the function needs as a parameter.
+along with `MY.RequestMemory`, a call to `random()` and an ad literal. Pass what
+the function needs as a parameter.
+
+**A registered script function has no clock.** `CurrentTime` is the wall clock
+when the ad being read does not define it, and a function's result must depend
+only on its arguments. Inside a registered function, `s.CurrentTime`,
+`s["CurrentTime"]` and an attribute of `s` written over `CurrentTime` are
+`undefined` unless `s` defines `CurrentTime`, in which case they are its value.
+Pass the time as an argument if the function needs it.
 
 A body may use the operators and constructs the compiler lowers natively, over
 its parameters: arithmetic and comparison, `&&` and `||`, `?:`, a ternary
-`c ? t : f`, a list literal, a subscript, `ifThenElse` and the strict built-ins. The error says which rule refused it
+`c ? t : f`, a list literal, a subscript, a select (`stats.Count`), `ifThenElse`,
+`strcat`, the strict built-ins and the script built-ins above. The error says which rule refused it
 and what to write instead, and `errors.Is(err, vm.ErrReadsAd)` tells that refusal
 apart from a function that simply does not compile.
 

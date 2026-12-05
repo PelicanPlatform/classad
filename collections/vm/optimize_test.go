@@ -289,8 +289,9 @@ func TestDeadCodeKeepsWhatCanPanic(t *testing.T) {
 			describe(after), describe(before))
 	}
 	// A DELEGATED SUBTREE is the same hazard by a different route: this one compiles to a single
-	// REvalNode, which hands the expression to the tree-walker, which hits the cycle.
-	cond, err := parser.ParseExpr(`strcat(Cyc, "x")`)
+	// REvalNode, which hands the expression to the tree-walker, which hits the cycle. random() is
+	// delegated because it is nondeterministic, and its argument is evaluated before it draws.
+	cond, err := parser.ParseExpr(`random(Cyc)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +300,7 @@ func TestDeadCodeKeepsWhatCanPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	if countOp(spc.RegProgram(), REvalNode) == 0 {
-		t.Fatal("the lazy call did not compile to REvalNode; this case is not testing what it says")
+		t.Fatal("the delegated call did not compile to REvalNode; this case is not testing what it says")
 	}
 	wantC := RunRegisters(spc.RegProgram(), scope)
 	if wantC.String() != "error" {

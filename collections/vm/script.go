@@ -23,9 +23,9 @@ import (
 // x, and a later `x` is the local. That is the Python rule, and it is the reason the decision has to
 // be made by the compiler: only the compiler knows what is bound at a given point.
 //
-// A DELEGATED CONSTRUCT READS LOCALS TOO. A conditional, a select or a lazy built-in is evaluated
-// by the tree-walking evaluator rather than compiled, and it runs with the script's locals overlaid
-// on the ad, so `result = x ? 2 : 3` reads the local x. The overlay answers only the bare names the
+// A DELEGATED CONSTRUCT READS LOCALS TOO. A built-in the compiler cannot call on values, such as
+// random, is evaluated by the tree-walking evaluator rather than compiled, and it runs with the
+// script's locals overlaid on the ad, so `result = random(x)` reads the local x. The overlay answers only the bare names the
 // compiler resolved to locals, so MY.x is the attribute there as everywhere. See compiler.delegate
 // and evalDelegated.
 //
@@ -135,7 +135,8 @@ func NewScript() *Script {
 		funcs:  map[string]*funcDef{},
 	}
 	s.c.inlineCall = s.expandCall
-	s.c.isScriptFunc = s.isScriptFunc
+	s.c.isScriptFunc = s.isScriptFuncOrBuiltin
+	s.c.script = true
 	return s
 }
 

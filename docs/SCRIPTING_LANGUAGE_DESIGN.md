@@ -337,7 +337,8 @@ above the definition it names.
   twice, which calls a third twice, expands the third four times — so a script that expands more
   than 256 calls is refused rather than compiled.
 - A call inside a construct the compiler delegates to the tree-walking evaluator — a list or ad
-  literal, a select, a lazy built-in — is **refused**, for the same reason a
+  literal, a scope-dependent built-in such as `eval` (a select and `strcat` are compiled in a
+  script, §11.2 S6) — is **refused**, for the same reason a
   local read in that position is: the evaluator resolves a function name against the built-ins and
   the registry, where a script's own function does not appear, and would quietly answer `ERROR`.
 - A `def` may not shadow a built-in or a registered function, which is `classad.RegisterFunction`'s
@@ -355,7 +356,8 @@ check-arity-before-evaluating-arguments rule (`classad/evaluator.go:1814-1821`).
    scope-dependent or nondeterministic function has no defined meaning there
    (`collections/vm/vecexec.go:516-537`).
 
-**Script-only functions** — `attrs(<ad>)` returning a materialized list of attribute-name strings,
+**Script-only functions** (built: `attrs`, `sort`, `sqrt`; see §11.2 S6 for where they live and
+what they mean) — `attrs(<ad>)` returning a materialized list of attribute-name strings,
 and `exprof(MY.Attr)` returning an attribute's bound expression for splicing — are callable only in
 script position. They must be rejected inside a `defer`-quoted expression (§2.7), because such an
 expression is stored into an ad and later evaluated by a plain ClassAd evaluator that has never
@@ -1616,6 +1618,8 @@ is worth more on its own than it looks (§11.1, last row).
 | §2.6 | Host-registered functions, with both guards: a built-in name is refused, and the registration must satisfy the strictness contract | `classad/udf.go:100`, `classad/vm_support.go:277-289` |
 | §6.8.12 | The *built-in half* of the regexp LICM case: a compile cache, measured at 7.2x–16.5x on the call | `classad/regexpcache.go` |
 | §5.2 | Native calls, `member`, `stringListMember` over a constant list, `ifThenElse`, and Elvis all execute in the **vector** path, where before them a function call forced the whole expression off it | `collections/vm/vecexec.go:346-372` |
+| §2.6 | In a script: `rec.Field` compiles to `OpSelect` (the evaluator's own select, `classad.Evaluator.ApplySelect`), and `strcat` to a chain of `OpStrcatStep` that keeps the short-circuit. Neither delegates, so both reach a registered function. An ordinary expression still delegates both | `collections/vm/compile.go` (`emitStrcat`, the `SelectExpr` case), `collections/vm/opcode.go` |
+| §2.6 | Script built-ins `attrs`, `sort`, `sqrt`, compiled as strict calls carrying their implementation; `sqrt` vectorizes elementwise, the two list-valued ones decline the batch | `collections/vm/scriptbuiltin.go` |
 
 That last row is the one with the most leverage and the least to show for itself in this document.
 `Query.Native()` gates every columnar accelerator, and before this work *any* function call in a
@@ -1712,6 +1716,56 @@ per-record read path is one atomic load and the whole check costs nothing when n
 Because `StrictFunction` consults it (`classad/vm_support.go:285-287`), a registered UDF
 **automatically** compiles to `OpCallFunc` and vectorizes elementwise with no further work — which is
 the concrete payoff of §2.6's rule that registrations are declared to the compiler.
+
+**S6 — Script built-ins live in the script compiler, not in ClassAd's built-in set.** `attrs`, `sort`
+and `sqrt` have no ClassAd spelling, and adding them to `functionArity` would fork the expression
+language from every other implementation of it and take three names away from
+`RegisterFunction`. So `lookupScriptBuiltin` answers only inside a script, and the names are
+**reserved**: `classad.RegisterFunction` refuses them (`classad.ScriptBuiltinName`), and no ClassAd
+built-in has one. Resolving at compile time against a registry that can grow would otherwise give
+one source two meanings over the life of a process -- the built-in for a script compiled before a
+same-named registration, the UDF for one compiled after. A script's own `def` still wins inside that
+script. A query constraint calling `sort` is still an unknown function, which is `ERROR`.
+
+**Charged for their work.** A call is one value operation (§11.2 S3's unit), but `sort` and `attrs`
+do n log n work and the `strcat` chain copies the accumulated string at every step, so a budget
+counting them as one step stopped being a proxy for time: twenty sorts of a 2^20-element list cost
+209 steps and 2 GiB. Each built-in now reports the work it did beyond its step -- n log n, or one
+step per eight bytes of string produced -- and the stack and register executors add it to the
+charge, identically. The vector executor declines a call that reports any, which never happens over
+vector elements, since an element is a scalar. A string past 16 MiB ends the run as an exhausted
+budget does.
+
+**A registered function has no clock.** `ApplySelect` and a subscript of an ad read the CurrentTime
+magic when the ad lacks CurrentTime, which made `def f(s): return s.CurrentTime` a nondeterministic
+function that the purity gate admitted (and `s["CurrentTime"]` one on main already).
+`ScriptFunc.Call` evaluates with `Evaluator.DisableCurrentTime`, inherited by every evaluation it
+starts, so there a CurrentTime the ad does not define is `UNDEFINED`. It also recovers a cyclic
+argument ad to `ERROR` rather than letting the panic reach the scan. The
+compiled call carries its implementation in `funcInfo.fn`, so all three executors dispatch it through
+`applyFunc` with no table of their own. A call inside a delegated subtree is refused, as a script
+function's is (§2.6).
+
+The semantics, each chosen to have an oracle or a one-line rule:
+
+- `attrs(ad)` orders names by `strings.ToLower` byte order. An ad does not keep one order -- a parsed
+  ad has the order written, an ad that crossed `dbrpc` the order serialized, and a nested ad is a
+  view whose attribute list is the order written, not sorted -- so the order is made a function of
+  the names. §2.5's promise, a materialized snapshot, holds: the result is a fresh list.
+- `sort(list)`: all numbers (int, real, bool as 0/1) by exact value, NaN first; or all strings by
+  `CompareStringsFold`; stable; anything else `ERROR`. The reference engine has no `sort`, so the
+  oracle is ClassAd's own `<=` on adjacent elements plus a permutation check
+  (`FuzzSortIsAnOrderedPermutation`).
+- `sqrt(x)` is `pow(x, 0.5)`, value for value, which gives it `classad.Eval` as its oracle.
+
+**A select and `strcat` compile natively in scripts only**, gated on `compiler.script`. In an
+expression both stay delegated, because making them native there flips `Native()` for queries that
+use them onto columnar paths whose vector executor would decline them per block -- a change to the
+query paths, not to the language, and not one this needed. `strcat`'s chain jumps on each
+**argument**, not on the accumulated value: an ad argument makes the answer `ERROR` without stopping
+the reference, which still evaluates (and can fail on) the arguments after it. Neither has a vector
+lowering: a select produces from an ad, which a `Vec` cannot hold, and `OpStrcatStep` declines the
+batch, which is exact because the per-record path is.
 
 ### 11.3 Corrections — prose above that is now false
 
