@@ -759,6 +759,11 @@ func TestArchiveSealMigrateCountsMergeOutput(t *testing.T) {
 	if a.c.noteSealVerifiedRewrite(sh, seg, cp) {
 		t.Fatal("an output whose build a narrowing and widen-back overlapped was recorded as verified")
 	}
+	// The narrowing narrowed the record too, so the widen back starts a migration of its own.
+	if got := a.c.loadSealProgress(); got == nil || got.Stamp == a.c.sealMigrationStamp() {
+		t.Fatal("the progress record still names the policy a narrowing and widen-back overlapped")
+	}
+	a.c.saveSealProgress(&sealProgress{Version: sealProgressVersion, Stamp: a.c.sealMigrationStamp(), RetiredBelow: 1})
 	cp = a.c.captureSealRewrite()
 	if !a.c.noteSealVerifiedRewrite(sh, seg, cp) {
 		t.Fatal("an output built under one policy throughout was not recorded")

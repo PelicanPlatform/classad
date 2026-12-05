@@ -105,6 +105,77 @@ func readPersistedTimeTravel(dir string) *collections.TimeTravelOptions {
 	return cfg.timeTravelOptions()
 }
 
+// openSealing is the sealing policy and configured index set a mutable table opens with.
+type openSealing struct {
+	// encrypted is the explicit encrypted-attribute set.
+	encrypted []string
+	// categorical and value are cfg's configured indexes without the attributes encrypted seals;
+	// sealedIndexes names the ones left out.
+	categorical, value, sealedIndexes []string
+	// widened reports that configuration added names to a persisted set, which the open then
+	// persists, so that removing them from configuration later does not narrow the policy.
+	widened bool
+}
+
+// openSealingFor resolves the policy dir's collection opens with: the configured explicit set
+// together with the persisted one, which a runtime SetEncryptedAttrs wrote.
+//
+// The open has to start under the policy the table will run under. Open certifies the store against
+// the seal-migration marker and NARROWS the marker to the set it was given, since records written
+// under a narrower set may hold the dropped attributes in the clear. When the open used one set and
+// loadIndexConfig then installed another, the marker was narrowed and widened back on every open, and
+// the migration found it covering less than the policy and rewrote every segment on a trained
+// dictionary each time. So the whole policy is decided here, and loadIndexConfig leaves it alone.
+//
+// The two sets are united. Configuration can widen the policy -- an attribute added to it is sealed,
+// and the next open's migration seals what was stored before -- but cannot narrow what an operator set
+// at runtime; narrowing is an explicit SetEncryptedAttrs. The persisted set is left out only when it
+// names an attribute the persisted index set also names, which SetEncryptedAttrs never produces and
+// loadIndexConfig always refused.
+//
+// Sealing wins over a configured index, as it does on an archive's open: a sealed value is stored
+// opaque and can never satisfy an index, Open refuses the overlap outright, and loadIndexConfig would
+// drop the index anyway (its reconciliation keeps only the persisted index set, and addIndex skips a
+// sealed attribute).
+func openSealingFor(cfg Config) openSealing {
+	pol := openSealing{encrypted: cfg.EncryptedAttrs}
+	if cfg.Dir != "" {
+		if p, _, ok := readConfigFile[persistedIndexConfig](cfg.Dir, indexConfigFile); ok && len(p.Encrypted) > 0 &&
+			!anyIndexed(p.Encrypted, p.Categorical, p.Value) {
+			pol.encrypted = mergeNames(append([]string(nil), p.Encrypted...), cfg.EncryptedAttrs)
+			pol.widened = len(pol.encrypted) > len(p.Encrypted)
+		}
+	}
+	policy := sealingPolicy(pol.encrypted)
+	sealed := func(n string) bool {
+		root, _, _ := strings.Cut(n, ".") // a path index reads through its root attribute
+		return policy(root)
+	}
+	pol.categorical, pol.sealedIndexes = splitSealed(cfg.CategoricalAttrs, sealed, nil)
+	pol.value, pol.sealedIndexes = splitSealed(cfg.ValueAttrs, sealed, pol.sealedIndexes)
+	return pol
+}
+
+// anyIndexed reports whether any of names (case-insensitive) is an index in one of the lists, or the
+// root of a path index there.
+func anyIndexed(names []string, lists ...[]string) bool {
+	indexed := map[string]struct{}{}
+	for _, list := range lists {
+		for _, n := range list {
+			indexed[strings.ToLower(n)] = struct{}{}
+			if root, _, isPath := strings.Cut(n, "."); isPath {
+				indexed[strings.ToLower(root)] = struct{}{}
+			}
+		}
+	}
+	for _, n := range names {
+		if _, ok := indexed[strings.ToLower(n)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // saveIndexConfig writes the current index + hot-set configuration atomically.
 // Best-effort: a write failure is ignored (the configuration is still live for
 // this run; only its persistence is lost).
@@ -258,12 +329,10 @@ func (db *DB) loadIndexConfig() {
 	if len(cfg.SchemaRequire) > 0 {
 		db.c.AddSchemaRequireAttrs(cfg.SchemaRequire...)
 	}
-	// Restore the runtime encryption policy over the reconciled indexes. Best-effort:
-	// ignored if encryption is disabled on this open (no data key) or an attribute has
-	// since become indexed. Private attributes are always encrypted regardless.
-	if len(cfg.Encrypted) > 0 {
-		_ = db.c.SetEncryptedAttrs(cfg.Encrypted) //nolint:errcheck // best-effort, as the comment above says
-	}
+	// The runtime encryption policy (cfg.Encrypted) is not restored here: the open already
+	// installed it, together with the configured set (see openSealingFor). Installing it again
+	// narrowed the configured names away and widened the marker's set back, which reran the
+	// seal migration on every open.
 }
 
 // autoHotNames is the live hot set minus the human tier: what a demand-driven refresh added.

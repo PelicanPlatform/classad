@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -8,7 +9,10 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/PelicanPlatform/classad/collections"
 )
 
 // A Catalog is a set of named tables, each an independent ClassAd store (its own
@@ -40,8 +44,9 @@ type Catalog struct {
 
 	// onSealMigration and sealWorkers are carried from CatalogConfig so every table opened through this
 	// catalog reports its one-off migration, named (see CatalogConfig.OnSealMigration).
-	onSealMigration func(table string, segments int)
-	sealWorkers     int
+	onSealMigration       func(table string, segments int)
+	onSealMigrationResult func(table string, r collections.MigrateSealedResult)
+	sealWorkers           int
 
 	mu       sync.Mutex
 	tables   map[string]*DB
@@ -125,6 +130,12 @@ type CatalogConfig struct {
 	// Called from the goroutine that opened that table, so it may run concurrently (see OnOpenStep).
 	OnSealMigration func(table string, segments int)
 
+	// OnSealMigrationResult, when set, is called for each table whose open ran a seal migration, with its
+	// full report (see Config.OnSealMigrationResult): a pass that did not finish is resumed by the next
+	// open, which a daemon calling the cost one-time needs to know. Called concurrently, like
+	// OnSealMigration.
+	OnSealMigrationResult func(table string, r collections.MigrateSealedResult)
+
 	// SealMigrationWorkers bounds the concurrent segment rewrites within one table's migration (see
 	// collections.MigrateSealedAttrs). 0 takes a per-table default. Tables are already opened in
 	// parallel, so this multiplies with that.
@@ -157,63 +168,117 @@ func OpenCatalog(dir string) (*Catalog, error) {
 	return OpenCatalogConfig(CatalogConfig{Dir: dir})
 }
 
-// OpenCatalogConfig opens the catalog rooted at cfg.Dir, recovering any tables from
-// <dir>/tables/ and applying cfg's encryption at rest to each. Dir == "" makes an
-// in-memory catalog whose tables do not persist.
-// openConcurrently opens each name with open, bounded, and returns the results in input order.
+// catalogOpen is one table or archive directory OpenCatalogConfig opens, and what opening it produced.
+type catalogOpen struct {
+	kind, name string // kind is "table" or "archive", as OnOpenStep reports it
+	table      *DB
+	archive    *ArchiveTable
+}
+
+func (o catalogOpen) close() {
+	if o.table != nil {
+		_ = o.table.Close()
+	}
+	if o.archive != nil {
+		_ = o.archive.Close()
+	}
+}
+
+// openConcurrently opens every entry with open, bounded, and returns the results in input order.
 //
 // Catalog open used to be a serial loop, and it was the whole of one deployment's 15s startup. Nothing in the
 // loop depends on the previous iteration, and each open is I/O plus mmap plus a key-directory load -- latency
 // that overlaps rather than CPU that contends -- so the wall clock is the slowest table instead of the sum.
 //
+// Tables and archives share one pool. They were opened as two -- every table, then every archive -- so a
+// table whose open ran long (a seal migration rewriting it, minutes on a large job queue) held every archive
+// back until it finished, and the start took the sum of the slowest of each instead of the slowest of all.
+//
 // Bounded rather than one goroutine per table: a few hundred tables opening at once would storm the page cache
-// and the file-descriptor table for no gain, since past a handful the work is queued at the device anyway.
+// and the file-descriptor table for no gain, since past a handful the work is queued at the device anyway. The
+// bound has a floor, because it is a count of opens in flight and not of CPUs: with GOMAXPROCS at 1 or 2 (a
+// CPU quota) one long CPU-bound open would otherwise leave no slot for the others, which are mostly waiting
+// on I/O.
+//
+// Once one open fails the catalog is not opening, so entries not yet started are skipped. Ones already running
+// are waited for: an open takes no context to cancel it, and the handle it returns has to be closed.
 //
 // On failure it closes whatever it already opened, because those handles are not in the catalog's maps yet and
-// closeAll cannot reach them, and it returns the error from the LOWEST index so the message a caller sees does
-// not depend on which goroutine lost the race.
-func openConcurrently[T any](names []string, kind string, onStep func(kind, name string, d time.Duration),
-	open func(name string) (T, error), closeOne func(T)) ([]T, error) {
-	out := make([]T, len(names))
-	errs := make([]error, len(names))
+// closeAll cannot reach them, and it returns the error from the LOWEST index that failed (rather than was
+// skipped), so the message a caller sees does not depend on which goroutine lost the race.
+func openConcurrently(entries []catalogOpen, onStep func(kind, name string, d time.Duration),
+	open func(e *catalogOpen) error) ([]catalogOpen, error) {
+	out := append([]catalogOpen(nil), entries...)
+	errs := make([]error, len(entries))
 	limit := runtime.GOMAXPROCS(0)
-	if limit > 8 {
-		limit = 8
+	if limit > catalogOpenMax {
+		limit = catalogOpenMax
 	}
-	if limit < 1 {
-		limit = 1
+	if limit < catalogOpenMin {
+		limit = catalogOpenMin
 	}
 	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
-	for i, name := range names {
+	var failed atomic.Bool
+	// Started in input order, each once a slot is free, so a failure stops the ones not yet started.
+	for i := range out {
+		sem <- struct{}{}
+		if failed.Load() {
+			// The catalog is not opening: do not start an open only to close it. Ones already
+			// running are waited for below -- an open takes no context, and its handle has to be
+			// closed.
+			<-sem
+			for j := i; j < len(out); j++ {
+				errs[j] = errOpenSkipped
+			}
+			break
+		}
 		wg.Add(1)
-		go func(i int, name string) {
+		go func(i int) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			start := time.Now()
-			v, err := open(name)
-			if onStep != nil {
-				onStep(kind, name, time.Since(start))
+			err := open(&out[i])
+			errs[i] = err
+			if err != nil {
+				failed.Store(true) // before the slot is released, so the next start sees it
 			}
-			out[i], errs[i] = v, err
-		}(i, name)
+			if onStep != nil {
+				onStep(out[i].kind, out[i].name, time.Since(start))
+			}
+		}(i)
 	}
 	wg.Wait()
 	for i, err := range errs {
-		if err == nil {
+		if err == nil || errors.Is(err, errOpenSkipped) {
 			continue
 		}
-		for j, v := range out {
+		for j := range out {
 			if errs[j] == nil {
-				closeOne(v)
+				out[j].close()
 			}
 		}
-		return nil, fmt.Errorf("%s %q: %w", kind, names[i], err)
+		return nil, fmt.Errorf("%s %q: %w", out[i].kind, out[i].name, err)
 	}
 	return out, nil
 }
 
+// errOpenSkipped marks an entry openConcurrently did not open because another had already failed.
+var errOpenSkipped = errors.New("catalog: open skipped after another failed")
+
+// catalogOpenHook is a test seam, run at the start of each table's or archive's open in
+// OpenCatalogConfig. Production leaves it nil.
+var catalogOpenHook func(kind, name string)
+
+// The bounds on catalog opens in flight (see openConcurrently).
+const (
+	catalogOpenMin = 4
+	catalogOpenMax = 8
+)
+
+// OpenCatalogConfig opens the catalog rooted at cfg.Dir, recovering any tables from
+// <dir>/tables/ and archives from <dir>/archives/, and applying cfg's encryption at rest to
+// each. Dir == "" makes an in-memory catalog whose tables do not persist.
 func OpenCatalogConfig(cfg CatalogConfig) (*Catalog, error) {
 	cat := &Catalog{
 		dir: cfg.Dir, tables: map[string]*DB{}, archives: map[string]*ArchiveTable{},
@@ -222,14 +287,15 @@ func OpenCatalogConfig(cfg CatalogConfig) (*Catalog, error) {
 		exporters:        map[string]ExporterDef{},
 		memExporterState: map[string][]byte{},
 		poolKeys:         cfg.PoolKeys, encAttrs: cfg.EncryptedAttrs,
-		queryPar:          cfg.QueryParallelism,
-		disableReadVerify: cfg.DisableReadVerification,
-		onSealMigration:   cfg.OnSealMigration,
-		sealWorkers:       cfg.SealMigrationWorkers,
-		deltaMax:          cfg.DeltaMax,
-		deltaMaxFor:       cfg.DeltaMaxFor,
-		watchRetain:       cfg.WatchRetain,
-		watchRetainFor:    cfg.WatchRetainFor,
+		queryPar:              cfg.QueryParallelism,
+		disableReadVerify:     cfg.DisableReadVerification,
+		onSealMigration:       cfg.OnSealMigration,
+		onSealMigrationResult: cfg.OnSealMigrationResult,
+		sealWorkers:           cfg.SealMigrationWorkers,
+		deltaMax:              cfg.DeltaMax,
+		deltaMaxFor:           cfg.DeltaMaxFor,
+		watchRetain:           cfg.WatchRetain,
+		watchRetainFor:        cfg.WatchRetainFor,
 	}
 	if cfg.Dir == "" {
 		return cat, nil
@@ -242,48 +308,47 @@ func OpenCatalogConfig(cfg CatalogConfig) (*Catalog, error) {
 	if err != nil {
 		return nil, fmt.Errorf("catalog: reading tables dir: %w", err)
 	}
-	var tableNames []string
+	var todo []catalogOpen
 	for _, e := range entries {
 		if !e.IsDir() || !ValidTableName(e.Name()) {
 			continue // ignore stray directories
 		}
-		tableNames = append(tableNames, e.Name())
+		todo = append(todo, catalogOpen{kind: "table", name: e.Name()})
 	}
-	openedTables, err := openConcurrently(tableNames, "table", cfg.OnOpenStep,
-		func(name string) (*DB, error) { return OpenConfig(cat.tableConfig(filepath.Join(root, name))) },
-		func(d *DB) { _ = d.Close() })
-	if err != nil {
-		cat.closeAll() //nolint:errcheck // already failing; the open error is the one worth reporting
-		return nil, fmt.Errorf("catalog: opening %w", err)
-	}
-	for i, name := range tableNames {
-		cat.tables[name] = openedTables[i]
-	}
-	// Recover archive (history) tables from <dir>/archives/.
+	// Archive (history) tables, from <dir>/archives/, opened alongside the tables.
 	aroot := filepath.Join(cfg.Dir, archivesSubdir)
 	aentries, err := os.ReadDir(aroot)
 	if err != nil && !os.IsNotExist(err) {
-		cat.closeAll() //nolint:errcheck // already failing; the open error is the one worth reporting
 		return nil, fmt.Errorf("catalog: reading archives dir: %w", err)
 	}
-	var archiveNames []string
 	for _, e := range aentries {
 		if !e.IsDir() || !ValidTableName(e.Name()) {
 			continue
 		}
-		archiveNames = append(archiveNames, e.Name())
+		todo = append(todo, catalogOpen{kind: "archive", name: e.Name()})
 	}
-	openedArchives, err := openConcurrently(archiveNames, "archive", cfg.OnOpenStep,
-		func(name string) (*ArchiveTable, error) {
-			return openArchiveTable(filepath.Join(aroot, name), ArchiveConfig{}, cat.archiveSealing())
-		},
-		func(a *ArchiveTable) { _ = a.Close() })
+	opened, err := openConcurrently(todo, cfg.OnOpenStep, func(o *catalogOpen) error {
+		if catalogOpenHook != nil {
+			catalogOpenHook(o.kind, o.name)
+		}
+		var oerr error
+		if o.kind == "table" {
+			o.table, oerr = OpenConfig(cat.tableConfig(filepath.Join(root, o.name)))
+		} else {
+			o.archive, oerr = openArchiveTable(filepath.Join(aroot, o.name), ArchiveConfig{}, cat.archiveSealing())
+		}
+		return oerr
+	})
 	if err != nil {
 		cat.closeAll() //nolint:errcheck // already failing; the open error is the one worth reporting
 		return nil, fmt.Errorf("catalog: opening %w", err)
 	}
-	for i, name := range archiveNames {
-		cat.archives[name] = openedArchives[i]
+	for _, o := range opened {
+		if o.table != nil {
+			cat.tables[o.name] = o.table
+		} else {
+			cat.archives[o.name] = o.archive
+		}
 	}
 	// Recover materialized views from <dir>/views/. A view's DATA is not persisted; only
 	// its definition is, so each view is rebuilt from its base table here. This runs after
@@ -323,6 +388,10 @@ func (cat *Catalog) tableConfig(dir string) Config {
 			name = "(in-memory)"
 		}
 		cfg.OnSealMigration = func(segments int) { cat.onSealMigration(name, segments) }
+	}
+	if cat.onSealMigrationResult != nil {
+		name := filepath.Base(dir)
+		cfg.OnSealMigrationResult = func(r collections.MigrateSealedResult) { cat.onSealMigrationResult(name, r) }
 	}
 	return cfg
 }

@@ -133,6 +133,15 @@ func (r *dictReg) install(id uint32, codec Codec, pin *dictPin) {
 	r.mu.Unlock()
 }
 
+// reserveFrom makes id the lowest id register can assign from here on, if it is not already.
+func (r *dictReg) reserveFrom(id uint32) {
+	r.mu.Lock()
+	if id > r.next {
+		r.next = id
+	}
+	r.mu.Unlock()
+}
+
 // prune removes every registered dictionary except id 0 (the base codec) and those
 // keep returns true for, unlinking each removed id's on-disk .zst. Without pruning the
 // registry grows by one codec per retrain FOREVER -- each an un-Closed zstd
@@ -493,7 +502,34 @@ func (c *Collection) loadDicts(dictsDir string) (latest uint32, err error) {
 			latest = id
 		}
 	}
+	// Ids are issued above every one still on disk, not only above the live ones. A dictionary
+	// retired to attic/ or kept in backup/ under an id that is reissued is a different dictionary
+	// under the same name: the seal migration could not tell the clean new one from the old one,
+	// which may hold plaintext samples, nor delete the old copies while the id is live.
+	c.dicts.reserveFrom(maxDictIDIn(filepath.Join(dictsDir, "attic"), filepath.Join(dictsDir, dictBackupDir)) + 1)
 	return latest, nil
+}
+
+// maxDictIDIn returns the highest dictionary id named by a file in dirs: "<id>.zst" (dicts/, the
+// attic) or "<id>-<crc>.zst" (backup/). 0 when there is none.
+func maxDictIDIn(dirs ...string) uint32 {
+	var hi uint32
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			var id uint32
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".zst") {
+				continue
+			}
+			if _, err := fmt.Sscanf(e.Name(), "%d", &id); err == nil && id > hi {
+				hi = id
+			}
+		}
+	}
+	return hi
 }
 
 // Open opens a persistent collection under opts.Dir, whose arenas are memory-mapped
@@ -732,6 +768,13 @@ func Open(opts Options) (*Collection, error) {
 	// recovery found durable and record it as each shard's horizon (see horizon.go).
 	if err := c.persistOpenHorizons(); err != nil {
 		return nil, errors.Join(err, c.releaseLoadedSegments())
+	}
+	// Records written from here on are sealed under the policy this open was given; a migration's
+	// progress record naming a wider one is narrowed to it, as the marker is below.
+	if c.SealsValues() {
+		c.sealMarkerMu.Lock()
+		c.narrowSealProgressLocked(c.sealMigrationStamp())
+		c.sealMarkerMu.Unlock()
 	}
 	// A store that opens with no records holds no value in the clear that its policy names, so nothing
 	// columnarized from here on can derive from one until the policy is widened (see computedTrusted).
