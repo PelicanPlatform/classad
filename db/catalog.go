@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/PelicanPlatform/classad/collections"
 )
 
 // A Catalog is a set of named tables, each an independent ClassAd store (its own
@@ -40,8 +42,9 @@ type Catalog struct {
 
 	// onSealMigration and sealWorkers are carried from CatalogConfig so every table opened through this
 	// catalog reports its one-off migration, named (see CatalogConfig.OnSealMigration).
-	onSealMigration func(table string, segments int)
-	sealWorkers     int
+	onSealMigration       func(table string, segments int)
+	onSealMigrationResult func(table string, r collections.MigrateSealedResult)
+	sealWorkers           int
 
 	mu       sync.Mutex
 	tables   map[string]*DB
@@ -124,6 +127,12 @@ type CatalogConfig struct {
 	//
 	// Called from the goroutine that opened that table, so it may run concurrently (see OnOpenStep).
 	OnSealMigration func(table string, segments int)
+
+	// OnSealMigrationResult, when set, is called for each table whose open ran a seal migration, with its
+	// full report (see Config.OnSealMigrationResult): a pass that did not finish is resumed by the next
+	// open, which a daemon calling the cost one-time needs to know. Called concurrently, like
+	// OnSealMigration.
+	OnSealMigrationResult func(table string, r collections.MigrateSealedResult)
 
 	// SealMigrationWorkers bounds the concurrent segment rewrites within one table's migration (see
 	// collections.MigrateSealedAttrs). 0 takes a per-table default. Tables are already opened in
@@ -222,14 +231,15 @@ func OpenCatalogConfig(cfg CatalogConfig) (*Catalog, error) {
 		exporters:        map[string]ExporterDef{},
 		memExporterState: map[string][]byte{},
 		poolKeys:         cfg.PoolKeys, encAttrs: cfg.EncryptedAttrs,
-		queryPar:          cfg.QueryParallelism,
-		disableReadVerify: cfg.DisableReadVerification,
-		onSealMigration:   cfg.OnSealMigration,
-		sealWorkers:       cfg.SealMigrationWorkers,
-		deltaMax:          cfg.DeltaMax,
-		deltaMaxFor:       cfg.DeltaMaxFor,
-		watchRetain:       cfg.WatchRetain,
-		watchRetainFor:    cfg.WatchRetainFor,
+		queryPar:              cfg.QueryParallelism,
+		disableReadVerify:     cfg.DisableReadVerification,
+		onSealMigration:       cfg.OnSealMigration,
+		onSealMigrationResult: cfg.OnSealMigrationResult,
+		sealWorkers:           cfg.SealMigrationWorkers,
+		deltaMax:              cfg.DeltaMax,
+		deltaMaxFor:           cfg.DeltaMaxFor,
+		watchRetain:           cfg.WatchRetain,
+		watchRetainFor:        cfg.WatchRetainFor,
 	}
 	if cfg.Dir == "" {
 		return cat, nil
@@ -323,6 +333,10 @@ func (cat *Catalog) tableConfig(dir string) Config {
 			name = "(in-memory)"
 		}
 		cfg.OnSealMigration = func(segments int) { cat.onSealMigration(name, segments) }
+	}
+	if cat.onSealMigrationResult != nil {
+		name := filepath.Base(dir)
+		cfg.OnSealMigrationResult = func(r collections.MigrateSealedResult) { cat.onSealMigrationResult(name, r) }
 	}
 	return cfg
 }

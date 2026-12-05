@@ -211,6 +211,12 @@ type Config struct {
 	// than leaving an operator to wonder why the first open after an upgrade took longer.
 	OnSealMigration func(segments int)
 
+	// OnSealMigrationResult, if set, is called with the full report of that migration whenever the open
+	// ran one -- including a pass that rewrote nothing, and one that did not finish. Complete false means
+	// the next open resumes it (see collections.MigrateSealedResult), so a daemon reporting the cost as
+	// one-time can say when it is not yet.
+	OnSealMigrationResult func(collections.MigrateSealedResult)
+
 	// SegmentSize overrides the arena segment size in bytes (see collections.Options).
 	// 0 uses the default (8 MiB). A smaller value seals segments sooner -- useful for
 	// tests and for tuning the sealed-segment accelerators (columnar scan, sealed indexes).
@@ -292,8 +298,8 @@ func OpenConfig(cfg Config) (*DB, error) {
 		DisableReadVerification:   cfg.DisableReadVerification,
 		Codec:                     chooseBaseCodec(cfg.Dir), // ZSTD by default for new stores
 		DataKey:                   enc.data(),
-		EncryptedAttrs:            cfg.EncryptedAttrs,
-		SegmentSize:               cfg.SegmentSize, // 0 ⇒ collections default (8 MiB)
+		EncryptedAttrs:            openEncryptedAttrs(cfg), // the persisted policy, if loadIndexConfig would restore it
+		SegmentSize:               cfg.SegmentSize,         // 0 ⇒ collections default (8 MiB)
 		QueryParallelism:          cfg.QueryParallelism,
 		AggMinBytes:               cfg.AggMinBytes,
 		// Process-global shared block-cache budgets (0 ⇒ collections default). Both are set here at DB
@@ -333,8 +339,16 @@ func OpenConfig(cfg Config) (*DB, error) {
 	// It runs at open rather than in the background because a half-protected store is not a state to
 	// serve reads from for an unbounded time. On a store that needs nothing it is one scan of the sealed
 	// segments, and after the first clean pass a marker skips even that (see MigrateSealedAttrs).
-	if n := db.c.MigrateSealedAttrs(cfg.SealMigrationWorkers); n > 0 && cfg.OnSealMigration != nil {
-		cfg.OnSealMigration(n)
+	//
+	// Its progress is reported through collections.OpenProgressHook, as the open's last phase.
+	r := db.c.MigrateSealedAttrsWith(collections.MigrateSealedOptions{
+		Workers: cfg.SealMigrationWorkers, ReportProgress: true,
+	})
+	if r.Rewritten > 0 && cfg.OnSealMigration != nil {
+		cfg.OnSealMigration(r.Rewritten)
+	}
+	if cfg.OnSealMigrationResult != nil && (r.Examined > 0 || !r.Complete) {
+		cfg.OnSealMigrationResult(r)
 	}
 	return db, nil
 }

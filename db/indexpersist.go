@@ -105,6 +105,45 @@ func readPersistedTimeTravel(dir string) *collections.TimeTravelOptions {
 	return cfg.timeTravelOptions()
 }
 
+// openEncryptedAttrs is the explicit encrypted-attribute set to open dir's collection with: the
+// persisted set when loadIndexConfig would restore it, and cfg.EncryptedAttrs otherwise.
+//
+// The open has to start under the policy the table will run under. Open certifies the store against
+// the seal-migration marker and NARROWS the marker to the set it was given, since records written
+// under a narrower set may hold the dropped attributes in the clear. When the persisted set was
+// wider than the configured one, that narrowing was undone a moment later by loadIndexConfig
+// widening back, and the migration then found the marker covering less than the policy and ran
+// again, on every open, rewriting every segment on a trained dictionary.
+//
+// The persisted set is used only where loadIndexConfig's SetEncryptedAttrs would have accepted it:
+// it refuses the whole set if any name is indexed, and Open refuses a set that overlaps a configured
+// index outright.
+func openEncryptedAttrs(cfg Config) []string {
+	if cfg.Dir == "" {
+		return cfg.EncryptedAttrs
+	}
+	p, _, ok := readConfigFile[persistedIndexConfig](cfg.Dir, indexConfigFile)
+	if !ok || len(p.Encrypted) == 0 {
+		return cfg.EncryptedAttrs
+	}
+	indexed := map[string]struct{}{}
+	for _, names := range [][]string{p.Categorical, p.Value, cfg.CategoricalAttrs, cfg.ValueAttrs} {
+		for _, n := range names {
+			indexed[strings.ToLower(n)] = struct{}{}
+			// A path index reads through its root attribute (see collections.checkNotIndexed).
+			if root, _, isPath := strings.Cut(n, "."); isPath {
+				indexed[strings.ToLower(root)] = struct{}{}
+			}
+		}
+	}
+	for _, n := range p.Encrypted {
+		if _, clash := indexed[strings.ToLower(n)]; clash {
+			return cfg.EncryptedAttrs
+		}
+	}
+	return p.Encrypted
+}
+
 // saveIndexConfig writes the current index + hot-set configuration atomically.
 // Best-effort: a write failure is ignored (the configuration is still live for
 // this run; only its persistence is lost).
