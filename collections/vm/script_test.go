@@ -75,6 +75,8 @@ var reductionOperands = []string{
 	`Cpus + 1`, `Cpus / 0`, `Cpus > 2`, `Owner == "alice"`, `Memory ?: 7`,
 	`toUpper(Owner)`, `floor(R)`, `Missing ?: Cpus`, `-Cpus`, `Cpus =?= 4`,
 	`member(Cpus, {1, 4})`, `Cpus * Memory`, `"x"`, `9223372036854775807 + 1`,
+	// An ad and a list of ads, for the select templates; every other template sees them too.
+	`[F = 1; G = Cpus]`, `{[F = 2], 3}`,
 }
 
 var reductionTemplates = []string{
@@ -87,6 +89,14 @@ var reductionTemplates = []string{
 	localA + " + " + localA + " + " + localB, // a local read more than once
 	"toUpper(string(" + localA + "))",
 	"Cpus + " + localA, // an attribute and a local in one expression
+	// strcat is compiled in a script, with its short-circuit: Self is cyclic in the first scope, so
+	// the second template is UNDEFINED where the first argument is and ERROR where it is not.
+	"strcat(" + localA + ", " + localB + ")",
+	"strcat(" + localA + ", Self, " + localB + ")",
+	// A select is compiled in a script. Cpus is not in the ad operands, so it resolves through the
+	// scope the select runs in.
+	localA + ".F",
+	localA + ".Cpus",
 }
 
 // TestScriptReductionCorpus is the reduction law over a hand-picked corpus: undefined and error

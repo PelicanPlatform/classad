@@ -139,6 +139,13 @@ type compiler struct {
 	// why the eager form stays behind this flag rather than becoming how the language works. See
 	// OpMakeList.
 	noAd bool
+
+	// script says this program is a SCRIPT (or a module function), set by NewScript. It gates the
+	// constructs a script compiles natively that an ordinary expression still delegates -- a select,
+	// strcat, and the script built-ins -- so an expression compiled outside a script is lowered
+	// exactly as it was before any of them existed. See OpSelect, OpStrcatStep and
+	// scriptbuiltin.go.
+	script bool
 }
 
 // ins appends an instruction and returns its index (for later backpatching).
@@ -257,6 +264,11 @@ func (c *compiler) emit(expr ast.Expr) {
 		if c.emitStrListMember(v) {
 			return
 		}
+		// strcat is lazy -- it stops at the first undefined or error argument -- so it cannot be a
+		// strict call, and in an expression it is delegated. A script compiles the short-circuit.
+		if c.emitStrcat(v) {
+			return
+		}
 		// Otherwise a STRICT built-in becomes a native call: its arguments are
 		// ordinary compiled expressions and the call itself is a pure value
 		// operation. Everything else falls through to delegation -- a lazy
@@ -265,6 +277,9 @@ func (c *compiler) emit(expr ast.Expr) {
 		// StrictFunction refuses and each of which would be observably wrong as
 		// an eager call (see its comment).
 		if !classad.StrictFunction(v.Name, len(v.Args)) {
+			if c.emitScriptBuiltin(v) {
+				return
+			}
 			c.delegate(expr)
 			return
 		}
@@ -276,6 +291,13 @@ func (c *compiler) emit(expr ast.Expr) {
 		// `alias.Attr` over a declared join alias is a native load; every other select
 		// needs the record, so it delegates with the rest.
 		if c.emitAliasSelect(v) {
+			return
+		}
+		// In a script a select is native, which is what lets it read a local ad. See OpSelect.
+		if c.script {
+			c.emit(v.Record)
+			c.p.selAttrs = append(c.p.selAttrs, v.Attr)
+			c.ins(OpSelect, int32(len(c.p.selAttrs)-1))
 			return
 		}
 		c.delegate(expr)
@@ -319,7 +341,7 @@ func (c *compiler) emit(expr ast.Expr) {
 // else -- MY.x included -- is resolved against the ad as it always was. See evalDelegated.
 //
 //	x = Cpus + 1
-//	result = strcat(x, "!") -- the lazy call is delegated, and reads the LOCAL x
+//	result = random(x) -- random is delegated (it is not deterministic), and reads the LOCAL x
 //
 // THREE POSITIONS STILL CANNOT READ A LOCAL, because they are evaluated by an evaluator of their
 // own that the overlay does not reach: a list literal's elements (lazy -- materialized later, from
@@ -389,6 +411,73 @@ func captureDetail(err error) string {
 		return d.detail()
 	}
 	return err.Error()
+}
+
+// emitStrcat compiles strcat(a0, ..., an-1) in a script to its short-circuit chain, and reports
+// whether it did. See OpStrcatStep for the layout and for why the jump is decided by each argument
+// rather than by the value accumulated so far.
+//
+// strcat is a ClassAd built-in, so no registration can take the name, and it accepts any number of
+// arguments, so there is no arity for the delegated form to answer differently. strcat() is "".
+func (c *compiler) emitStrcat(v *ast.FunctionCall) bool {
+	if !c.script || !strings.EqualFold(v.Name, "strcat") {
+		return false
+	}
+	c.pushConst(classad.NewStringValue(""))
+	jumps := make([]int, 0, len(v.Args))
+	for _, a := range v.Args {
+		c.emit(a)
+		jumps = append(jumps, c.ins(OpStrcatStep, -1))
+	}
+	end := len(c.p.code)
+	for _, j := range jumps {
+		c.patch(j, end)
+	}
+	return true
+}
+
+// emitScriptBuiltin compiles a call to a script built-in, and reports whether the name was one. A
+// wrong argument count is a compile error rather than a run-time ERROR, as every other check a
+// script can make at compile time is; the call still pushes one value so the enclosing expression's
+// operands stay balanced while the error travels to Compile.
+func (c *compiler) emitScriptBuiltin(v *ast.FunctionCall) bool {
+	if !c.script {
+		return false
+	}
+	b := lookupScriptBuiltin(v.Name)
+	if b == nil {
+		return false
+	}
+	if n := len(v.Args); n < b.min || (b.max >= 0 && n > b.max) {
+		if c.capture == nil {
+			c.capture = &ScriptBuiltinArityError{Func: b.name, Min: b.min, Max: b.max, Got: n}
+		}
+		c.ins(OpPushError, 0)
+		return true
+	}
+	for _, a := range v.Args {
+		c.emit(a)
+	}
+	c.p.funcs = append(c.p.funcs, funcInfo{name: b.name, argc: len(v.Args), fn: b.fn})
+	c.ins(OpCallFunc, int32(len(c.p.funcs)-1))
+	return true
+}
+
+// ScriptBuiltinArityError reports a call to a script built-in with the wrong number of arguments.
+type ScriptBuiltinArityError struct {
+	Func     string
+	Min, Max int
+	Got      int
+}
+
+func (e *ScriptBuiltinArityError) Error() string { return "vm: script: " + e.detail() }
+
+func (e *ScriptBuiltinArityError) detail() string {
+	want := fmt.Sprintf("%d", e.Min)
+	if e.Max != e.Min {
+		want = fmt.Sprintf("%d to %d", e.Min, e.Max)
+	}
+	return fmt.Sprintf("%s takes %s argument(s), and this call passes %d", e.Func, want, e.Got)
 }
 
 // emitIfThenElse compiles ifThenElse(cond, t, f) to a branch, and reports whether it did.

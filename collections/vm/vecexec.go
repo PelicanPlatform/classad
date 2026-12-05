@@ -1226,7 +1226,7 @@ func callFuncVec(ev *classad.Evaluator, f funcInfo, s *VecScratch) bool {
 		for j, a := range args {
 			vals[j] = a.valueData(i)
 		}
-		if !dst.setValueData(i, classad.ApplyFunction(ev, f.name, vals)) {
+		if !dst.setValueData(i, applyFunc(ev, f, vals)) {
 			return false
 		}
 	}

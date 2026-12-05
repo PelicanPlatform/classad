@@ -1200,10 +1200,22 @@ func (e *Evaluator) evaluateList(list *ast.ListLiteral) Value {
 }
 
 func (e *Evaluator) evaluateSelectExpr(sel *ast.SelectExpr) Value {
-	// Evaluate the record expression
-	recordVal := e.Evaluate(sel.Record)
+	return e.ApplySelect(e.Evaluate(sel.Record), sel.Attr)
+}
 
-	// Handle undefined and error
+// ApplySelect selects attr from an already-evaluated record value, returning the same value the
+// tree-walking evaluator produces for the equivalent *ast.SelectExpr. It is the select counterpart
+// of ApplySubscript, and evaluateSelectExpr is this function plus the evaluation of the record, so
+// the two cannot hold different ideas of what `.` means.
+//
+// It is NOT `record[attr]`, and the differences are the reason it exists: a list record is
+// projected element by element ({[A=1],[A=2]}.A is {1,2}, where a string subscript of a list is
+// ERROR), and an attribute the record lacks -- or an unscoped name inside the selected value --
+// resolves up e's scope chain, where a subscript evaluates in the record alone.
+//
+// e is the evaluator the record was evaluated with: its scope is what the record's scope is chained
+// to. A scope-less evaluator chains to nothing, so a missing attribute is UNDEFINED.
+func (e *Evaluator) ApplySelect(recordVal Value, attr string) Value {
 	if recordVal.IsUndefined() {
 		return NewUndefinedValue()
 	}
@@ -1217,10 +1229,10 @@ func (e *Evaluator) evaluateSelectExpr(sel *ast.SelectExpr) Value {
 	// the enclosing scope), {1,2,3}.A is {error,error,error} (a non-ad element
 	// selects to error), and {}.A is the empty list.
 	if recordVal.IsList() {
-		return e.projectList(recordVal, sel.Attr)
+		return e.projectList(recordVal, attr)
 	}
 
-	return e.selectAttr(recordVal, sel.Attr)
+	return e.selectAttr(recordVal, attr)
 }
 
 // projectList maps a select over a list's elements.
