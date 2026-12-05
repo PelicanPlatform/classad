@@ -3,6 +3,8 @@ package collections
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"slices"
 	"unsafe"
 )
 
@@ -14,43 +16,65 @@ import (
 // struct, and a large archive keeps millions of blocks resident.
 //
 // The store of a reopened block is SHARED by every block parsed from the same buffer, and never written:
-// it may be the mmap. A block built in memory, or one a merge rewrites, owns a private store instead,
-// which a setter appends to. Writing a stream of a block that does not own its store -- a shared one, or
-// one a copy of the block still points at -- first moves that block's streams into a store of its own
-// (detach), so bytes another block reads are never touched.
+// it may be the mmap. A store has two parts, a read-only BASE and an OWNED tail of bytes appended to it,
+// which a span addresses as one range: offsets below len(base) are in the base, the rest in the tail. A
+// parse's store is all base. A block built in memory owns a store that is all tail.
+//
+// Writing a stream of a block that does not own its store -- a shared one, or one a copy of the block
+// still points at -- first gives the block a store of its own over the SAME base, carrying over only the
+// tail (detach). So rewriting one stream of a parsed block copies that stream and nothing else, and
+// bytes another block reads are never touched.
 
 // colSpan locates one stream in a block's store.
 type colSpan struct{ off, n uint32 }
 
 // colStore is the buffer a block's spans index.
 type colStore struct {
-	b []byte
-	// owner is the one block a setter may append to this store for; nil for a shared store, which
-	// other blocks index or which aliases read-only bytes.
+	base []byte // read only: never written or appended to through the store
+	tail []byte // appended to by setters of owner alone
+	// owner is the one block a setter may append to this store's tail for; nil for a shared store.
 	owner *columnarBlock
 }
 
-// newSharedStore is the store for blocks parsed from buf, which is never written through it. The cap is
-// clipped so nothing could append into the bytes past it.
+// newSharedStore is the store for blocks parsed from buf, which is never written through it.
 func newSharedStore(buf []byte) *colStore {
-	return &colStore{b: buf[:len(buf):len(buf)]}
+	return &colStore{base: buf[:len(buf):len(buf)]}
 }
 
-// spanOf reports where p lies in the store, if it lies wholly inside it. An empty p is the empty span.
+// within reports where p lies in buf, if wholly inside it.
+func within(buf, p []byte) (uint64, bool) {
+	if len(buf) == 0 {
+		return 0, false
+	}
+	start := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	ptr := uintptr(unsafe.Pointer(unsafe.SliceData(p)))
+	if ptr < start {
+		return 0, false
+	}
+	off := ptr - start
+	if off > uintptr(len(buf)) || uintptr(len(p)) > uintptr(len(buf))-off {
+		return 0, false
+	}
+	return uint64(off), true
+}
+
+// spanOf reports where p lies in the store, if it lies wholly inside its base or its tail. An empty p is
+// the empty span.
 func (st *colStore) spanOf(p []byte) (colSpan, bool) {
 	if len(p) == 0 {
 		return colSpan{}, true
 	}
-	if st == nil || len(st.b) == 0 {
+	if st == nil {
 		return colSpan{}, false
 	}
-	base := uintptr(unsafe.Pointer(unsafe.SliceData(st.b)))
-	ptr := uintptr(unsafe.Pointer(unsafe.SliceData(p)))
-	if ptr < base {
-		return colSpan{}, false
+	off, ok := within(st.base, p)
+	if !ok {
+		if off, ok = within(st.tail, p); !ok {
+			return colSpan{}, false
+		}
+		off += uint64(len(st.base))
 	}
-	off := ptr - base
-	if off > uintptr(len(st.b)) || uintptr(len(p)) > uintptr(len(st.b))-off || uint64(off)+uint64(len(p)) > 1<<32-1 {
+	if off+uint64(len(p)) > 1<<32-1 {
 		return colSpan{}, false
 	}
 	return colSpan{off: uint32(off), n: uint32(len(p))}, true
@@ -62,8 +86,13 @@ func (b *columnarBlock) bytesOf(s colSpan) []byte {
 	if s.n == 0 {
 		return nil
 	}
-	end := s.off + s.n
-	return b.store.b[s.off:end:end]
+	st := b.store
+	off, end := int(s.off), int(s.off)+int(s.n)
+	if off >= len(st.base) {
+		off, end = off-len(st.base), end-len(st.base)
+		return st.tail[off:end:end]
+	}
+	return st.base[off:end:end]
 }
 
 // spans lists every span field of the block, for the operations that walk them all.
@@ -73,7 +102,7 @@ func (b *columnarBlock) spans() [15]*colSpan {
 }
 
 // setBytes points span sp at p: in place when p already lies in the block's store (a parse reading its
-// own buffer), else as a copy appended to a store the block owns.
+// own buffer), else as a copy appended to the tail of a store the block owns.
 func (b *columnarBlock) setBytes(sp *colSpan, p []byte) {
 	if s, ok := b.store.spanOf(p); ok {
 		*sp = s
@@ -82,25 +111,22 @@ func (b *columnarBlock) setBytes(sp *colSpan, p []byte) {
 	if b.store == nil || b.store.owner != b {
 		b.detach(len(p))
 	}
-	if uint64(len(b.store.b))+uint64(len(p)) > 1<<32-1 {
+	st := b.store
+	at := uint64(len(st.base)) + uint64(len(st.tail))
+	if at+uint64(len(p)) > 1<<32-1 {
 		panic("collections: a columnar block's streams exceed 4 GiB")
 	}
-	*sp = colSpan{off: uint32(len(b.store.b)), n: uint32(len(p))}
-	b.store.b = append(b.store.b, p...)
+	*sp = colSpan{off: uint32(at), n: uint32(len(p))}
+	st.tail = append(st.tail, p...)
 }
 
-// detach gives the block a private store holding its current streams, with room for extra more bytes.
+// detach gives the block a store of its own over the same base, with a copy of the current tail -- the
+// streams earlier setters appended -- and room for extra more bytes. The base is shared, not copied.
 func (b *columnarBlock) detach(extra int) {
-	sps := b.spans()
-	total := extra
-	for _, sp := range sps {
-		total += int(sp.n)
-	}
-	st := &colStore{b: make([]byte, 0, total), owner: b}
-	for _, sp := range sps {
-		p := b.bytesOf(*sp)
-		*sp = colSpan{off: uint32(len(st.b)), n: uint32(len(p))}
-		st.b = append(st.b, p...)
+	st := &colStore{owner: b}
+	if old := b.store; old != nil {
+		st.base = old.base
+		st.tail = append(make([]byte, 0, len(old.tail)+extra), old.tail...)
 	}
 	b.store = st
 }
@@ -112,7 +138,7 @@ func (b *columnarBlock) setStreams(pairs ...streamInit) {
 	for _, p := range pairs {
 		total += len(p.b)
 	}
-	b.store = &colStore{b: make([]byte, 0, total), owner: b}
+	b.store = &colStore{tail: make([]byte, 0, total), owner: b}
 	for _, p := range pairs {
 		b.setBytes(p.sp, p.b)
 	}
@@ -148,6 +174,10 @@ func (b *columnarBlock) stride() int { return b.layout.bitsStride }
 // blockExt holds what few blocks carry -- computed cells, list columns, a legacy computed region, the
 // cold-tail ids of a block built in memory -- so the common block does not pay for the fields.
 type blockExt struct {
+	// owner is the block that may write this extension. A copy of a block shares it until its first
+	// write, which gives the copy its own (xw).
+	owner *columnarBlock
+
 	// coldIDs are the attribute ids this block's cold tail holds. A segment with no dictionary has
 	// no durable id space of its own, so the section names these instead; see marshalColSegment.
 	coldIDs map[uint32]struct{}
@@ -175,22 +205,33 @@ type blockExt struct {
 	listMoved int
 }
 
-// noExt is what x returns for a block with no extension. Read only: writes go through xw.
-var noExt blockExt
-
-// x returns the block's extension for reading: the zero extension when it has none.
-func (b *columnarBlock) x() *blockExt {
+// x returns the block's extension for reading, as a VALUE: the zero extension when it has none. A value
+// so that a write through it does not compile -- writes go through xw. A per-record path reads b.ext
+// directly rather than copying the extension.
+func (b *columnarBlock) x() blockExt {
 	if b.ext != nil {
-		return b.ext
+		return *b.ext
 	}
-	return &noExt
+	return blockExt{}
 }
 
-// xw returns the block's extension for writing, making it on first use. Like every other block field,
-// it is written only before the block is published.
+// xw returns the block's extension for writing: made on first use, and copied first when the block does
+// not own it (a copy of another block), so a write never reaches another block. Like every other block
+// field, it is written only before the block is published.
 func (b *columnarBlock) xw() *blockExt {
-	if b.ext == nil {
-		b.ext = &blockExt{}
+	switch {
+	case b.ext == nil:
+		b.ext = &blockExt{owner: b}
+	case b.ext.owner != b:
+		o := b.ext
+		b.ext = &blockExt{
+			owner:   b,
+			coldIDs: maps.Clone(o.coldIDs),
+			ccols:   slices.Clone(o.ccols), ccBlob: slices.Clip(o.ccBlob),
+			computed: slices.Clone(o.computed), computedComp: slices.Clip(o.computedComp),
+			listIDs: slices.Clone(o.listIDs), listNames: slices.Clone(o.listNames), listComp: slices.Clip(o.listComp),
+			listMoved: o.listMoved,
+		}
 	}
 	return b.ext
 }
@@ -221,5 +262,9 @@ func (st *colStore) u32At(s colSpan, k int) int {
 		panic(fmt.Sprintf("collections: offset %d out of range for %d entries", k, s.n/4))
 	}
 	p := int(s.off) + int(i)
-	return int(binary.LittleEndian.Uint32(st.b[p : p+4]))
+	if p >= len(st.base) {
+		p -= len(st.base)
+		return int(binary.LittleEndian.Uint32(st.tail[p : p+4]))
+	}
+	return int(binary.LittleEndian.Uint32(st.base[p : p+4]))
 }

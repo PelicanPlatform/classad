@@ -450,9 +450,13 @@ const colComputedColsMagic = 0x4c4f4343 // "CCOL" on disk (little-endian)
 
 // computedColOf returns field idx's computed cells in this block, or nil when it has none.
 func (b *columnarBlock) computedColOf(idx int) *computedCol {
-	for i := range b.x().ccols {
-		if b.x().ccols[i].idx == idx {
-			return &b.x().ccols[i]
+	if b.ext == nil {
+		return nil
+	}
+	ccols := b.ext.ccols
+	for i := range ccols {
+		if ccols[i].idx == idx {
+			return &ccols[i]
 		}
 	}
 	return nil
@@ -500,7 +504,9 @@ func (b *columnarBlock) valueZone(idx int) (blockZone, bool) {
 }
 
 // anyComputed reports whether the block keeps any computed value, in either form.
-func (b *columnarBlock) anyComputed() bool { return len(b.x().ccols) > 0 || len(b.x().computed) > 0 }
+func (b *columnarBlock) anyComputed() bool {
+	return b.ext != nil && (len(b.ext.ccols) > 0 || len(b.ext.computed) > 0)
+}
 
 // slotNode encodes record k's in-column value of field idx as a scalar literal node.
 func (b *columnarBlock) slotNode(k, idx int, bc *blockCache) ([]byte, bool) {
@@ -889,9 +895,13 @@ type computedEntry struct {
 
 // computedEntryOf returns field idx's section in the block's legacy computed region.
 func (b *columnarBlock) computedEntryOf(idx int) (computedEntry, bool) {
-	i := sort.Search(len(b.x().computed), func(i int) bool { return b.x().computed[i].idx >= idx })
-	if i < len(b.x().computed) && b.x().computed[i].idx == idx {
-		return b.x().computed[i], true
+	if b.ext == nil {
+		return computedEntry{}, false
+	}
+	es := b.ext.computed
+	i := sort.Search(len(es), func(i int) bool { return es[i].idx >= idx })
+	if i < len(es) && es[i].idx == idx {
+		return es[i], true
 	}
 	return computedEntry{}, false
 }
@@ -900,7 +910,11 @@ func (b *columnarBlock) computedEntryOf(idx int) (computedEntry, bool) {
 // false when the cell is not computed -- or when its value cannot be read, which a caller treats exactly
 // the same way, since the record still holds the expression.
 func (b *columnarBlock) computedNode(k, idx int, bc *blockCache) ([]byte, bool) {
-	if len(b.x().ccols) > 0 {
+	x := b.ext
+	if x == nil {
+		return nil, false
+	}
+	if len(x.ccols) > 0 {
 		cc := b.computedColOf(idx)
 		if cc == nil || k < 0 || k >= b.n {
 			return nil, false
@@ -910,7 +924,7 @@ func (b *columnarBlock) computedNode(k, idx int, bc *blockCache) ([]byte, bool) 
 		}
 		return b.slotNode(k, idx, bc)
 	}
-	if len(b.x().computed) == 0 {
+	if len(x.computed) == 0 {
 		return nil, false
 	}
 	e, ok := b.computedEntryOf(idx)
@@ -1055,13 +1069,16 @@ func readComputedTrailerPrefix(rest []byte, cs *colSegment, exact bool) (int, bo
 		return 0, false
 	}
 	for i, b := range cs.blocks {
-		if cols[i] != nil {
+		switch {
+		case cols[i] != nil:
 			x := b.xw()
 			x.ccols, x.ccBlob = cols[i], comps[i]
-			continue
+		case len(entries[i]) > 0:
+			x := b.xw()
+			x.computedComp, x.computed = comps[i], entries[i]
 		}
-		x := b.xw()
-		x.computedComp, x.computed = comps[i], entries[i]
+		// A block with neither keeps no extension for them: the trailer lists every block of a segment
+		// in which any one computed a value.
 	}
 	return c.i, true
 }
