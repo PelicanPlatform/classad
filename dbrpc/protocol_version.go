@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 15
+const ProtocolVersion = 16
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -167,6 +167,11 @@ const (
 	// same frames. Postdates advertisement, so silence is a no; a silent peer is still probed, and
 	// refuses with ErrAggExprUnsupported.
 	FeatAggExpr Feature = "aggexpr"
+
+	// FeatQuantiles is the distribution aggregates: exact MEDIAN and PERCENTILE, APPROX_MEDIAN,
+	// APPROX_PERCENTILE and STDDEV (db.AggMedian ... db.AggStddev), on the expression opcodes.
+	// Postdates advertisement, so silence is a no; a silent peer is probed, and refuses.
+	FeatQuantiles Feature = "quantiles"
 
 	// FeatJoinAgg is the GROUP BY over a join's rows, reduced in the store (opJoinAgg).
 	// Postdates advertisement, so silence is a no.
@@ -316,6 +321,7 @@ var serverFeatures = []Feature{
 	FeatWireNames,
 	FeatGroupExpr,
 	FeatAggExpr,
+	FeatQuantiles,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar

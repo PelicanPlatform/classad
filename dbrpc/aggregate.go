@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -35,6 +36,13 @@ const (
 	// rides the extended opcodes for the same reason AggCountDistinct does, so a server that
 	// does not know it refuses rather than answering the column with something else.
 	AggApproxCountDistinct = db.AggApproxCountDistinct
+	// The distribution aggregates (see db.AggMedian). They ride only the expression opcodes,
+	// which carry AggSpec.Param, and are refused against a server without FeatQuantiles.
+	AggMedian           = db.AggMedian
+	AggPercentile       = db.AggPercentile
+	AggApproxMedian     = db.AggApproxMedian
+	AggApproxPercentile = db.AggApproxPercentile
+	AggStddev           = db.AggStddev
 )
 
 // Aggregate runs a server-side GROUP BY: the server buckets the constraint match
@@ -262,19 +270,39 @@ var ErrGroupExprUnsupported = errors.New("dbrpc: server does not support groupin
 // Arg alone would aggregate a different value; there is no fallback.
 var ErrAggExprUnsupported = errors.New("dbrpc: server does not support an expression as an aggregate argument")
 
-// hasAggExpr reports whether any aggregate's argument is an expression.
+// hasAggExpr reports whether any aggregate needs the expression frame: an argument expression,
+// or a distribution aggregate (db.AggMedian and after), which only that frame refuses on a server
+// that does not know it.
 func hasAggExpr(aggs []AggSpec) bool {
 	for _, a := range aggs {
-		if a.Expr != "" {
+		if a.Expr != "" || a.Func >= db.AggMedian && a.Func <= db.AggStddev {
 			return true
 		}
 	}
 	return false
 }
 
+// hasQuantile reports whether any aggregate is a distribution aggregate.
+func hasQuantile(aggs []AggSpec) bool {
+	for _, a := range aggs {
+		if a.Func >= db.AggMedian && a.Func <= db.AggStddev {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrQuantileUnsupported is returned when a request asks for MEDIAN, PERCENTILE, their
+// approximate forms or STDDEV and the server advertised its features without FeatQuantiles.
+var ErrQuantileUnsupported = errors.New("dbrpc: server does not support MEDIAN/PERCENTILE/STDDEV aggregates")
+
 // refuseUnservableAggExpr stops an expression-argument request to a server that advertised its
 // features without FeatAggExpr. A silent server is probed, and refuses with the same error.
 func (c *Client) refuseUnservableAggExpr(aggs []AggSpec) error {
+	if hasQuantile(aggs) && c.Supports(FeatQuantiles) == SupportNo {
+		return fmt.Errorf("%w: the server advertised its features and this was not among them",
+			ErrQuantileUnsupported)
+	}
 	if hasAggExpr(aggs) && c.Supports(FeatAggExpr) == SupportNo {
 		return fmt.Errorf("%w: the server advertised its features and this was not among them",
 			ErrAggExprUnsupported)
@@ -438,15 +466,26 @@ func readAggSpecs(r *reader, reqID uint64, write func([]byte), form aggSpecForm)
 		}
 		if form >= aggSpecExpr {
 			aggs[i].Expr = r.str()
-			if n := r.u8(); n != 0 {
-				write(respErr(reqID, "this server takes no aggregate parameters"))
-				return nil, false
-			}
 			// The older frames answer an unknown function "undefined"; this one refuses it, so a
 			// function added later on this opcode cannot be silently misread by this server.
-			if aggs[i].Func > db.AggApproxCountDistinct {
+			if aggs[i].Func > db.AggStddev {
 				write(respErr(reqID, fmt.Sprintf("unknown aggregate function %d", aggs[i].Func)))
 				return nil, false
+			}
+			// A function taking a constant second argument carries exactly one parameter, and
+			// every other function none.
+			n := int(r.u8())
+			want := 0
+			if aggs[i].Func.TakesParam() {
+				want = 1
+			}
+			if n != want {
+				write(respErr(reqID, fmt.Sprintf("aggregate function %d takes %d parameter(s), not %d",
+					aggs[i].Func, want, n)))
+				return nil, false
+			}
+			if want == 1 {
+				aggs[i].Param = math.Float64frombits(r.u64())
 			}
 		}
 	}
@@ -564,7 +603,12 @@ func putAggSpecs(b []byte, aggs []AggSpec, form aggSpecForm) []byte {
 			b = putStr(b, a.UserFunc)
 		}
 		if form >= aggSpecExpr {
-			b = putU8(putStr(b, a.Expr), 0)
+			b = putStr(b, a.Expr)
+			if a.Func.TakesParam() {
+				b = putU64(putU8(b, 1), math.Float64bits(a.Param))
+			} else {
+				b = putU8(b, 0)
+			}
 		}
 	}
 	return b

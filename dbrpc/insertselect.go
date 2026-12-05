@@ -88,6 +88,9 @@ func (c *Client) InsertSelect(ctx context.Context, target, source, constraint st
 	// A group or argument expression rides opInsertSelectExpr, whose frame has a field for each;
 	// the original frame would group or aggregate by Attr/Arg alone.
 	exprs := hasGroupExpr(groups) || hasAggExpr(aggs)
+	if err := c.refuseUnservableAggExpr(aggs); err != nil {
+		return 0, err
+	}
 	if exprs && c.Supports(FeatAggExpr) == SupportNo {
 		return 0, fmt.Errorf("%w: the server advertised its features and this was not among them",
 			ErrAggExprUnsupported)

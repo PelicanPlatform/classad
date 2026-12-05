@@ -309,6 +309,7 @@
 0.0 TestDeriveKeyUsesTheGroupingRelation
 0.0 TestDeriveKeysDistinctRows
 0.0 TestDeriveKeysRefusesCollidingRows
+2.5 TestDistributionAggregatesVectorized
 0.6 TestDropTableDoesNotWaitForReaders
 9.9 TestDropTableUnderReaders
 0.0 TestDropTableUnderReadersChild
@@ -322,6 +323,8 @@
 10.8 TestEstVisitedTracksTheRead
 1.4 TestEvalConstraintCountsCorrectly
 0.0 TestEveryAccumulatorStartsFromTheIdentity
+0.6 TestExactQuantileCapRefuses
+0.0 TestExactQuantileSemantics
 4.8 TestExplainJoinAgreesWithTheJoinItDescribes
 4.8 TestExplainJoinBoundIsAboveWhatAProbeLeavesHeld
 4.8 TestExplainJoinBoundIsTheSumOfItsSteps
@@ -474,6 +477,7 @@
 0.0 TestMatchFoldRequiresStaticReads
 0.0 TestMergeAcrossManyPartialStates
 0.0 TestMergeRefusesAForeignAccumulator
+0.0 TestMomentsMerge
 0.0 TestMultipleIndependentTransactions
 0.9 TestMutableBucketedGroupMatchesScan
 1.4 TestMutableGroupedFromColumnsMatchesScan
@@ -532,6 +536,7 @@
 0.1 TestPrivateAttrsSealedWithoutPoolKeys
 2.3 TestProbeGateRefusesToNarrowAPreservedSide
 0.0 TestPutOverwriteAndDelete
+0.1 TestQuantileSketchMergeIsOrderFree
 0.0 TestQueryAndMatchSorted
 2.1 TestQueryColumnsMatchesEvaluation
 2.4 TestQueryColumnsRedactedWithholdsSealedValues

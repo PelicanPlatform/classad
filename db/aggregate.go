@@ -116,7 +116,44 @@ const (
 	// server too old to know it refuses the query instead of returning "undefined" for the
 	// column.
 	AggApproxCountDistinct
+
+	// The distribution aggregates. Each skips a value that is not a number (undefined, error,
+	// a string, a boolean), as SUM does, and is undefined over a group with no number. They
+	// sit past AggApproxCountDistinct, so a request carrying one rides only the expression
+	// opcodes, which refuse a function they do not know rather than answering it undefined.
+	//
+	// AggMedian is the exact median, as Python's statistics.median computes it: the middle
+	// value of the sorted numbers, or the mean of the middle two for an even count (a real).
+	// AggPercentile is the exact value ranked floor(Param*n) in the sorted numbers, the rank
+	// clamped to [0, n-1]; Param is the fraction, 0.25 for the first quartile. Both keep every
+	// number of the group until the end, bounded by MaxQuantileValues per query: a query past
+	// it is REFUSED (ErrQuantileValuesCap), never answered from a sample.
+	AggMedian
+	AggPercentile
+	// AggApproxMedian and AggApproxPercentile answer the same ranks from a mergeable sketch
+	// (see quantileSketch) in bounded memory: within ApproxQuantileRelErr, relatively, of the
+	// value of that rank. AggApproxMedian ranks floor(n/2), so for an even count it is the upper
+	// middle value, not the mean of the two.
+	AggApproxMedian
+	AggApproxPercentile
+	// AggStddev is the sample standard deviation, sqrt((Σx² - (Σx)²/n) / (n-1)), from the
+	// count, sum and sum of squares; undefined for fewer than two numbers.
+	AggStddev
 )
+
+// takesParam reports whether f takes AggSpec.Param.
+func (f AggFunc) takesParam() bool { return f == AggPercentile || f == AggApproxPercentile }
+
+// TakesParam reports whether f takes a second, constant argument (AggSpec.Param).
+func (f AggFunc) TakesParam() bool { return f.takesParam() }
+
+// MaxQuantileValues bounds the numbers the exact distribution aggregates (AggMedian,
+// AggPercentile) keep across one query. A variable so a test can lower it.
+var MaxQuantileValues = 10_000_000
+
+// ErrQuantileValuesCap reports an exact median or percentile asked over more numbers than
+// MaxQuantileValues. The approximate forms answer the same question in bounded memory.
+var ErrQuantileValuesCap = errors.New("an exact MEDIAN/PERCENTILE would keep more values than it may")
 
 // ErrListAggregateNeedsBound reports a list-valued aggregate asked for where no bound on it
 // can be stated. It is not a statement that the aggregate is unavailable -- see AggList --
@@ -160,6 +197,10 @@ type AggSpec struct {
 	// attribute. The paths that take an AggSpec without scanning a table (join aggregates,
 	// top-k rows) refuse it rather than read Arg.
 	Expr string
+
+	// Param is the constant second argument of a function that takes one (AggFunc.TakesParam):
+	// the fraction of AggPercentile and AggApproxPercentile, in [0, 1]. Zero for every other.
+	Param float64
 }
 
 // hasAggExpr reports whether any aggregate's argument is an expression.
@@ -525,6 +566,12 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 		if a.Func == AggApproxCountDistinct && a.Arg == "*" {
 			return nil, fmt.Errorf("APPROX_COUNT_DISTINCT(*) is not meaningful; name an attribute")
 		}
+		if a.Func >= AggMedian && a.Func <= AggStddev && a.Arg == "*" && a.Expr == "" {
+			return nil, fmt.Errorf("a distribution aggregate over * is not meaningful; name an attribute or an expression")
+		}
+		if a.Func.takesParam() && (math.IsNaN(a.Param) || a.Param < 0 || a.Param > 1) {
+			return nil, fmt.Errorf("a percentile's fraction must be in [0, 1], not %v", a.Param)
+		}
 		// LIST(*) has the same problem COUNT(DISTINCT *) has: the rows of a group are
 		// not a value, so there is nothing for the list to hold. Refused rather than
 		// read as "the whole row", which is a thing this cannot produce.
@@ -580,6 +627,7 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 	// allocating a slice per row; a group keeps its own copy only when created.
 	groups := map[string]*groupState{}
 	var order []string
+	quantileKept := 0
 	scratch := make([]string, nGroup)
 	rowGroup := make([]classad.Value, nGroup) // this row's value of each group column
 	for vals := range seq {
@@ -642,7 +690,15 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 			case aggCol[i] >= 0:
 				v = vals[aggCol[i]]
 			}
-			gs.accs[i].update(a, v, maxList)
+			if gs.accs[i].update(a, v, maxList) {
+				// An exact median or percentile kept one more number: refuse past the cap
+				// rather than truncate, before the memory is spent.
+				quantileKept++
+				if quantileKept > MaxQuantileValues {
+					return nil, fmt.Errorf("%w (%d); use APPROX_MEDIAN / APPROX_PERCENTILE, "+
+						"or narrow the query", ErrQuantileValuesCap, MaxQuantileValues)
+				}
+			}
 		}
 	}
 
@@ -747,6 +803,9 @@ type aggAcc struct {
 	// one request can carry both forms over the same attribute -- which is how a caller
 	// checks what the estimate costs it on its own data.
 	approx *approxDistinctAcc
+	// sketch is the approximate distribution aggregates' state, and moments AggStddev's.
+	sketch  *quantileSketch
+	moments moments
 	// elided counts the values a bounded aggregate did not keep (AggList past its cap).
 	// Counted rather than merely dropped, because a cut list and a short one are the same
 	// bytes and the caller has to be able to tell them apart.
@@ -754,11 +813,12 @@ type aggAcc struct {
 }
 
 // update folds one row's already-resolved argument value v into the accumulator.
-// For COUNT(*) (spec.Arg == "*") v is ignored.
-func (a *aggAcc) update(spec AggSpec, v classad.Value, maxList int) {
+// For COUNT(*) (spec.Arg == "*") v is ignored. It reports whether an exact distribution
+// aggregate kept the value, which the caller counts against MaxQuantileValues.
+func (a *aggAcc) update(spec AggSpec, v classad.Value, maxList int) bool {
 	a.rows++
-	if spec.Arg == "*" {
-		return
+	if spec.Arg == "*" && spec.Expr == "" {
+		return false
 	}
 	defined := !v.IsUndefined() && !v.IsError()
 	if defined {
@@ -797,9 +857,26 @@ func (a *aggAcc) update(spec AggSpec, v classad.Value, maxList int) {
 			}
 			a.approx.addText(GroupValueText(v))
 		}
+	case AggMedian, AggPercentile:
+		if v.IsInteger() || v.IsReal() {
+			a.vals = append(a.vals, v)
+			return true
+		}
+	case AggApproxMedian, AggApproxPercentile:
+		if f, ok := quantileNumber(v); ok {
+			if a.sketch == nil {
+				a.sketch = newQuantileSketch()
+			}
+			a.sketch.add(f)
+		}
+	case AggStddev:
+		if f, ok := quantileNumber(v); ok {
+			a.moments.add(f)
+		}
 	default:
 		a.vals = append(a.vals, v) // the library aggregates skip undefined / coerce
 	}
+	return false
 }
 
 // renderAggValue spells an aggregate's answer the way its own output cell is spelled.
@@ -875,6 +952,16 @@ func (a *aggAcc) resultValue(spec AggSpec) classad.Value {
 		return classad.Max(a.vals)
 	case AggUser:
 		return a.user.Result()
+	case AggMedian:
+		return exactQuantile(a.vals, 0, true)
+	case AggPercentile:
+		return exactQuantile(a.vals, spec.Param, false)
+	case AggApproxMedian:
+		return a.sketch.quantile(0.5)
+	case AggApproxPercentile:
+		return a.sketch.quantile(spec.Param)
+	case AggStddev:
+		return a.moments.stddev()
 	case AggList:
 		// The list itself, not its rendering. result borrows the group renderer to make
 		// the text invertible; a caller holding the value needs no inversion.

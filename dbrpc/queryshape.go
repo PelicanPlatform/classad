@@ -349,6 +349,16 @@ func aggFuncName(f AggFunc) string {
 		return "max"
 	case db.AggList:
 		return "list"
+	case db.AggMedian:
+		return "median"
+	case db.AggPercentile:
+		return "percentile"
+	case db.AggApproxMedian:
+		return "approx median"
+	case db.AggApproxPercentile:
+		return "approx percentile"
+	case db.AggStddev:
+		return "stddev"
 	}
 	return "agg" + strconv.Itoa(int(f))
 }
