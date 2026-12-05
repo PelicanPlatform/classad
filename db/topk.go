@@ -137,10 +137,14 @@ func (db *DB) TopKStatsRedacted(constraint string, attrs []string, orderAttr str
 // projection pass decides the rows, so it is keyless too.
 func (db *DB) topKRun(constraint string, attrs []string, orderAttr string, desc bool, k int, stats *collections.ScanStats, redact bool) ([][]classad.Value, error) {
 	proj, orderIdx, added := withOrderAttr(attrs, orderAttr)
-	threshold := db.c.TopKOrderCutoff
+	// A mutable table keeps the exact cutoff scan. Its zone maps can be too narrow on a store written
+	// before delta records stopped zoning inherited attributes (they stay until the segment is
+	// rewritten), and an ordered early stop would trust them; range pruning already does, but TopK
+	// would then depend on them for every query.
+	threshold := db.c.TopKOrderThreshold
 	project := db.c.QueryProject
 	if redact {
-		threshold = db.c.TopKOrderCutoffRedacted
+		threshold = db.c.TopKOrderThresholdRedacted
 		project = db.c.QueryProjectRedacted
 	}
 	c2, _, err := topKAugment(constraint, orderAttr, desc, k,
