@@ -39,7 +39,8 @@ func TestQuerySteps(t *testing.T) {
 	if p.Accounted() != 0 {
 		t.Errorf("steps claimed %v from the phases", p.Accounted())
 	}
-	if StepTopKCutoff.Name() != "topk.cutoff" || OutcomeDeclined.Name() != "declined" || NumSteps.Name() != "unknown" {
+	if StepTopKCutoff.Name() != "topk.cutoff" || OutcomeDeclined.Name() != "declined" || NumSteps.Name() != "unknown" ||
+		OutcomeNone.Name() != "" || StepOutcome(200).Name() != "unknown" {
 		t.Error("step or outcome names changed")
 	}
 }

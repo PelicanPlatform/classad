@@ -109,8 +109,9 @@ type StepSpan struct {
 // Duration is the step's inclusive wall time.
 func (s StepSpan) Duration() time.Duration { return s.End - s.First }
 
-// AddStep records a step that began at m (from Mark) and ends now. span's Step, Outcome and counts
-// are kept; its bounds are filled in here. Nil-safe: on a nil receiver it reads no clock.
+// AddStep records a step that began at m and ends now. span's Step, Outcome and counts are kept;
+// its bounds are filled in here. m must come from p.Mark, which sets Start. Nil-safe: on a nil
+// receiver it reads no clock.
 //
 // A step does not claim time from the phases, and the phases recorded inside it are not subtracted
 // from it: the two are separate views of the same wall time.
@@ -123,9 +124,6 @@ func (p *QueryPhases) AddStep(m PhaseMark, span StepSpan) {
 		return
 	}
 	now := phaseClock()
-	if p.Start.IsZero() {
-		p.Start = m.t
-	}
 	span.First, span.End = m.t.Sub(p.Start), now.Sub(p.Start)
 	p.Steps[p.NSteps] = span
 	p.NSteps++
