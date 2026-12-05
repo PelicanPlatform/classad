@@ -109,6 +109,12 @@ func (sc *serverConn) streamArchiveAggregateGroupExpr(ctx context.Context, reqID
 // by a filter expression and an aggregate name -- rather than the base opcode's narrow one.
 // wantStats asks for the ScanStats trailer; the named frame carries that request itself, in a
 // trailing byte read below.
+// streamArchiveAggregateExpr is streamArchiveAggregateGroupExpr whose specs also carry an
+// argument expression (opArchiveAggregateExpr).
+func (sc *serverConn) streamArchiveAggregateExpr(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecExpr, false, true, true)
+}
+
 func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed, groupExpr bool) {
 	start := time.Now()
 	ph := queryPhases(ctx)
@@ -162,8 +168,11 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		if refusePrivateGroups(reqID, groupCols, write) {
 			return
 		}
+		if refusePrivateAggExprs(reqID, aggs, write) {
+			return
+		}
 		for _, a := range aggs {
-			if a.Arg != "*" && classad.IsPrivateAttribute(a.Arg) {
+			if a.Arg != "*" && a.Expr == "" && classad.IsPrivateAttribute(a.Arg) {
 				write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
 				return
 			}
@@ -309,13 +318,20 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 	// form describes what the SPECS need, and is what an old server's refusal is read
 	// against: a width-only request may honestly fall back to client-side bucketing, where a
 	// filtered or named one may not.
-	groupExpr := hasGroupExpr(groups)
+	aggExpr := hasAggExpr(aggs)
+	groupExpr := hasGroupExpr(groups) || aggExpr
 	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
+	if err := c.refuseUnservableAggExpr(aggs); err != nil {
 		return nil, err
 	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
+	}
+	if aggExpr {
+		form = aggSpecExpr
 	}
 	// extended describes what the FRAME needs, which a bucket width alone is enough to widen.
 	extended := form >= aggSpecFiltered
@@ -339,9 +355,14 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 	if typed {
 		wire, extended = aggSpecNamed, true
 	}
+	if aggExpr {
+		wire = aggSpecExpr
+	}
 	build := func(id uint64) []byte {
 		o := opArchiveAggregate
 		switch {
+		case aggExpr:
+			o = opArchiveAggregateExpr
 		case groupExpr:
 			o = opArchiveAggregateGroupExpr
 		case typed:
@@ -383,13 +404,20 @@ func (c *Client) ArchiveAggregateBucketed(ctx context.Context, name, constraint 
 func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint string, groups []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
 	// As in ArchiveAggregateBucketed: form is what the specs need and is what the refusal is
 	// read against, while the frame this opcode sends is always the extended one.
-	groupExpr := hasGroupExpr(groups)
+	aggExpr := hasAggExpr(aggs)
+	groupExpr := hasGroupExpr(groups) || aggExpr
 	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
+	if err := c.refuseUnservableAggExpr(aggs); err != nil {
 		return nil, err
 	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
+	}
+	if aggExpr {
+		form = aggSpecExpr
 	}
 	wire := form
 	if wire < aggSpecFiltered {
@@ -400,6 +428,9 @@ func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint str
 	typed := groupExpr || c.SupportsNewer(FeatTypedGroups)
 	if typed {
 		wire = aggSpecNamed
+	}
+	if aggExpr {
+		wire = aggSpecExpr
 	}
 	build := func(id uint64) []byte {
 		// A named aggregate asks for the trailer on the named opcode's own byte, because
@@ -414,6 +445,9 @@ func (c *Client) ArchiveAggregateStats(ctx context.Context, name, constraint str
 		}
 		if groupExpr {
 			o = opArchiveAggregateGroupExpr
+		}
+		if aggExpr {
+			o = opArchiveAggregateExpr
 		}
 		b := putStr(putStr(req(id, o), name), constraint)
 		b = putI32(b, int32(len(groups)))
@@ -469,6 +503,9 @@ func (c *Client) archiveAggregate(ctx context.Context, build func(uint64) []byte
 				// A server too old to know the opcode rejects it as a bad request. A plain
 				// archive aggregate can fall back to a client-side scan; a FILTERED one must
 				// not be retried without its filters, nor a NAMED one without its name.
+				if form >= aggSpecExpr {
+					return nil, ErrAggExprUnsupported
+				}
 				if groupExpr {
 					return nil, ErrGroupExprUnsupported
 				}

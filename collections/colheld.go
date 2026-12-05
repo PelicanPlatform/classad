@@ -28,10 +28,10 @@ import (
 // do not know about. A cell outside it that is escaped and absent from the cold tail really is absent.
 //
 // The pass reads only remnants, which hold what the columns did not take and are usually a header and
-// a key, and it runs once per segment per process. Only schema fields are recorded -- base and group --
-// so the index is as sparse as the exceptions it describes.
+// a key, and it runs once per segment per process. Every attribute a remnant holds is recorded,
+// schema field or not, so the index is as sparse as the remnants it describes.
 
-// heldIndex is a columnarized segment's map of the schema-field cells its records still hold.
+// heldIndex is a columnarized segment's map of the cells its records still hold.
 type heldIndex struct {
 	once sync.Once
 	ok   bool                // false: the remnants could not be read, so nothing may be assumed absent
@@ -63,22 +63,11 @@ func (cs *colSegment) held() *heldIndex {
 	return h
 }
 
-// scanHeld walks the segment's remnants and records, per schema field, the records holding it.
+// scanHeld walks the segment's remnants and records, per attribute, the records holding it.
 func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 	c, seg := cs.owner, cs.arena
 	if c == nil || c.intern == nil {
 		return nil, false
-	}
-	fields := map[uint32]struct{}{}
-	if sch := cs.schema(); sch != nil {
-		for _, f := range sch.fields {
-			fields[f.id] = struct{}{}
-		}
-	}
-	for _, g := range cs.groups {
-		for _, f := range g.schema.fields {
-			fields[f.id] = struct{}{}
-		}
 	}
 	d := seg.dict.Load()
 	recs := map[uint32][]uint32{}
@@ -130,9 +119,10 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 				bad = true
 				return false
 			}
-			if _, isField := fields[gid]; isField {
-				recs[gid] = append(recs[gid], uint32(i))
-			}
+			// Every attribute is recorded, schema field or not: the vectorized cold-tail loader
+			// (colexprrows.go) asks it about non-schema attributes, which a columnarized record
+			// keeps in its remnant whenever the value is not a literal.
+			recs[gid] = append(recs[gid], uint32(i))
 			return true
 		})
 		if bad || !whole {

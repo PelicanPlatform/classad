@@ -100,6 +100,24 @@ type aggRung struct {
 
 func (r aggRung) Name() string { return r.name }
 
+// Rung names. rungGroupedVector is the vectorized columnar pass (see GroupedFromVectors).
+const (
+	rungMatchNone     = "match-none"
+	rungGroupedVector = "grouped-vector"
+)
+
+// servesExprs reports whether s evaluates expression group keys, arguments and filters rather
+// than reading columns by attribute: the match-none rung, which reduces an empty sequence through
+// the reference engine, and the vectorized columnar pass. The last rung, the reference scan,
+// always does. Only these see a request carrying a GroupCol.Expr or an AggSpec.Expr.
+func servesExprs(s AggStrategy) bool {
+	n := s.Name()
+	return n == rungMatchNone || n == rungGroupedVector
+}
+
+// hasExprs reports whether req groups by or aggregates an expression.
+func (r AggRequest) hasExprs() bool { return hasGroupExpr(r.GroupCols) || hasAggExpr(r.Aggs) }
+
 func (r aggRung) Answer(req AggRequest) ([]AggRow, bool, error) { return r.fn(req) }
 
 // runAggLadder tries each strategy in order and returns the first complete answer.
@@ -117,11 +135,18 @@ func (r aggRung) Answer(req AggRequest) ([]AggRow, bool, error) { return r.fn(re
 // own scan recorded inside it (planning, the record walk), so a scan rung's aggregate phase is its
 // final reduction and a columnar rung's is the whole of its pass.
 func runAggLadder(ladder []AggStrategy, req AggRequest, ph *collections.QueryPhases) ([]AggRow, error) {
-	// A group expression is evaluated only by a ladder's last rung, its reference scan. Every
-	// rung above it reads a group column by attribute -- from columns, postings or zone maps --
-	// and would group by Attr.
-	if hasGroupExpr(req.GroupCols) && len(ladder) > 1 {
-		ladder = ladder[len(ladder)-1:]
+	// A group or argument expression is evaluated only by the rungs that evaluate expressions --
+	// the vectorized columnar pass and the reference scan, which is always the last rung. Every
+	// other rung reads a group column or an argument by attribute -- from columns, postings or
+	// zone maps -- and would group or aggregate by Attr/Arg.
+	if req.hasExprs() && len(ladder) > 1 {
+		kept := make([]AggStrategy, 0, 2)
+		for i, s := range ladder {
+			if i == len(ladder)-1 || servesExprs(s) {
+				kept = append(kept, s)
+			}
+		}
+		ladder = kept
 	}
 	for _, s := range ladder {
 		m := ph.Mark()

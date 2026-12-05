@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
@@ -149,6 +148,39 @@ type AggSpec struct {
 	// still takes an argument attribute: p95(RequestMemory) is UserFunc "p95", Arg
 	// "RequestMemory".
 	UserFunc string
+
+	// Expr, when set, is the argument as a ClassAd EXPRESSION, evaluated per row over the
+	// attributes it reads: SUM(RemoteWallClockTime * RequestCpus) is Arg "" (or a label) and
+	// Expr "RemoteWallClockTime * RequestCpus". Arg is then not read. An attribute argument
+	// stays in Arg with Expr empty, so a request naming only attributes is exactly the request
+	// it always was and keeps every fast path that reads an argument by attribute.
+	//
+	// Only the strategies that evaluate expressions serve it -- the vectorized columnar pass and
+	// the reference scan; runAggLadder routes such a request past every rung that reads Arg by
+	// attribute. The paths that take an AggSpec without scanning a table (join aggregates,
+	// top-k rows) refuse it rather than read Arg.
+	Expr string
+}
+
+// hasAggExpr reports whether any aggregate's argument is an expression.
+func hasAggExpr(aggs []AggSpec) bool {
+	for _, a := range aggs {
+		if a.Expr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseAggExpr is the error for an AggSpec.Expr reaching a path that reads an argument by
+// attribute only. Refused rather than ignored, because ignoring it would aggregate Arg.
+func refuseAggExpr(where string, aggs []AggSpec) error {
+	for _, a := range aggs {
+		if a.Expr != "" {
+			return fmt.Errorf("classad-db: %s cannot take an expression argument (%s)", where, a.Expr)
+		}
+	}
+	return nil
 }
 
 // AggRow is one group's result: the group-by column values followed by the
@@ -216,9 +248,10 @@ type AggRow struct {
 // Expr, when set, groups by the value of a ClassAd expression instead of an attribute:
 // `RequestMemory + 1`, `Owner == "alice"`. It is evaluated per row over the attributes it
 // reads, with the same grouping (and, with a width, the same bucketing) an attribute's value
-// gets, and Attr is not read. Only a table's reference scan evaluates it: every columnar and
-// index strategy declines such a request, as do the paths that take a GroupCol without
-// scanning a table (views, top-k rows, joins).
+// gets, and Attr is not read. Only the strategies that evaluate expressions serve it -- the
+// vectorized columnar pass (GroupedFromVectors) and the reference scan; every attribute-reading
+// columnar and index strategy is skipped for such a request, and the paths that take a GroupCol
+// without scanning a table (top-k rows, joins) refuse it.
 type GroupCol struct {
 	Attr        string
 	BucketWidth int64
@@ -276,9 +309,16 @@ func AggProjection(groupCols []GroupCol, aggs []AggSpec) (attrs []string, groupC
 	}
 	aggCol = make([]int, len(aggs))
 	for i, a := range aggs {
-		if a.Arg == "*" {
+		switch {
+		case a.Expr != "":
+			// Evaluated per row by the reduce engine over the attributes it reads.
 			aggCol[i] = -1
-		} else {
+			for _, ref := range filterAttrs(a.Expr) {
+				intern(ref)
+			}
+		case a.Arg == "*":
+			aggCol[i] = -1
+		default:
 			aggCol[i] = intern(a.Arg)
 		}
 		// A filtered aggregate also reads whatever its filter tests, so those attributes
@@ -369,6 +409,27 @@ func compileFilters(attrs []string, aggs []AggSpec) ([]*boundExpr, bool, error) 
 	return out, hasFilter, nil
 }
 
+// compileArgExprs compiles each aggregate's argument Expr against the projected attribute list,
+// one entry per aggregate (nil for an attribute argument), or nil when there are none.
+func compileArgExprs(attrs []string, aggs []AggSpec) ([]*boundExpr, error) {
+	if !hasAggExpr(aggs) {
+		return nil, nil
+	}
+	out := make([]*boundExpr, len(aggs))
+	col := projectedCols(attrs)
+	for i, a := range aggs {
+		if a.Expr == "" {
+			continue
+		}
+		f, err := compileBound(col, "aggregate argument", a.Expr)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = f
+	}
+	return out, nil
+}
+
 // compileGroupExprs compiles each group column's Expr against the projected attribute list,
 // one entry per column (nil for a column grouped by attribute), or nil when there are none.
 func compileGroupExprs(attrs []string, groupCols []GroupCol) ([]*boundExpr, error) {
@@ -394,57 +455,24 @@ func compileGroupExprs(attrs []string, groupCols []GroupCol) ([]*boundExpr, erro
 // filters, so a filtered aggregate costs one rebind plus one evaluation per row rather than
 // an allocation. A filter that does not evaluate to true excludes the row, so undefined and
 // error behave as they do everywhere else in ClassAd.
+//
+// Values bind faithfully, as for value: a list or nested ad is the list or ad, so
+// `TransferInputStats isnt undefined` is true for a record carrying the ad. Binding those as
+// undefined, as this once did, excluded every such record.
 func (f *boundExpr) keeps(scope *classad.ClassAd, vals []classad.Value) bool {
-	for k, c := range f.cols {
-		bindValue(scope, f.names[k], vals[c])
-	}
-	b, err := f.expr.Eval(scope).BoolValue()
+	b, err := f.value(scope, vals).BoolValue()
 	return err == nil && b
 }
 
-// value evaluates a group expression over one row. Unlike a filter it binds every kind of
-// value faithfully: a list or nested ad bound as undefined would put the row in the wrong
-// group, where a filter only leaves it out.
+// value evaluates an expression over one row, binding every kind of value faithfully: a list
+// or nested ad bound as undefined would put the row in the wrong group or aggregate the wrong
+// value. Every attribute the expression reads is rebound on every row -- including as
+// undefined -- so nothing carries over from the previous row.
 func (f *boundExpr) value(scope *classad.ClassAd, vals []classad.Value) classad.Value {
 	for k, c := range f.cols {
 		scope.InsertValue(f.names[k], vals[c])
 	}
 	return f.expr.Eval(scope)
-}
-
-// bindValue binds one projected value into the reused filter scope. Every attribute the
-// filter reads is rebound on every row -- including as undefined -- so nothing carries over
-// from the previous row.
-//
-// Scalars bind natively. A list or nested ad binds as undefined: the projected scan hands
-// back evaluated values, and there is no exported way to turn one back into an expression,
-// so a filter over a list-valued attribute cannot be answered on this path. Filters in
-// practice test scalars (JobStatus, ExitCode, Owner), and undefined excludes the row rather
-// than miscounting it.
-func bindValue(ad *classad.ClassAd, name string, v classad.Value) {
-	switch {
-	case v.IsInteger():
-		if i, err := v.IntValue(); err == nil {
-			ad.InsertAttr(name, i)
-			return
-		}
-	case v.IsReal():
-		if f, err := v.RealValue(); err == nil {
-			ad.InsertAttrFloat(name, f)
-			return
-		}
-	case v.IsBool():
-		if b, err := v.BoolValue(); err == nil {
-			ad.InsertAttrBool(name, b)
-			return
-		}
-	case v.IsString():
-		if s, err := v.StringValue(); err == nil {
-			ad.InsertAttrString(name, s)
-			return
-		}
-	}
-	ad.Insert(name, &ast.UndefinedLiteral{})
 }
 
 // AggregateValues is the shared GROUP BY core: it buckets a sequence of projected
@@ -467,7 +495,7 @@ func AggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 			return nil, ErrListAggregateNeedsBound
 		}
 	}
-	return aggregateValues(seq, attrs, groupCols, aggs, groupCol, aggCol, stop, 0)
+	return aggregateValues(seq, attrs, groupCols, aggs, groupCol, aggCol, stop, 0, nil)
 }
 
 // aggregateValues is AggregateValues with the one thing its signature cannot carry: maxList,
@@ -478,7 +506,13 @@ func AggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 // Unlike the group cap, this one bounds the PEAK and not just the answer: a list stops
 // growing at the cap and counts what it dropped, so the memory a pathological group can
 // reach is the cap and not the group.
-func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []GroupCol, aggs []AggSpec, groupCol, aggCol []int, stop func() bool, maxList int) (rows []AggRow, err error) {
+//
+// filterCol, when non-nil, gives per aggregate the index in each row of its FILTER's value,
+// already evaluated (-1 for an unfiltered aggregate); a row feeds the aggregate only where that
+// value is boolean true. It is how a producer that evaluated the filters itself -- the
+// vectorized columnar pass -- hands them over; such a producer clears Filter on the specs it
+// passes, so nothing is evaluated twice.
+func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []GroupCol, aggs []AggSpec, groupCol, aggCol []int, stop func() bool, maxList int, filterCol []int) (rows []AggRow, err error) {
 	nGroup := len(groupCols)
 	for _, a := range aggs {
 		if a.Func == AggCountDistinct && a.Arg == "*" {
@@ -530,6 +564,15 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 	var groupScope *classad.ClassAd
 	if groupExprs != nil {
 		groupScope = classad.New()
+	}
+	// An aggregate whose argument is an Expr is evaluated per row too, in the same kind of scope.
+	argExprs, err := compileArgExprs(attrs, aggs)
+	if err != nil {
+		return nil, err
+	}
+	var argScope *classad.ClassAd
+	if argExprs != nil {
+		argScope = classad.New()
 	}
 
 	// Hash-map aggregation: bucket by the joined group-value tuple, preserving
@@ -589,8 +632,14 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 			if filters[i] != nil && !filters[i].keeps(scope, vals) {
 				continue // this row is outside THIS aggregate's filter, not the group
 			}
+			if len(filterCol) > i && filterCol[i] >= 0 && !isTrueValue(vals[filterCol[i]]) {
+				continue
+			}
 			var v classad.Value
-			if aggCol[i] >= 0 {
+			switch {
+			case len(argExprs) > i && argExprs[i] != nil:
+				v = argExprs[i].value(argScope, vals)
+			case aggCol[i] >= 0:
 				v = vals[aggCol[i]]
 			}
 			gs.accs[i].update(a, v, maxList)
@@ -1182,4 +1231,10 @@ func ValueText(v classad.Value) string {
 	default:
 		return v.String()
 	}
+}
+
+// isTrueValue reports whether v is boolean true, which is what a FILTER requires of a row.
+func isTrueValue(v classad.Value) bool {
+	b, err := v.BoolValue()
+	return err == nil && b
 }
