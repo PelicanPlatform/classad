@@ -1720,10 +1720,28 @@ the concrete payoff of §2.6's rule that registrations are declared to the compi
 **S6 — Script built-ins live in the script compiler, not in ClassAd's built-in set.** `attrs`, `sort`
 and `sqrt` have no ClassAd spelling, and adding them to `functionArity` would fork the expression
 language from every other implementation of it and take three names away from
-`RegisterFunction`. So `lookupScriptBuiltin` answers only inside a script, only for a name the
-expression language leaves unknown: a built-in or a registered function of the same name wins, and a
-script's own `def` wins over both, so no name means one thing in a script and another in an
-expression. A query constraint calling `sort` is still an unknown function, which is `ERROR`. The
+`RegisterFunction`. So `lookupScriptBuiltin` answers only inside a script, and the names are
+**reserved**: `classad.RegisterFunction` refuses them (`classad.ScriptBuiltinName`), and no ClassAd
+built-in has one. Resolving at compile time against a registry that can grow would otherwise give
+one source two meanings over the life of a process -- the built-in for a script compiled before a
+same-named registration, the UDF for one compiled after. A script's own `def` still wins inside that
+script. A query constraint calling `sort` is still an unknown function, which is `ERROR`.
+
+**Charged for their work.** A call is one value operation (§11.2 S3's unit), but `sort` and `attrs`
+do n log n work and the `strcat` chain copies the accumulated string at every step, so a budget
+counting them as one step stopped being a proxy for time: twenty sorts of a 2^20-element list cost
+209 steps and 2 GiB. Each built-in now reports the work it did beyond its step -- n log n, or one
+step per eight bytes of string produced -- and the stack and register executors add it to the
+charge, identically. The vector executor declines a call that reports any, which never happens over
+vector elements, since an element is a scalar. A string past 16 MiB ends the run as an exhausted
+budget does.
+
+**A registered function has no clock.** `ApplySelect` and a subscript of an ad read the CurrentTime
+magic when the ad lacks CurrentTime, which made `def f(s): return s.CurrentTime` a nondeterministic
+function that the purity gate admitted (and `s["CurrentTime"]` one on main already).
+`ScriptFunc.Call` evaluates with `Evaluator.DisableCurrentTime`, inherited by every evaluation it
+starts, so there a CurrentTime the ad does not define is `UNDEFINED`. It also recovers a cyclic
+argument ad to `ERROR` rather than letting the panic reach the scan. The
 compiled call carries its implementation in `funcInfo.fn`, so all three executors dispatch it through
 `applyFunc` with no table of their own. A call inside a delegated subtree is refused, as a script
 function's is (§2.6).

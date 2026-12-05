@@ -1226,7 +1226,12 @@ func callFuncVec(ev *classad.Evaluator, f funcInfo, s *VecScratch) bool {
 		for j, a := range args {
 			vals[j] = a.valueData(i)
 		}
-		if !dst.setValueData(i, applyFunc(ev, f, vals)) {
+		// A call reporting work beyond its one step declines the batch: the charge here is billed
+		// per instruction, and a per-element extra has no place in it. No call over vector elements
+		// reports any -- an element is a scalar, and only lists and long strings cost more -- so this
+		// is a guard rather than a path.
+		v, work := applyFunc(ev, f, vals)
+		if work != 0 || !dst.setValueData(i, v) {
 			return false
 		}
 	}

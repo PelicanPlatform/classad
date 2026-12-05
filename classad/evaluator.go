@@ -517,6 +517,10 @@ type Evaluator struct {
 	// now, when nonzero, is the value a CurrentTime reference the scope does not define
 	// takes, in place of reading the clock (see PinCurrentTime).
 	now int64
+	// noClock makes a CurrentTime the scope does not define UNDEFINED, an ordinary missing
+	// attribute, rather than the time (see DisableCurrentTime). Inherited by every evaluation
+	// this one starts.
+	noClock bool
 }
 
 // activeInline is the number of in-progress attribute evaluations an Evaluator holds
@@ -615,6 +619,7 @@ func (e *Evaluator) child(ad *ClassAd) *Evaluator {
 		nActive:    e.nActive,
 		activeMore: e.activeMore,
 		now:        e.now,
+		noClock:    e.noClock,
 	}
 }
 
@@ -776,9 +781,29 @@ func (e *Evaluator) evaluateCurrentTime(ref *ast.AttributeReference) Value {
 	return e.nowValue()
 }
 
+// DisableCurrentTime turns the CurrentTime magic off for this evaluator and for every evaluation it
+// starts -- a select into a nested ad, a subscript of one, a lazy list's elements materialized
+// through ListElements or a built-in -- so a CurrentTime that the ad being read does not define is
+// UNDEFINED, as any missing attribute is. An ad that does define CurrentTime still supplies it.
+//
+// It exists for a caller whose result must be a function of the values it was given: a registered
+// script function, whose evaluator has no scope of its own and would otherwise read the wall clock
+// through an argument ad that lacks CurrentTime. Pinning a time instead would be deterministic and
+// still wrong, since the time is not one of the function's arguments.
+func (e *Evaluator) DisableCurrentTime() { e.noClock = true }
+
+// ListElements materializes a list value's elements as part of this evaluation, exactly as a
+// list-consuming built-in does: a lazy list's elements are evaluated in the scope the list captured,
+// inheriting this evaluator's settings (DisableCurrentTime, the target binding). It is an error for
+// a value that is not a list.
+func (e *Evaluator) ListElements(v Value) ([]Value, error) { return v.listValueIn(e) }
+
 // nowValue is the value of a CurrentTime the scope does not define: the pinned time
 // (PinCurrentTime), or the clock.
 func (e *Evaluator) nowValue() Value {
+	if e.noClock {
+		return NewUndefinedValue()
+	}
 	if e.now != 0 {
 		return NewIntValue(e.now)
 	}

@@ -19,7 +19,7 @@ type funcInfo struct {
 	// fn is a SCRIPT built-in's implementation, and nil for every call classad answers. Carrying
 	// the function rather than a flag is what keeps every executor on one dispatch: applyFunc. See
 	// scriptbuiltin.go.
-	fn func(*classad.Evaluator, []classad.Value) classad.Value
+	fn scriptFn
 }
 
 // condTargets is where OpBranchCond goes for each condition state other than true, which falls
