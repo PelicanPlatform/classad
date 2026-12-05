@@ -220,18 +220,20 @@ func (s *Server) archiveDiagJSON(a *db.ArchiveTable, detail bool) ([]byte, error
 //	codec.retrain [sampleMax]         train/refresh the ZSTD dictionary + recompress
 //	encrypt.set <attr>...             set the explicit encrypted-at-rest attributes
 //	                                  (DAEMON-only; private attrs always encrypted)
-//	truncate                          remove every ad (DAEMON-only, DB-wide locked)
+//	truncate                          remove every ad (DB-wide locked)
 //	backup.key                        export the backup key, hex (DAEMON-only escrow key)
-func (s *Server) admin(t *db.DB, action string, args []string, privileged bool) (string, error) {
+func (s *Server) admin(t *db.DB, action string, args []string, auth authz) (string, error) {
 	// Every admin action mutates storage policy or physical layout -- indexes, the hot
 	// set, the codec dictionary, compaction, encryption policy, truncation. These are
-	// administrative operations in HTCondor's model, so the whole table is DAEMON-gated:
-	// an ordinary WRITE-level session may read and write ads but must not retune or
-	// restructure the store. (dispatch already blocks opAdmin on READ-level connections;
-	// this additionally blocks WRITE-level ones. Read-only diagnostics use opDiag and are
-	// unaffected.) Authorize before touching args so action existence is not probed.
-	if !privileged {
-		return "", fmt.Errorf("admin action %q requires DAEMON authorization", action)
+	// administrative operations in HTCondor's model: an ordinary WRITE-level session may
+	// read and write ads but must not retune or restructure the store. Each needs
+	// ADMINISTRATOR or DAEMON, except encrypt.set and backup.key, which govern what is kept
+	// from non-DAEMON peers and need DAEMON (see adminActionLevels). (dispatch already
+	// blocks opAdmin on READ-level connections; this additionally blocks WRITE-level ones.
+	// Read-only diagnostics use opDiag and are unaffected.) Authorize before touching args
+	// so action existence is not probed.
+	if err := auth.authorizeAdmin(action); err != nil {
+		return "", err
 	}
 	switch action {
 	case "encrypt.set":
@@ -382,7 +384,7 @@ func (s *Server) admin(t *db.DB, action string, args []string, privileged bool) 
 // layout-tuning subset of table admin -- retrain the ZSTD dictionary, add/drop/rebuild
 // per-segment indexes, refresh the hot set, rewrite, set retention, rotate -- plus truncate
 // (empty the archive) and encrypt.set. Time-travel actions do not apply to an archive.
-// DAEMON-gated by the caller, like the mutable-table admin.
+// Authorized by the caller per action (authorizeAdmin), like the mutable-table admin.
 //
 // The hot-set actions behave as they do on a mutable table except in reach: an archive's hot
 // header is written per record, so a changed set applies to records appended from now on and
@@ -787,16 +789,16 @@ func (c *Client) MatchExplain(ctx context.Context, reqTable, jobSelector, resTab
 	return &ex, nil
 }
 
-// Admin runs a management action (index/hot-set) on the default table. Requires a
-// DAEMON-authorized connection (see AdminTable).
+// Admin runs a management action (index/hot-set) on the default table. Requires an
+// ADMINISTRATOR- or DAEMON-authorized connection (see AdminTable).
 func (c *Client) Admin(ctx context.Context, action string, args ...string) (string, error) {
 	return c.AdminTable(ctx, DefaultTable, action, args...)
 }
 
 // AdminTable runs a management action on the named table; it returns the server's
 // human-readable result. Every admin action retunes or restructures the store, so it
-// requires DAEMON authorization -- refused on read-only and ordinary read-write
-// connections alike.
+// requires ADMINISTRATOR or DAEMON authorization (encrypt.set and backup.key: DAEMON) --
+// refused on read-only and ordinary read-write connections alike.
 func (c *Client) AdminTable(ctx context.Context, table, action string, args ...string) (string, error) {
 	status, body, err := c.callCtx(ctx, func(id uint64) []byte {
 		b := putStr(putStr(req(id, opAdmin), table), action)
@@ -817,15 +819,15 @@ func (c *Client) AdminTable(ctx context.Context, table, action string, args ...s
 
 // SetEncryptedAttrs sets the explicit attributes encrypted at rest on the named table
 // (private attributes are always encrypted). It is a DAEMON-level action: the server
-// refuses it unless the connection is privileged. Passing no attributes clears the
+// refuses it to any other peer, ADMINISTRATOR included. Passing no attributes clears the
 // explicit set. Returns the server's human-readable result.
 func (c *Client) SetEncryptedAttrs(ctx context.Context, table string, attrs ...string) (string, error) {
 	return c.AdminTable(ctx, table, "encrypt.set", attrs...)
 }
 
 // BackupKeyTable retrieves the named table's backup key -- the escrow key that decrypts
-// its encrypted snapshots independently of the pool keys. DAEMON-level. Errors if
-// encryption is not enabled.
+// its encrypted snapshots independently of the pool keys. DAEMON-level, ADMINISTRATOR
+// refused. Errors if encryption is not enabled.
 func (c *Client) BackupKeyTable(ctx context.Context, table string) ([]byte, error) {
 	s, err := c.AdminTable(ctx, table, "backup.key")
 	if err != nil {
@@ -834,9 +836,9 @@ func (c *Client) BackupKeyTable(ctx context.Context, table string) ([]byte, erro
 	return hex.DecodeString(s)
 }
 
-// TruncateTable removes every ad from the named table. It is a DAEMON-level action
+// TruncateTable removes every ad from the named table. It is operator maintenance
 // (destructive, DB-wide locked): the server refuses it unless the connection is
-// privileged. Returns the server's human-readable result.
+// authorized at ADMINISTRATOR or DAEMON. Returns the server's human-readable result.
 func (c *Client) TruncateTable(ctx context.Context, table string) (string, error) {
 	return c.AdminTable(ctx, table, "truncate")
 }
@@ -870,9 +872,10 @@ func (c *Client) CreateTableInMemory(ctx context.Context, name string) error {
 }
 
 // ConvertTableToMemory drops an existing table's on-disk backing, keeping its current
-// contents in RAM only (they are gone after a server restart). Requires DAEMON
-// authorization. Best run during low write activity: a write that races the conversion can
-// be lost (the server takes a consistent snapshot but does not globally quiesce writers).
+// contents in RAM only (they are gone after a server restart). Requires ADMINISTRATOR or
+// DAEMON authorization. Best run during low write activity: a write that races the
+// conversion can be lost (the server takes a consistent snapshot but does not globally
+// quiesce writers).
 func (c *Client) ConvertTableToMemory(ctx context.Context, name string) error {
 	status, body, err := c.callCtx(ctx, func(id uint64) []byte { return putStr(req(id, opTableToMemory), name) })
 	if err != nil {

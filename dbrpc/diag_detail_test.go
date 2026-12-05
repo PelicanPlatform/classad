@@ -190,7 +190,7 @@ func TestDiagnosticsFlagsWordIsOptional(t *testing.T) {
 
 	t.Run("unknown flag is refused", func(t *testing.T) {
 		frame := putI32(putStr(req(1, opDiag), "history"), int32(diagFlagsKnown<<1))
-		_, status, _, ok := respHeader(s.handle(nil, 1, opDiag, mustReqBody(t, frame), true, true))
+		_, status, _, ok := respHeader(s.handle(nil, 1, opDiag, mustReqBody(t, frame), true, authz{daemon: true}))
 		if !ok || status == stOK {
 			t.Errorf("a request carrying an unimplemented flag was served (status %d); it must be "+
 				"refused rather than answered without what it asked for", status)
@@ -228,7 +228,7 @@ func diagDetailServer(t *testing.T) (*Server, *db.ArchiveTable) {
 // no longer produce a frame that omits the flags word.
 func diagOverTheWire(t *testing.T, s *Server, frame []byte) Diagnostics {
 	t.Helper()
-	_, status, body, ok := respHeader(s.handle(nil, 1, opDiag, mustReqBody(t, frame), true, true))
+	_, status, body, ok := respHeader(s.handle(nil, 1, opDiag, mustReqBody(t, frame), true, authz{daemon: true}))
 	if !ok {
 		t.Fatal("unparseable response frame")
 	}

@@ -68,7 +68,8 @@ const (
 	// changes (no replay of current contents) -- the "tail from now" path.
 	opWatchHead op = 24
 
-	// Snapshot / restore, DAEMON-only (see db.Snapshot). Chunked so an arbitrarily large
+	// Snapshot / restore, ADMINISTRATOR or DAEMON; a snapshot of a table that is not
+	// encrypted, DAEMON-only (see db.Snapshot, streamSnapshot). Chunked so an arbitrarily large
 	// database never buffers whole in memory. Snapshot streams out (stStream frames, like
 	// a query); restore streams in as a sequence of chunk frames under one reqID, which
 	// the server spools to a temp file (in receive order -- handled inline in the read
@@ -89,7 +90,7 @@ const (
 	opCommitIdem     op = 36 // [txnID][idemKey] -> status (like opCommit) + durable idempotency marker; opt-in exactly-once, mutating
 	opQueryRawProj   op = 37 // [table][limit i32][constraint][nattrs i32]{[attr]} -> stream of [oldClassAdText] projected to attrs (+ MyType/TargetType); server-side projection so only requested attributes cross the wire
 	opCreateTableMem op = 38 // [table] -> status; create a RAM-only (non-persistent) table; mutating
-	opTableToMemory  op = 39 // [table] -> status; drop an existing table's on-disk backing (DAEMON-only); mutating
+	opTableToMemory  op = 39 // [table] -> status; drop an existing table's on-disk backing (ADMINISTRATOR or DAEMON); mutating
 
 	// Materialized views: cardinality-limited in-memory aggregates maintained from the base
 	// table's change stream. The definition rides as a JSON db.ViewSpec (like opArchiveCreate).
@@ -273,8 +274,8 @@ const (
 	//
 	// The shapes carry no user data and are returned to any peer that may read. The
 	// exemplars carry real constraint text and the requesting identity, so the server
-	// includes them only on a DAEMON-authorized connection; reset is likewise refused
-	// without DAEMON (it would let any reader erase the evidence).
+	// includes them only on a DAEMON-authorized connection; reset is refused without
+	// ADMINISTRATOR or DAEMON (it would let any reader erase the evidence).
 	// [table ("" = all)][reset u8] -> [json QueryStatsReport]
 	opQueryStats op = 66
 
@@ -288,7 +289,7 @@ const (
 	//
 	//   - It is NOT one of the schema.* admin actions, even though it belongs to that
 	//     family by subject. opAdmin is in isMutating(), so a read-only connection cannot
-	//     reach it at all, and on an ARCHIVE the whole op requires DAEMON -- which would
+	//     reach it at all, and every action requires ADMINISTRATOR or DAEMON -- which would
 	//     make the measurement unavailable on history, the table whose attribute variety
 	//     most needs measuring. That is the same trap schemaScanTable was introduced to
 	//     fix for schema.rebuild.

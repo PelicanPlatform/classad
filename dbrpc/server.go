@@ -113,7 +113,8 @@ type Catalog interface {
 	// CreateTableInMemory creates (or returns the existing) named table as RAM-only.
 	CreateTableInMemory(name string) (*db.DB, error)
 	// ConvertTableToMemory drops an existing table's on-disk backing, keeping its data in
-	// RAM only. DAEMON-gated by the server (it changes a table's durability).
+	// RAM only. The server gates it at ADMINISTRATOR or DAEMON (it changes a table's
+	// durability).
 	ConvertTableToMemory(name string) error
 	// DropTable removes the named table and its data.
 	DropTable(name string) error
@@ -244,13 +245,23 @@ type ServeOptions struct {
 	// under-privileged peer never learns claim ids and other secrets.
 	IncludePrivate bool
 
-	// Privileged admits the DAEMON-level administrative actions -- ALL of the admin
-	// table (index/hot/compact/rewrite/codec.retrain, plus the security/durability ones
-	// like the encryption toggle and truncate). These retune or restructure the store,
-	// so an ordinary WRITE-level session (which may read and write ads) is refused them;
-	// only a DAEMON peer sets this true. Read-only diagnostics are a separate opcode and
-	// are not gated here.
+	// Privileged marks a DAEMON-level peer. It admits everything Administrator admits, plus
+	// the requests that stay DAEMON-only: exporter management and state (CreateExporter,
+	// DropExporter, GetExporter, Put/GetExporterState), the admin actions encrypt.set and
+	// backup.key, and a snapshot of a table that is not encrypted. It also selects query
+	// statistics exemplars. An ordinary WRITE-level session (which may read and write ads)
+	// is refused all of these. Read-only diagnostics are a separate opcode and are not gated
+	// here. See authz.go for the classification.
 	Privileged bool
+
+	// Administrator marks an ADMINISTRATOR-level peer: someone operating the daemon. It
+	// admits operator maintenance -- the admin actions other than encrypt.set and
+	// backup.key (index.*, hot.*, analyze, compact, rewrite, codec.retrain, schema.*,
+	// timetravel.*, retention.set, rotate, truncate), ConvertTableToMemory, snapshot of an
+	// encrypted table, restore, and resetting query statistics. In HTCondor neither
+	// ADMINISTRATOR nor DAEMON implies the other, so this does not imply Privileged, and it
+	// does not imply IncludePrivate.
+	Administrator bool
 
 	// TableWritable, if non-nil, is consulted for every request that would modify a
 	// named table; returning false refuses it as if the connection were read-only for
@@ -286,7 +297,7 @@ type ServeOptions struct {
 	// Peer names the authenticated identity on the other end of this connection, for
 	// diagnostics only: it is stamped into QueryLog.User, so a per-query log line and a
 	// slow-query exemplar can say WHO ran the expensive query. Never used for access
-	// control -- that is ReadOnly/IncludePrivate/Privileged.
+	// control -- that is ReadOnly/IncludePrivate/Privileged/Administrator.
 	Peer string
 
 	// TraceRequest, if set, is called at the start of each request that arrived with a
@@ -1007,7 +1018,7 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.stopWatch(body.u64())
 		write(resp(reqID, stOK))
 	default:
-		write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.Privileged))
+		write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.authz()))
 	}
 }
 
@@ -1363,7 +1374,7 @@ func (s *Server) streamOrdered(ctx context.Context, reqID uint64, r *reader, inc
 
 // handle executes one request and returns its response frame. includePrivate
 // controls whether ads returned by lookups carry their private attributes.
-func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePrivate, privileged bool) []byte {
+func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePrivate bool, auth authz) []byte {
 	switch o {
 	case opBegin:
 		table := r.str()
@@ -1414,10 +1425,10 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		// Converting a table's durability is a DAEMON-level administrative action, like the
-		// admin() maintenance ops -- refused to an ordinary writer.
-		if !privileged {
-			return respErr(reqID, "ConvertTableToMemory requires DAEMON authorization")
+		// Converting a table's durability is operator maintenance, like the admin()
+		// maintenance ops -- refused to an ordinary writer.
+		if err := auth.authorize("ConvertTableToMemory"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		if err := s.cat.ConvertTableToMemory(name); err != nil {
 			return respErr(reqID, err.Error())
@@ -1488,10 +1499,10 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		// Registering an exporter is a DAEMON-level administrative action: its config may
-		// carry broker credentials and it drives data off-box.
-		if !privileged {
-			return respErr(reqID, "CreateExporter requires DAEMON authorization")
+		// Registering an exporter is DAEMON-only: its config may carry broker credentials
+		// and it drives data off-box.
+		if err := auth.authorize("CreateExporter"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		var def db.ExporterDef
 		if err := json.Unmarshal(defJSON, &def); err != nil {
@@ -1507,8 +1518,8 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		if !privileged {
-			return respErr(reqID, "DropExporter requires DAEMON authorization")
+		if err := auth.authorize("DropExporter"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		if err := s.cat.DropExporter(name); err != nil {
 			return respErr(reqID, err.Error())
@@ -1530,8 +1541,8 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respBad(reqID)
 		}
 		// The full definition includes Config, which may hold credentials -> DAEMON-only.
-		if !privileged {
-			return respErr(reqID, "GetExporter requires DAEMON authorization")
+		if err := auth.authorize("GetExporter"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		def, ok := s.cat.Exporter(name)
 		if !ok {
@@ -1549,8 +1560,8 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		if !privileged {
-			return respErr(reqID, "PutExporterState requires DAEMON authorization")
+		if err := auth.authorize("PutExporterState"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		if err := s.cat.SaveExporterState(name, state); err != nil {
 			return respErr(reqID, err.Error())
@@ -1562,8 +1573,8 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		if !privileged {
-			return respErr(reqID, "GetExporterState requires DAEMON authorization")
+		if err := auth.authorize("GetExporterState"); err != nil {
+			return respErr(reqID, err.Error())
 		}
 		state, ok, err := s.cat.LoadExporterState(name)
 		if err != nil {
@@ -1923,15 +1934,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return putStr(resp(reqID, stOK), string(data))
 		}
 		// Exemplars name a user and quote the constraint they ran, so they are DAEMON-only
-		// even though the shapes they belong to are not. Clearing the window is DAEMON-only
-		// for the same reason the rest of the admin surface is: any reader could otherwise
-		// erase what an operator was about to look at.
-		if reset && !privileged {
-			return respErr(reqID, "resetting query statistics requires DAEMON authorization")
+		// even though the shapes they belong to are not. Clearing the window is operator
+		// maintenance: any reader could otherwise erase what an operator was about to look at.
+		if reset {
+			if err := auth.authorize("resetting query statistics"); err != nil {
+				return respErr(reqID, err.Error())
+			}
 		}
 		// Snapshot BEFORE clearing, so a reset is "show me and start over" rather than a
 		// request that throws away the very numbers it returns.
-		rep := qs.report(table, privileged)
+		rep := qs.report(table, auth.daemon)
 		if reset {
 			qs.reset()
 		}
@@ -2072,19 +2084,18 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respBad(reqID)
 		}
 		// An archive supports the layout-tuning subset of admin actions
-		// (retrain/reindex/rewrite); a view is not answered here, as in opDiag. The archive
-		// branch checks privilege itself and the mutable one checks inside s.admin, which
-		// is why the two refusals differ in wording -- per-action for a mutable table,
-		// whole-op for an archive.
+		// (retrain/reindex/rewrite); a view is not answered here, as in opDiag. Authorized
+		// before the table is resolved, so a peer below the action's level learns nothing
+		// about which tables exist.
+		if err := auth.authorizeAdmin(action); err != nil {
+			return respErr(reqID, err.Error())
+		}
 		var msg string
 		var err error
 		switch ref := s.resolveTable(table); ref.kind {
 		case kindTable:
-			msg, err = s.admin(ref.db, action, args, privileged)
+			msg, err = s.admin(ref.db, action, args, auth)
 		case kindArchive:
-			if !privileged {
-				return respErr(reqID, fmt.Sprintf("admin action %q requires DAEMON authorization", action))
-			}
 			msg, err = archiveAdmin(ref.arch, action, args, s.maintainOpts)
 		default:
 			return respErr(reqID, "no such table: "+table)

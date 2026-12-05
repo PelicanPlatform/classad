@@ -67,20 +67,24 @@ func (sc *serverConn) tableWriteTarget(o op, body *reader) (table, what string, 
 		table = r.str()
 		return table, o.String(), r.err == nil
 	case opTableToMemory:
-		// DAEMON-only; leave an unprivileged peer the authorization refusal it gets today.
-		if !sc.opts.Privileged {
+		// Operator maintenance; leave a peer below ADMINISTRATOR or DAEMON the authorization
+		// refusal the handler gives it.
+		if sc.opts.authz().authorize("ConvertTableToMemory") != nil {
 			return "", "", false
 		}
 		table = r.str()
 		return table, o.String(), r.err == nil
 	case opAdmin:
-		// Admin is DAEMON-only and authorizes before looking at the action; keep that order
-		// so an unprivileged peer cannot probe which tables are owned.
-		if !sc.opts.Privileged {
+		// Admin authorizes before looking at the table; keep that order so a peer below the
+		// action's level cannot probe which tables are owned. Every action needs at least
+		// ADMINISTRATOR or DAEMON, so a peer with neither is turned away before the action is
+		// read.
+		auth := sc.opts.authz()
+		if !auth.has(needOperator) {
 			return "", "", false
 		}
 		table, action := r.str(), r.str()
-		if r.err != nil || !adminRemovesData(action) {
+		if r.err != nil || auth.authorizeAdmin(action) != nil || !adminRemovesData(action) {
 			return "", "", false
 		}
 		return table, "admin action " + strconv.Quote(action), true
@@ -89,9 +93,9 @@ func (sc *serverConn) tableWriteTarget(o op, body *reader) (table, what string, 
 }
 
 // adminRemovesData reports whether an admin action (mutable or archive table) removes rows
-// or changes which rows are kept. Those are gated by TableWritable even for a Privileged
-// peer: a table's owner decides what it holds. The rest of the admin table retunes layout
-// and keeps every row, so an operator may still tune an owned table.
+// or changes which rows are kept. Those are gated by TableWritable even for a Privileged or
+// Administrator peer: a table's owner decides what it holds. The rest of the admin table
+// retunes layout and keeps every row, so an operator may still tune an owned table.
 func adminRemovesData(action string) bool {
 	switch action {
 	case "truncate", "rotate", "retention.set":

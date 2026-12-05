@@ -180,7 +180,8 @@ type SchemaScanInfo struct {
 
 // SchemaScanGroup is one committed secondary (group) schema: the co-occurring attributes stored
 // columnar together, field by field in layout order. Its members are what `.schema groups` shows
-// at READ; the candidate report from a fresh sample is a separate, DAEMON-level derivation.
+// at READ; the candidate report from a fresh sample is a separate derivation, gated at
+// ADMINISTRATOR or DAEMON.
 type SchemaScanGroup struct {
 	Fields []SchemaScanField `json:"fields"`
 }

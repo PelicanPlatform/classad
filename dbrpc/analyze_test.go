@@ -46,7 +46,7 @@ func TestAdminAnalyzeRefreshesHotSet(t *testing.T) {
 
 	s := NewServerCatalog(cat)
 	defer s.Close()
-	msg, err := s.admin(d, "analyze", nil, true)
+	msg, err := s.admin(d, "analyze", nil, authz{daemon: true})
 	if err != nil {
 		t.Fatalf("analyze: %v", err)
 	}
@@ -66,14 +66,14 @@ func TestAdminAnalyzeRefreshesHotSet(t *testing.T) {
 	}
 }
 
-// TestAdminAnalyzeRequiresPrivilege verifies analyze is DAEMON-gated like the other admin
-// actions.
+// TestAdminAnalyzeRequiresPrivilege verifies analyze is gated at ADMINISTRATOR or DAEMON
+// like the other admin actions.
 func TestAdminAnalyzeRequiresPrivilege(t *testing.T) {
 	cat, _ := db.OpenCatalog("")
 	d, _ := cat.CreateTable("t")
 	s := NewServerCatalog(cat)
 	defer s.Close()
-	if _, err := s.admin(d, "analyze", nil, false); err == nil {
+	if _, err := s.admin(d, "analyze", nil, authz{}); err == nil {
 		t.Error("analyze without privilege should be refused")
 	}
 }

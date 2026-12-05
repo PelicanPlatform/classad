@@ -7,9 +7,10 @@ import (
 	"os"
 )
 
-// Chunked snapshot / restore (DAEMON-only). Snapshot streams out (stStream frames, like a
-// query); restore streams in as chunk frames the server spools to a temp file and then
-// restores from. Neither side ever holds the whole database in memory.
+// Chunked snapshot / restore (ADMINISTRATOR or DAEMON; a snapshot of a table that is not
+// encrypted is DAEMON-only). Snapshot streams out (stStream frames, like a query); restore
+// streams in as chunk frames the server spools to a temp file and then restores from.
+// Neither side ever holds the whole database in memory.
 
 // snapChunk is the target payload of a streamed snapshot/restore chunk.
 const snapChunk = 64 * 1024
@@ -19,14 +20,28 @@ const snapChunk = 64 * 1024
 // streamSnapshot runs on a dispatch goroutine: it writes the backup as a sequence of
 // stStream frames (through the request's writer, which serializes on the connection, so
 // they are ordered) then a terminator.
+//
+// A snapshot carries every attribute, private ones included. It is sealed exactly when the
+// table is encrypted (db.DB.EncryptionEnabled); otherwise those attributes travel in the
+// clear, so only a peer entitled to them -- DAEMON -- may take it. An ADMINISTRATOR peer, which
+// is not served private attributes, may take only a sealed one. The table is resolved first so
+// the refusal can name the level this table needs; which tables exist is no secret from a peer
+// that may read.
 func (sc *serverConn) streamSnapshot(ctx context.Context, reqID uint64, r *reader, write func([]byte)) {
-	if !sc.opts.Privileged {
-		write(respErr(reqID, "snapshot requires DAEMON authorization"))
-		return
-	}
+	auth := sc.opts.authz()
 	table := r.str()
 	d, ok := sc.s.tableOr(reqID, opSnapshot, table, write)
 	if !ok {
+		return
+	}
+	if !d.EncryptionEnabled() {
+		if err := auth.require("snapshot", needDaemon); err != nil {
+			write(respErr(reqID, err.Error()+" on a table that is not encrypted: "+
+				"the snapshot carries private attributes in the clear"))
+			return
+		}
+	} else if err := auth.authorize("snapshot"); err != nil {
+		write(respErr(reqID, err.Error()))
 		return
 	}
 	w := &chunkWriter{ctx: ctx, write: write, reqID: reqID}
@@ -109,8 +124,8 @@ func (sc *serverConn) handleRestore(reqID uint64, o op, r *reader) {
 
 func (sc *serverConn) restoreStart(reqID uint64, r *reader) {
 	sc.abortRestore() // discard any half-finished prior upload
-	if !sc.opts.Privileged {
-		sc.write(respErr(reqID, "restore requires DAEMON authorization"))
+	if err := sc.opts.authz().authorize("restore"); err != nil {
+		sc.write(respErr(reqID, err.Error()))
 		return
 	}
 	if sc.opts.ReadOnly {
@@ -205,9 +220,10 @@ func (sc *serverConn) abortRestore() {
 
 // --- client ---
 
-// SnapshotTable streams a consistent backup of the named table to w. DAEMON-level: a
-// snapshot carries every attribute, including private ones. The server streams it in
-// chunks, so neither side buffers the whole database.
+// SnapshotTable streams a consistent backup of the named table to w. It requires
+// ADMINISTRATOR or DAEMON authorization; a snapshot carries every attribute, including
+// private ones, so a table that is not encrypted (whose snapshot is not sealed) requires
+// DAEMON. The server streams it in chunks, so neither side buffers the whole database.
 func (c *Client) SnapshotTable(ctx context.Context, table string, w io.Writer) error {
 	_, ch, strm, err := c.callStream(ctx, func(id uint64) []byte {
 		return putStr(req(id, opSnapshot), table)
@@ -242,9 +258,10 @@ func (c *Client) SnapshotTable(ctx context.Context, table string, w io.Writer) e
 	}
 }
 
-// RestoreTable replaces the named table with the snapshot read from r. DAEMON-level and
-// destructive: the server spools the upload and restores under the DB-wide lock. The
-// upload streams in chunks, so the client does not buffer the whole snapshot.
+// RestoreTable replaces the named table with the snapshot read from r. It requires
+// ADMINISTRATOR or DAEMON authorization and is destructive: the server spools the upload
+// and restores under the DB-wide lock. The upload streams in chunks, so the client does not
+// buffer the whole snapshot.
 func (c *Client) RestoreTable(ctx context.Context, table string, r io.Reader) error {
 	id := c.nextReq.Add(1)
 	ch, err := c.sendID(ctx, id, func(reqID uint64) []byte {

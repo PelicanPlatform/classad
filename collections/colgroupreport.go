@@ -330,7 +330,8 @@ func (c *Collection) GroupSchemaAgreement(sampleMax, k int) GroupSchemaAgreement
 		out.PerGroup[i] = float64(h) / float64(segs)
 	}
 	// Persist it so a READ-level client can show the last agreement without paying this
-	// O(segments*sample) recompute (which is why the fresh derivation is DAEMON-gated).
+	// O(segments*sample) recompute (which is why the fresh derivation is gated at ADMINISTRATOR
+	// or DAEMON).
 	c.saveAgreement(out, table.Groups)
 	return out
 }
