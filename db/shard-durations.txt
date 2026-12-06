@@ -571,6 +571,7 @@
 0.0 TestReplaceAndUnregisterValidateLikeRegister
 0.0 TestReplaceDoesNotDisturbAQueryInFlight
 0.0 TestResultFollowsTheStateItWasAskedAbout
+1.2 TestScopedMyIsTheRow
 0.0 TestScriptAvgMatchesTheGoAggregate
 14.6 TestSegmentPathCountersTellTheTwoPathsApart
 5.7 TestSemiAntiAgreeSerialAndParallel

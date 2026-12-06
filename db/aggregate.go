@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
 
@@ -413,7 +414,7 @@ func filterAttrs(filter string) []string {
 	if err != nil {
 		return nil
 	}
-	return q.ReadAttrs()
+	return collections.RowReadAttrs(q)
 }
 
 // boundExpr is an expression compiled against the projected value row -- a per-aggregate
@@ -445,7 +446,7 @@ func compileBound(col map[string]int, what, src string) (*boundExpr, error) {
 		return nil, fmt.Errorf("%s %q: %w", what, src, err)
 	}
 	f := &boundExpr{expr: ex}
-	for _, ref := range q.ReadAttrs() {
+	for _, ref := range collections.RowReadAttrs(q) {
 		if c, ok := col[strings.ToLower(ref)]; ok {
 			f.names = append(f.names, ref)
 			f.cols = append(f.cols, c)

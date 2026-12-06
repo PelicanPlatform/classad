@@ -108,8 +108,11 @@ type blockVecSource struct {
 	// (nExc of them) rather than declining the block. Only EvalExprRows sets it; it repairs the
 	// exceptions afterwards (see colexprrows.go). Every other reader keeps the decline.
 	tailOK bool
-	exc    []uint64
-	nExc   int
+	// tailWant names every attribute the evaluation may load from the tail, so the held bitmaps
+	// they need are built together (colSegment.heldAttrBits).
+	tailWant []uint32
+	exc      []uint64
+	nExc     int
 	// The current segment's cold-tail facts, as colScope keeps them (setSegment).
 	schemaOnly    bool
 	remnants      *remnantSet
