@@ -209,6 +209,19 @@ func vecAggCases() []vecAggCase {
 			aggs:       []AggSpec{{Func: AggCount, Arg: "*"}, {Func: AggSum, Expr: "Cpus * 2"}},
 		},
 		{
+			// MY.X is the row's X wherever it appears; TARGET.X has no target and is undefined.
+			name:       "scoped references",
+			constraint: "MY.Status != 3",
+			groups:     []GroupCol{{Expr: `MY.Owner ?: "UNKNOWN"`}},
+			aggs: []AggSpec{
+				{Func: AggSum, Expr: "MY.Cpus * 2"},
+				{Func: AggCount, Arg: "*", Filter: "MY.Wall > 100"},
+				{Func: AggSum, Expr: "TARGET.Cpus ?: 1"},
+				{Func: AggMax, Expr: "w1units(MY.Wall, MY.Cpus)"},
+			},
+			wantRecordBlocks: true, // TARGET.X declines the vector load and is evaluated per record
+		},
+		{
 			name:       "no group",
 			constraint: "Cpus > 0",
 			aggs:       []AggSpec{{Func: AggSum, Expr: "Wall * Cpus"}, {Func: AggMax, Expr: "Committed / 2.0"}},
@@ -557,8 +570,8 @@ func TestGroupedFromVectorsDeclinesToScan(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		if err := a.Append(ad); err != nil {
-			t.Fatal(err)
+		if aerr := a.Append(ad); aerr != nil {
+			t.Fatal(aerr)
 		}
 		ads = append(ads, ad)
 	}
@@ -573,4 +586,55 @@ func TestGroupedFromVectorsDeclinesToScan(t *testing.T) {
 		t.Errorf("tier %v visited %d, want the scan", st.Tier, st.RecordsVisited)
 	}
 	compareVecAgg(t, "scan", got, bruteAggregate(t, ads, "true", groups, aggs))
+}
+
+// TestScopedMyIsTheRow: MY.X is the row's X whether or not X is also read unscoped, on the vector
+// rung, the scan and the mutable table alike, and a constraint reading MY.X is not decided against
+// an empty ad (it was answered match-none, COUNT 0).
+func TestScopedMyIsTheRow(t *testing.T) {
+	f := newVecAggFixture(t, 3000, 200)
+	sum := func(rows []AggRow) string { return strings.Join(rows[0].Values, ",") }
+	alone := []AggSpec{{Func: AggSum, Expr: "MY.Cpus"}, {Func: AggCount, Arg: "*", Filter: "MY.Cpus > 2"}}
+	plain := []AggSpec{{Func: AggSum, Expr: "Cpus"}, {Func: AggCount, Arg: "*", Filter: "Cpus > 2"}}
+	want, err := f.arch.AggregateColsStats("true", nil, plain, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ladder := f.arch.aggLadder(nil, false)
+	scan, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "true", Aggs: alone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec, err := f.arch.AggregateColsStats("true", nil, alone, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mut, err := f.mut.AggregateColsStats("true", nil, alone, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string][]AggRow{"scan": scan, "vector": vec, "mutable": mut} {
+		if sum(got) != sum(want) {
+			t.Errorf("%s: SUM(MY.Cpus), COUNT FILTER MY.Cpus > 2 = %s, want %s", name, sum(got), sum(want))
+		}
+	}
+	count := []AggSpec{{Func: AggCount, Arg: "*"}}
+	a, err := f.arch.AggregateColsStats("MY.Cpus > 2", nil, count, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.arch.AggregateColsStats("Cpus > 2", nil, count, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum(a) != sum(b) || sum(a) == "0" {
+		t.Errorf("WHERE MY.Cpus > 2 counted %s, WHERE Cpus > 2 %s", sum(a), sum(b))
+	}
+	g, err := f.arch.AggregateColsStats("true", []GroupCol{{Expr: "MY.Status"}}, count, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g) != 4 {
+		t.Errorf("GROUP BY MY.Status: %d groups, want the four statuses", len(g))
+	}
 }

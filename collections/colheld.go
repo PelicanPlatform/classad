@@ -44,16 +44,16 @@ type heldIndex struct {
 
 	// attrs holds, per NON-schema attribute a vectorized cold-tail load has asked about, which of
 	// the segment's records keep it in their remnant (a value the cold tail does not hold: an
-	// expression, a list, an ad). Built on first ask, one remnant pass per attribute, and kept as
-	// a bitmap -- one bit per record per attribute asked about -- rather than in recs, which would
-	// cost four bytes per occurrence of every remnant attribute whether anything asks or not.
+	// expression, a list, an ad). Built on first ask -- one remnant pass for every attribute a
+	// query wants that is not yet built -- and kept as a bitmap, one bit per record per attribute
+	// asked about, rather than in recs, which would cost four bytes per occurrence of every remnant
+	// attribute whether anything asks or not.
 	attrMu sync.Mutex
 	attrs  map[uint32]*heldAttr
 }
 
 // heldAttr is one non-schema attribute's held bitmap (see heldIndex.attrs).
 type heldAttr struct {
-	once sync.Once
 	bits []uint64 // bit i: segment record i holds the attribute in its remnant
 	ok   bool     // false: the remnants could not be read, so every record may hold it
 }
@@ -170,40 +170,43 @@ func (cs *colSegment) walkRemnants(visit func(rec int, gid uint32)) bool {
 	return true
 }
 
-// heldAttrAt is heldAt for an attribute that is NOT a field of the block's schemas: whether record k
-// keeps it in its remnant, where neither the columns nor the cold tail hold it. True when the
-// remnants cannot be read, so a reader told true evaluates the record, which is never wrong.
-func (b *columnarBlock) heldAttrAt(k int, id uint32) bool {
-	cs := b.native
+// heldAttrBits returns the held bitmap of a NON-schema attribute: bit i set when segment record i
+// keeps it in its remnant, where neither the columns nor the cold tail hold it. ok=false when the
+// remnants cannot be read, so a reader must treat every record as holding it. want names every
+// attribute the caller will ask about; the ones not yet built are built together, in one remnant
+// pass. nil, true for a segment that is not columnarized, whose records hold nothing outside it.
+func (cs *colSegment) heldAttrBits(id uint32, want []uint32) ([]uint64, bool) {
 	h := cs.held()
 	if h == nil {
-		return false
+		return nil, true
 	}
 	h.attrMu.Lock()
+	defer h.attrMu.Unlock()
+	if ha := h.attrs[id]; ha != nil {
+		return ha.bits, ha.ok
+	}
 	if h.attrs == nil {
 		h.attrs = map[uint32]*heldAttr{}
 	}
-	ha := h.attrs[id]
-	if ha == nil {
-		ha = &heldAttr{}
-		h.attrs[id] = ha
+	build := map[uint32][]uint64{}
+	words := (cs.offsLen() + 63) / 64
+	for i, w := range append([]uint32{id}, want...) {
+		if _, built := h.attrs[w]; built || (i > 0 && cs.isSchemaField(w)) {
+			continue // a schema field is the held index's, and asked about through heldAt
+		}
+		build[w] = make([]uint64, words)
 	}
-	h.attrMu.Unlock()
-	ha.once.Do(func() {
-		heldIndexBuilds.Add(1)
-		bits := make([]uint64, (cs.offsLen()+63)/64)
-		ha.ok = cs.walkRemnants(func(i int, gid uint32) {
-			if gid == id {
-				bits[i/64] |= 1 << uint(i%64)
-			}
-		})
-		ha.bits = bits
+	heldIndexBuilds.Add(1)
+	ok := cs.walkRemnants(func(i int, gid uint32) {
+		if bits, asked := build[gid]; asked {
+			bits[i/64] |= 1 << uint(i%64)
+		}
 	})
-	if !ha.ok {
-		return true
+	for w, bits := range build {
+		h.attrs[w] = &heldAttr{bits: bits, ok: ok}
 	}
-	i := b.segBase + k
-	return i/64 < len(ha.bits) && ha.bits[i/64]&(1<<uint(i%64)) != 0
+	ha := h.attrs[id]
+	return ha.bits, ha.ok
 }
 
 // heldAt reports whether record k of this block holds field id in its record rather than in the
@@ -269,4 +272,19 @@ func (cs *colSegment) bindNative(c *Collection, seg *segment) {
 		b.native, b.segBase = cs, base
 		base += b.n
 	}
+}
+
+// isSchemaField reports whether id is a field of the segment's base or group schemas.
+func (cs *colSegment) isSchemaField(id uint32) bool {
+	if sch := cs.schema(); sch != nil {
+		if _, ok := sch.byID[id]; ok {
+			return true
+		}
+	}
+	for _, g := range cs.groups {
+		if _, ok := g.schema.byID[id]; ok {
+			return true
+		}
+	}
+	return false
 }

@@ -642,6 +642,7 @@
 0.0 TestEvalAliasedDeclinesDelegated
 0.0 TestEvalAliasedResolvesUnqualifiedRefs
 9.4 TestEvalExprRowsEncrypted
+0.9 TestEvalExprRowsMyScope
 0.4 TestEvalExprRowsRedactedPrivate
 0.9 TestEvalExprRowsTailLoader
 0.6 TestEvaluatedCountsCoverEveryCell

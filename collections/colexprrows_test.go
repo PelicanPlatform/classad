@@ -305,14 +305,60 @@ func TestEvalExprRowsRedactedPrivate(t *testing.T) {
 				t.Fatalf("%v: a redacted reader saw a private value: %s", exprs, g)
 			}
 		}
-		// An unscoped read is declined (the vector would load the column); a scoped one is
-		// evaluated record by record over the scan's projection, where it is undefined.
-		if ok && !strings.Contains(strings.Join(exprs, ","), "MY.") {
+		// Declined, scoped or not: MY.ClaimId is the row's ClaimId.
+		if ok {
 			t.Errorf("%v: served a redacted reader an expression over a private attribute; the scan withholds it", exprs)
 		}
 		// Entitled, the same expression is served.
 		if _, ok := exprRowsVec(a, "true", exprs, false, nil); !ok {
 			t.Errorf("%v: declined an entitled reader", exprs)
 		}
+	}
+}
+
+// TestEvalExprRowsMyScope: MY.X is the row's X, as a vector and record by record, whether or not
+// X is read unscoped too; TARGET.X has no target and is undefined.
+func TestEvalExprRowsMyScope(t *testing.T) {
+	a, err := OpenArchive(ArchiveOptions{Dir: t.TempDir(), SegmentSize: 1 << 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for i := 0; i < 3000; i++ {
+		ad, err := classad.ParseOld(exprRowsTailAd(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Append(ad); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !a.BuildAndEnableSchemaScan(4000, 8) {
+		t.Fatal("no schema")
+	}
+	q, _ := vm.Parse("MY.Y >= 0")
+	n := 0
+	for _, exprs := range [][]string{{"MY.Y * 2", "MY.X ?: -1", "TARGET.Y"}, {"MY.Y * 2", "MY.X ?: -1", "TARGET.Y", "Y * 2", "X ?: -1"}} {
+		var st ScanStats
+		a.EvalExprRows(q, exprs, false, &st, func(r []classad.Value) bool {
+			n++
+			if !r[2].IsUndefined() {
+				t.Fatalf("TARGET.Y = %v, want undefined", r[2])
+			}
+			y, err := r[0].IntValue()
+			if err != nil || y < 0 || y > 24 || y%2 != 0 {
+				t.Fatalf("MY.Y * 2 = %v", r[0])
+			}
+			if len(r) > 3 && (r[0].String() != r[3].String() || r[1].String() != r[4].String()) {
+				t.Fatalf("MY.Y*2=%v Y*2=%v, MY.X=%v X=%v", r[0], r[3], r[1], r[4])
+			}
+			return true
+		})
+		if st.ExprBlocksVector == 0 {
+			t.Errorf("%v: MY.X did not vectorize: %+v", exprs, st)
+		}
+	}
+	if n != 6000 {
+		t.Errorf("%d rows, want 6000", n)
 	}
 }

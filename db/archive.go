@@ -1064,7 +1064,7 @@ func IsMatchAll(constraint string) bool {
 		return false
 	}
 	empty := classad.New()
-	if len(empty.ExternalRefs(expr)) != 0 {
+	if len(empty.ExternalRefs(expr)) != 0 || readsRowScoped(c) {
 		return false
 	}
 	// A visible reference is not the whole question: the read set has to be statically VISIBLE at
@@ -1101,7 +1101,7 @@ func IsMatchNone(constraint string) bool {
 		return false
 	}
 	empty := classad.New()
-	if len(empty.ExternalRefs(expr)) != 0 {
+	if len(empty.ExternalRefs(expr)) != 0 || readsRowScoped(c) {
 		return false
 	}
 	// A visible reference is not the whole question: the read set has to be statically VISIBLE at
@@ -2030,4 +2030,15 @@ func (t *ArchiveTable) GroupSchemaChanges() []GroupSchemaChange { return t.a.Gro
 // GroupSchemaLastAgreement returns the archive's last persisted per-segment agreement, if any.
 func (t *ArchiveTable) GroupSchemaLastAgreement() (GroupSchemaLastAgreement, bool) {
 	return t.a.GroupSchemaLastAgreement()
+}
+
+// readsRowScoped reports whether a constraint reads the row through MY.X, which ExternalRefs does
+// not report (MY names the ad itself) and which an empty ad therefore cannot decide: `MY.Cpus > 2`
+// is false against an empty ad and true of a row with Cpus 4.
+func readsRowScoped(constraint string) bool {
+	q, err := vm.Parse(constraint)
+	if err != nil {
+		return false
+	}
+	return len(collections.RowReadAttrs(q)) != 0
 }
