@@ -409,7 +409,8 @@ func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 	}
 	out := make([]classad.Value, len(els), len(els)+1)
 	copy(out, els)
-	return classad.NewListValue(append(out, v)), len(out) + 1
+	res, w := captured(ev, classad.NewListValue(append(out, v)))
+	return res, addWork(len(out)+1, w)
 }
 
 // builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
@@ -434,7 +435,8 @@ func concatValues(ev *classad.Evaluator, a, b classad.Value) (classad.Value, int
 	}
 	n := len(as) + len(bs)
 	out := make([]classad.Value, 0, n)
-	return classad.NewListValue(append(append(out, as...), bs...)), n
+	res, w := captured(ev, classad.NewListValue(append(append(out, as...), bs...)))
+	return res, addWork(n, w)
 }
 
 // opAddAssign is the operator `x += e` compiles to: `+`, except that a list on the left

@@ -38,3 +38,25 @@ func TestNestedAppendGrowthIsCapped(t *testing.T) {
 		}
 	}
 }
+
+// TestGrowthCapturesAdDataAtItsRealSize: a list grown by append, concat or `+=` around a lazy list
+// from the ad -- 64 references to a 1 KiB string -- or around an ad holding 4 KiB, doubled fourteen
+// times, is a GiB or 64 MiB once evaluated or printed, and must be stopped at the cap rather than
+// measured as its source.
+func TestGrowthCapturesAdDataAtItsRealSize(t *testing.T) {
+	for _, tc := range []struct{ ad, seed string }{
+		{lazyBlobAd(1024, 64), "MY.L"},
+		{lazyBlobAd(4096, 1), "MY.N"},
+	} {
+		for _, grow := range []string{
+			"W = append(append({}, W), W)",
+			"W = concat(append({}, W), append({}, W))",
+			"M = append({}, W)\n    M += append({}, W)\n    W = M",
+		} {
+			src := "W = append({}, " + tc.seed + ")\ni = 0\nwhile i < 14:\n    " + grow + "\n    i += 1\nresult = size(W)\n"
+			if v, ok := mustScript(t, src).RunLimited(mustAd(t, tc.ad), 1<<40); ok {
+				t.Errorf("seeded from %s, %q finished with %s", tc.seed, grow, v)
+			}
+		}
+	}
+}
