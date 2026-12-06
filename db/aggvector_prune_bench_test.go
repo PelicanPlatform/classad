@@ -1,0 +1,90 @@
+package db
+
+import (
+	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
+)
+
+// BenchmarkVectorRungSelectiveIndex is the history shape: an archive of ~1,800 small segments with
+// a categorical index on User, aggregated under `User == "needle"` (a few segments) and under
+// unselective predicates the index does not narrow. It reports the segments each query scanned and
+// pruned beside its time. "scan" is the reference scan rung alone, the path these queries took
+// before the vectorized rung existed.
+func BenchmarkVectorRungSelectiveIndex(b *testing.B) {
+	a := newPruneBenchArchive(b, 60000)
+	preds := []struct{ name, constraint string }{
+		{"selective", `User == "needle"`},
+		{"unselective-string", `Owner != "own1"`},
+		{"unselective-numeric", `Wall > 100`},
+	}
+	run := func(b *testing.B, constraint string, groups []GroupCol, aggs []AggSpec, scanOnly bool) {
+		var st collections.ScanStats
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			st = collections.ScanStats{}
+			if scanOnly {
+				ladder := a.aggLadder(&st, nil, false)
+				if _, ok, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: constraint, GroupCols: groups, Aggs: aggs}); err != nil || !ok {
+					b.Fatalf("scan: ok=%v err=%v", ok, err)
+				}
+				continue
+			}
+			if _, err := a.AggregateColsStats(constraint, groups, aggs, &st); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(st.SegmentsScanned), "segs-scanned")
+		b.ReportMetric(float64(st.SegmentsPruned), "segs-pruned")
+		b.ReportMetric(float64(st.SegmentsIndexSkipped), "segs-index-skipped")
+		b.ReportMetric(float64(st.RecordsVisited), "records-visited")
+	}
+	for _, p := range preds {
+		for _, sh := range pruneShapes() {
+			b.Run(p.name+"/"+sh.name, func(b *testing.B) { run(b, p.constraint, sh.groups, sh.aggs, false) })
+		}
+		b.Run(p.name+"/scan-count", func(b *testing.B) {
+			run(b, p.constraint, nil, []AggSpec{{Func: AggCount, Arg: "*"}}, true)
+		})
+	}
+}
+
+// newPruneBenchArchive is newPruneFixture's archive alone, at benchmark size.
+func newPruneBenchArchive(b *testing.B, n int) *ArchiveTable {
+	b.Helper()
+	cat, err := OpenCatalogConfig(CatalogConfig{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { cat.Close() })
+	a, err := cat.CreateArchiveTable("history", ArchiveConfig{
+		SegmentSize:      1 << 12,
+		CategoricalAttrs: []string{"User", "Owner"},
+		ValueAttrs:       []string{"ClusterId"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		ad, err := classad.ParseOld(pruneAd(i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := a.Append(ad); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if !a.BuildAndEnableSchemaScan(4000, 8) {
+		b.Fatal("no columnar state")
+	}
+	a.Reindex()
+	var st collections.ScanStats
+	if _, err := a.AggregateColsStats("true", nil, []AggSpec{{Func: AggSum, Expr: "Cpus"}}, &st); err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("archive: %d records, %d segments", n, st.SegmentsTotal)
+	return a
+}

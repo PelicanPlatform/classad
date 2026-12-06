@@ -661,6 +661,8 @@
 0.0 TestUserAggregateReducesLikeTheBuiltinItImitates
 0.0 TestUserAggregateUnknownNameFailsTheQuery
 0.0 TestValidTableName
+22.3 TestVectorRungIndexDifferential
+7.5 TestVectorRungPrunesBySelectiveIndex
 0.2 TestViewArchiveConfigPersists
 0.1 TestViewBuildAndQuery
 0.1 TestViewCardinalityHardError

@@ -63,7 +63,7 @@ func (t AggTier) String() string {
 // record is rebuilt from the arena -- ~O(ad width) each -- even for non-matches).
 type ScanStats struct {
 	SegmentsTotal   int // segments in the snapshot
-	SegmentsPruned  int // dropped by zone maps before any record was read
+	SegmentsPruned  int // dropped before any record was read: by zone maps, and on a TierVector pass by the index
 	SegmentsScanned int // segments actually walked
 	// SegmentsOrderSkipped counts the segments an ordered top-K walk never reached: its zone bound on
 	// the order attribute could not beat the k-th value already in hand. They are in SegmentsTotal
@@ -110,9 +110,11 @@ type ScanStats struct {
 	// inside a vectorized block, because the value an expression read was one a vector cannot
 	// hold. ExprRowRecords counts the matching records of windows with no columnar block, each
 	// evaluated record by record. All zero for every other tier. A TierVector pass also fills the
-	// scan counts above: segments scanned and pruned, the visible records it examined, the records
-	// it reassembled (to decide a constraint, evaluate a declined expression, or walk a window
-	// with no columnar block) and the rows it emitted.
+	// scan counts above: segments scanned and pruned (a segment its index proves holds no candidate
+	// is counted pruned as well as index-skipped, since the pass reads none of it), the index
+	// verdicts, the visible records it examined, the records it reassembled (to decide a
+	// constraint, evaluate a declined expression, or walk a window with no columnar block) and the
+	// rows it emitted.
 	ExprBlocksVector     int
 	ExprBlocksRecord     int
 	ExprRecordExceptions int
