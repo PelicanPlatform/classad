@@ -71,6 +71,30 @@ const workOverCap = math.MaxInt
 // measured as what it prints and ships as.
 var maxScriptValueBytes int64 = 16 << 20
 
+// captureWorkLimit bounds the evaluation one capture may do (see captured).
+const captureWorkLimit = DefaultStepBudget
+
+// captured is a list a script built, with every lazy list inside it evaluated -- data read from the
+// ad, held by reference until now -- and the work that took. A list holding a lazy list has a
+// Footprint of the lazy list's source, not of what it evaluates to, so a script that nests one in a
+// list of its own could otherwise build a value far past the cap while measuring under it; and
+// whoever printed, sent or read that value would evaluate the lazy part once per copy. Capturing at
+// the point a script builds the list makes the value's footprint exact and puts the evaluation on
+// this run's budget. Exceeding captureWorkLimit or the value cap ends the run (workOverCap).
+//
+// Only a list the script BUILDS is captured: a lazy list merely passed through -- bound to a local,
+// returned -- is not expanded.
+func captured(ev *classad.Evaluator, v classad.Value) (classad.Value, int) {
+	if !v.IsList() {
+		return v, 0
+	}
+	out, work, ok := ev.Capture(v, captureWorkLimit, maxScriptValueBytes)
+	if !ok {
+		return classad.NewErrorValue(), workOverCap
+	}
+	return out, int(work)
+}
+
 // capWork is workOverCap when v is larger than a script may build, and 0 otherwise.
 func capWork(v classad.Value) int {
 	if (v.IsString() || v.IsList()) && v.Footprint() > maxScriptValueBytes {
@@ -96,6 +120,14 @@ func chargeWork(steps, work, budget int) (int, bool) {
 		return budget + 1, false
 	}
 	return steps + work, true
+}
+
+// addWork adds two charges, saturating at workOverCap.
+func addWork(a, b int) int {
+	if a > workOverCap-b {
+		return workOverCap
+	}
+	return a + b
 }
 
 // sortWork is the work of sorting n items: n times the comparisons per item, log2 n.
@@ -377,7 +409,8 @@ func builtinAppend(ev *classad.Evaluator, args []classad.Value) (classad.Value, 
 	}
 	out := make([]classad.Value, len(els), len(els)+1)
 	copy(out, els)
-	return classad.NewListValue(append(out, v)), len(out) + 1
+	res, w := captured(ev, classad.NewListValue(append(out, v)))
+	return res, addWork(len(out)+1, w)
 }
 
 // builtinConcat is concat(a, b): a's elements followed by b's. ERROR if either argument is ERROR,
@@ -402,7 +435,8 @@ func concatValues(ev *classad.Evaluator, a, b classad.Value) (classad.Value, int
 	}
 	n := len(as) + len(bs)
 	out := make([]classad.Value, 0, n)
-	return classad.NewListValue(append(append(out, as...), bs...)), n
+	res, w := captured(ev, classad.NewListValue(append(append(out, as...), bs...)))
+	return res, addWork(n, w)
 }
 
 // opAddAssign is the operator `x += e` compiles to: `+`, except that a list on the left
@@ -475,14 +509,6 @@ func inputsWork(args []classad.Value) int {
 		w = addWork(w, inputWork(a))
 	}
 	return w
-}
-
-// addWork adds two charges, saturating at workOverCap.
-func addWork(a, b int) int {
-	if a > workOverCap-b {
-		return workOverCap
-	}
-	return a + b
 }
 
 // hasChargedString reports whether any of the first n elements of v is a string that inputWork
