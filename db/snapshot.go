@@ -34,6 +34,67 @@ var (
 	snapMagicV1 = []byte("CADBSNP1")
 )
 
+// snapMagicPrefix is every snapshot magic but its version byte.
+const snapMagicPrefix = "CADBSNP"
+
+// The snapshot format versions. This build reads both and writes SnapshotFormatLatest unless told
+// otherwise (SetSnapshotWriteVersion).
+const (
+	// SnapshotFormatV1 is the format of builds before version 2: each ad as old-ClassAd text. It
+	// is LOSSY -- a string holding a newline, or ending in a backslash inside a list, nested ad or
+	// expression, does not survive it; such an ad is refused when the snapshot is restored.
+	SnapshotFormatV1 = 1
+	// SnapshotFormatV2 holds each ad as a self-contained wire record; every value round-trips.
+	SnapshotFormatV2 = 2
+	// SnapshotFormatLatest is the format written by default.
+	SnapshotFormatLatest = SnapshotFormatV2
+)
+
+// SetSnapshotWriteVersion sets the format this DB's snapshots are written in: SnapshotFormatLatest
+// (or 0, the default), or SnapshotFormatV1 so that a build predating version 2 can read them. A
+// build reads every format up to its own, so this governs only what is written.
+//
+// Pin SnapshotFormatV1 while builds older than version 2 may have to read this node's snapshots --
+// during a rolling upgrade, a raft cluster whose followers restore the leader's snapshots, or ahead
+// of a possible rollback -- and unpin it once every node runs a build that reads version 2. Version 1
+// is lossy (see SnapshotFormatV1).
+//
+// A table opened through a Catalog shares the catalog's setting; see
+// Catalog.SetSnapshotWriteVersion.
+func (db *DB) SetSnapshotWriteVersion(v int) error {
+	if err := checkSnapshotWriteVersion(v); err != nil {
+		return err
+	}
+	db.snapVersion.Store(int32(v))
+	return nil
+}
+
+// SetSnapshotWriteVersion sets the snapshot format every table of the catalog writes, through
+// Catalog.Snapshot and each table's own Snapshot alike. See DB.SetSnapshotWriteVersion.
+func (cat *Catalog) SetSnapshotWriteVersion(v int) error {
+	if err := checkSnapshotWriteVersion(v); err != nil {
+		return err
+	}
+	cat.snapVersion.Store(int32(v))
+	return nil
+}
+
+func checkSnapshotWriteVersion(v int) error {
+	if v != 0 && v != SnapshotFormatV1 && v != SnapshotFormatV2 {
+		return fmt.Errorf("db: snapshot format %d is not one this build writes (%d or %d)",
+			v, SnapshotFormatV1, SnapshotFormatV2)
+	}
+	return nil
+}
+
+// snapshotWriteVersion is the format a snapshot of this DB is written in now.
+func (db *DB) snapshotWriteVersion() int {
+	if v := int(db.snapVersion.Load()); v != 0 {
+		return v
+	}
+	return SnapshotFormatLatest
+}
+
 const (
 	snapFlagEncrypted = 1 << 0
 	snapBatchAds      = 256 // ads per body frame
@@ -70,17 +131,16 @@ func (db *DB) SnapshotWithKey(w io.Writer) ([]byte, error) {
 // snapshotTo writes one table's snapshot to bw WITHOUT flushing -- so a catalog snapshot
 // can stream several tables through one shared writer. It takes the DB-wide lock shared.
 func (db *DB) snapshotTo(bw *bufio.Writer) ([]byte, error) {
-	return db.snapshotToVersion(bw, 2)
+	return db.snapshotToVersion(bw, db.snapshotWriteVersion())
 }
 
-// snapshotToVersion is snapshotTo writing the given format version. Only tests write version 1,
-// to restore what an older build wrote.
+// snapshotToVersion is snapshotTo writing the given format version.
 func (db *DB) snapshotToVersion(bw *bufio.Writer, version int) ([]byte, error) {
 	db.snapMu.RLock()
 	defer db.snapMu.RUnlock()
 
 	magic := snapMagic
-	if version == 1 {
+	if version == SnapshotFormatV1 {
 		magic = snapMagicV1
 	}
 	if _, err := bw.Write(magic); err != nil {
@@ -160,7 +220,7 @@ func (db *DB) snapshotToVersion(bw *bufio.Writer, version int) ([]byte, error) {
 	var ferr error
 	appendAd := func(key string, ad *classad.ClassAd) bool {
 		batch = appendChunk(batch, []byte(key))
-		if version == 1 {
+		if version == SnapshotFormatV1 {
 			batch = appendChunk(batch, []byte(ad.MarshalOldWithPrivate()))
 		} else {
 			batch = appendChunk(batch, wire.EncodeInline(nil, ad.AST()))
@@ -217,6 +277,11 @@ type SnapshotKeys struct {
 
 // Restore replaces the entire DB with the contents of the snapshot in r. It holds the
 // DB-wide lock exclusively: all writers are blocked and the truncate+reload is atomic.
+//
+// It is not atomic against its own failure. The header -- magic, format version and keys -- is
+// checked before anything changes, but the body streams in after the store is emptied, so a frame
+// that cannot be read, or a version-1 ad that cannot be read exactly, fails the restore with the
+// ads before it loaded and the rest absent. Restore again from a good snapshot.
 // An encrypted snapshot is opened with this DB's pool keys against the snapshot's embedded
 // master envelope, so a snapshot taken by any DB sharing a pool key can be restored.
 func (db *DB) Restore(r io.Reader) error { return db.restore(r, SnapshotKeys{}) }
@@ -257,11 +322,15 @@ func (db *DB) restoreFrom(br *bufio.Reader, keys SnapshotKeys) error {
 	if _, err := io.ReadFull(br, magic); err != nil {
 		return fmt.Errorf("db: reading snapshot header: %w", err)
 	}
-	version := 2
+	version := SnapshotFormatV2
 	switch {
 	case bytes.Equal(magic, snapMagic):
 	case bytes.Equal(magic, snapMagicV1):
-		version = 1
+		version = SnapshotFormatV1
+	case bytes.HasPrefix(magic, []byte(snapMagicPrefix)):
+		// Checked before the store is emptied, so refusing a newer format changes nothing.
+		return fmt.Errorf("db: snapshot format %q is newer than this build supports (it reads formats %d to %d)",
+			magic[len(snapMagicPrefix):], SnapshotFormatV1, SnapshotFormatLatest)
 	default:
 		return fmt.Errorf("db: not a snapshot (bad magic)")
 	}
@@ -397,7 +466,7 @@ func (db *DB) loadFrame(plain []byte, nAds uint64, version int) error {
 			return fmt.Errorf("db: truncated snapshot frame (ad %d/%d)", i, nAds)
 		}
 		var ad *classad.ClassAd
-		if version == 1 {
+		if version == SnapshotFormatV1 {
 			var err error
 			if ad, err = parseSnapshotV1Ad(string(body)); err != nil {
 				return fmt.Errorf("db: parsing version-1 snapshot ad %q: %w", string(key), err)
