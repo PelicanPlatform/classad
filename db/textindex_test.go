@@ -50,3 +50,53 @@ func TestTextIndexPersists(t *testing.T) {
 		t.Error("textMatchAll reported as a dynamic reference")
 	}
 }
+
+// TestArchiveTableTextIndex covers the archive table's add, list and drop, and their persistence.
+func TestArchiveTableTextIndex(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := cat.CreateArchiveTable("history", ArchiveConfig{SegmentSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.AppendOld(`HoldReason = "disk quota"`); err != nil {
+		t.Fatal(err)
+	}
+	if changed, aerr := a.AddTextIndex([]string{"HoldReason"}); !changed || aerr != nil {
+		t.Fatalf("AddTextIndex = %v, %v", changed, aerr)
+	}
+	if changed, aerr := a.AddTextIndex([]string{"Cmd", "Args"}); !changed || aerr != nil {
+		t.Fatalf("AddTextIndex = %v, %v", changed, aerr)
+	}
+	if !a.DropTextIndex([]string{"Args", "Cmd"}) || a.DropTextIndex([]string{"Args", "Cmd"}) {
+		t.Error("DropTextIndex did not drop exactly once")
+	}
+	cat.Close()
+	cat, err = OpenCatalog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	a, ok := cat.ArchiveTable("history")
+	if !ok {
+		t.Fatal("archive missing after reopen")
+	}
+	if got := a.TextIndexes(); len(got) != 1 || got[0][0] != "HoldReason" {
+		t.Errorf("text indexes after reopen = %v", got)
+	}
+
+	d, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, aerr := d.AddTextIndex([]string{"*"}); aerr != nil {
+		t.Fatal(aerr)
+	}
+	if !d.DropTextIndex([]string{"*"}) || d.DropTextIndex([]string{"*"}) {
+		t.Error("DB.DropTextIndex did not drop exactly once")
+	}
+}

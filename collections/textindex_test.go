@@ -485,3 +485,64 @@ func TestTextIndexArchiveInterned(t *testing.T) {
 		t.Errorf("private text reached the archive's global index: %+v", st)
 	}
 }
+
+// TestTextIndexConfigAPI covers configuration on both table kinds: refusals at open, add, a
+// duplicate add, a malformed add, listing and drop.
+func TestTextIndexConfigAPI(t *testing.T) {
+	t.Parallel()
+	c, err := Open(Options{TextIndexes: [][]string{{"HoldReason"}, {"Res.Mem"}, {}, {"*", "Cmd"}, {"holdreason"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	refused := c.TextIndexRefusals()
+	if len(refused) != 3 {
+		t.Fatalf("refusals = %v", refused)
+	}
+	for _, r := range refused {
+		if !strings.HasPrefix(r.String(), "text index on (") {
+			t.Errorf("refusal renders as %q", r.String())
+		}
+	}
+	if got := c.TextIndexes(); len(got) != 1 || got[0][0] != "HoldReason" {
+		t.Errorf("TextIndexes = %v", got)
+	}
+	if c.DropTextIndex([]string{"*", "x"}) || c.DropTextIndex([]string{"Cmd"}) {
+		t.Error("DropTextIndex removed an index that does not exist")
+	}
+
+	if !mmapSupported {
+		return
+	}
+	a, err := CreateArchive(ArchiveOptions{Dir: t.TempDir(), SegmentSize: 4096, TextIndexes: [][]string{{"*", "Cmd"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if len(a.TextIndexRefusals()) != 1 {
+		t.Errorf("archive refusals = %v", a.TextIndexRefusals())
+	}
+	for i := range 100 {
+		if err = a.Append(textAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if changed, aerr := a.AddTextIndex([]string{"Cmd", "Args"}); !changed || aerr != nil {
+		t.Fatalf("Archive.AddTextIndex = %v, %v", changed, aerr)
+	}
+	if changed, aerr := a.AddTextIndex([]string{"args", "cmd"}); changed || aerr != nil {
+		t.Errorf("duplicate add = %v, %v", changed, aerr)
+	}
+	if _, aerr := a.AddTextIndex([]string{"a.b"}); aerr == nil {
+		t.Error("a nested path was accepted")
+	}
+	if got := a.TextIndexes(); len(got) != 1 {
+		t.Errorf("archive TextIndexes = %v", got)
+	}
+	if ex := textPlan(t, a.c, `textMatch(Cmd, "alice")`); ex.Plan != "indexed" {
+		t.Errorf("after Archive.AddTextIndex: plan %q: %s", ex.Plan, ex.Reason)
+	}
+	if !a.DropTextIndex([]string{"CMD", "ARGS"}) {
+		t.Error("Archive.DropTextIndex found nothing")
+	}
+}
