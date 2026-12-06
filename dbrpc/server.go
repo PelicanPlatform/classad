@@ -76,6 +76,10 @@ type Server struct {
 	// the accumulated ops are handed to propose, which is the store's sole writer. Set by
 	// the consistent-HA daemon on the leader; nil for a standalone store. See propose.go.
 	propose ProposeFunc
+	// proposeWire says propose applies WriteOp.Wire (SetProposeHookWire). A hook that does not
+	// can only replicate a NewClassAd as its old-ClassAd text, so wire-form NewClassAd writes are
+	// refused while it is set (see wirewrite.go).
+	proposeWire bool
 
 	// qstats aggregates served queries by shape (EnableQueryStats); nil when the server
 	// is not aggregating. Held in an atomic pointer because it is read on every query

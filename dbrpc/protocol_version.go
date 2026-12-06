@@ -273,10 +273,16 @@ const (
 	// other wire-row ops carry it in, answering inline rows the client would misread.
 	FeatWireNames Feature = "wirenames"
 
-	// FeatWireWrites is the wire-form writes: opArchiveAppendWire, opNewAdWire and
-	// opNewAdBatchWire, which carry each ad as a self-contained wire record rather than
-	// old-ClassAd text, so a value that text cannot hold -- a string holding a newline -- is
-	// written as it is. Postdates advertisement, so silence is a no.
+	// FeatArchiveAppendWire is opArchiveAppendWire: an archive append carrying the ad as a
+	// self-contained wire record rather than old-ClassAd text, so a value that text cannot hold --
+	// a string holding a newline -- is appended as it is. Postdates advertisement, so silence is a
+	// no.
+	FeatArchiveAppendWire Feature = "archiveappendwire"
+
+	// FeatWireWrites is opNewAdWire and opNewAdBatchWire, the transaction's NewClassAd writes in
+	// the same form. Not advertised by a server whose propose hook can replicate only old-ClassAd
+	// text (SetProposeHook rather than SetProposeHookWire). Postdates advertisement, so silence is
+	// a no.
 	FeatWireWrites Feature = "wirewrites"
 )
 
@@ -328,6 +334,7 @@ var serverFeatures = []Feature{
 	FeatGroupExpr,
 	FeatAggExpr,
 	FeatQuantiles,
+	FeatArchiveAppendWire,
 	FeatWireWrites,
 }
 
@@ -364,6 +371,11 @@ func (s *Server) SessionAttrs() map[string]string {
 			if _, ok := s.cat.(joinWireCatalog); !ok {
 				continue
 			}
+		}
+		// A wire-form NewClassAd through a propose hook that replicates only text would be
+		// acknowledged and then replicated as a different value.
+		if f == FeatWireWrites && !s.acceptsWireNewAds() {
+			continue
 		}
 		// A chain needs the same catalog AND a join that accepts more than two tables.
 		// The second is not implied by the first: a catalog from an older build has the

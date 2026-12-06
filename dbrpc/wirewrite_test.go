@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -135,7 +136,7 @@ func TestWireWritesRefusedByAnOlderServer(t *testing.T) {
 func TestWireWritesRefusedWithoutTheFeature(t *testing.T) {
 	var feats []Feature
 	for _, f := range serverFeatures {
-		if f != FeatWireWrites {
+		if f != FeatWireWrites && f != FeatArchiveAppendWire {
 			feats = append(feats, f)
 		}
 	}
@@ -151,7 +152,7 @@ func TestWireWritesRefusedWithoutTheFeature(t *testing.T) {
 	})
 	defer cleanup()
 	WithPeerSessionAttrs(sessionAttrsFor(feats))(c)
-	if c.Supports(FeatWireWrites) != SupportNo {
+	if c.Supports(FeatWireWrites) != SupportNo || c.Supports(FeatArchiveAppendWire) != SupportNo {
 		t.Fatal("the client does not read the advertisement as a no; the test proves nothing")
 	}
 	checkWireWritesRefused(t, c)
@@ -210,7 +211,7 @@ func TestWireWritesChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	var se *ServerError
-	if werr := wireWriteStatus(status, body); !errors.As(werr, &se) {
+	if werr := c.wireWriteStatus(FeatWireWrites, status, body); !errors.As(werr, &se) {
 		t.Errorf("a malformed record: err = %v, want a ServerError", werr)
 	}
 	status, body, err = c.callCtx(ctx, func(id uint64) []byte {
@@ -250,8 +251,8 @@ func TestWireWritesChecks(t *testing.T) {
 	}
 }
 
-// TestWireWritesReachTheProposeHook: a wire-form write recorded for a propose hook carries its wire
-// record, which reads back as exactly the ad written, beside the old-ClassAd text.
+// TestWireWritesReachTheProposeHook: a wire-form write recorded for a propose hook that applies wire
+// records carries its record, which reads back as exactly the ad written, beside the old-ClassAd text.
 func TestWireWritesReachTheProposeHook(t *testing.T) {
 	d, err := db.Open("")
 	if err != nil {
@@ -260,7 +261,7 @@ func TestWireWritesReachTheProposeHook(t *testing.T) {
 	defer d.Close()
 	s := NewServer(d)
 	var got []WriteOp
-	s.SetProposeHook(func(_ string, ops []WriteOp) error { got = append(got, ops...); return nil })
+	s.SetProposeHookWire(func(_ string, ops []WriteOp) error { got = append(got, ops...); return nil })
 	cconn, sconn := netPipe()
 	go func() { _ = s.ServeConn(sconn) }()
 	c := NewClient(cconn)
@@ -292,5 +293,160 @@ func TestWireWritesReachTheProposeHook(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireSameWireAd(t, "the hook's wire record", ad, classad.FromAST(a))
+	}
+}
+
+// TestWireWritesValidateAttributeNames: a wire-form write is refused when a top-level attribute
+// name is one old-ClassAd text cannot write and read back as itself -- empty, holding a control
+// character, an '=', a comment marker or surrounding space -- and a batch rejects that ad alone.
+// Names old-ClassAd text does carry are stored, and the stored ad reads back from its text.
+func TestWireWritesValidateAttributeNames(t *testing.T) {
+	ctx := context.Background()
+	c, jobs, arch, _ := wireCatalogPair(t, ServeOptions{IncludePrivate: true})
+	named := func(name string) *classad.ClassAd {
+		return classad.FromAST(&ast.ClassAd{Attributes: []*ast.AttributeAssignment{
+			{Name: name, Value: &ast.IntegerLiteral{Value: 7}},
+			{Name: "Z", Value: &ast.IntegerLiteral{Value: 1}},
+		}})
+	}
+	refused := []string{"", "a\x00b", "x\ny", "a\rb", "tab\there", "a=b", "# x", "// x", "/* x */", " lead", "trail "}
+	tx, err := c.BeginTable(ctx, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch []AdWire
+	for i, name := range refused {
+		var se *ServerError
+		if err = tx.NewClassAdWire(ctx, fmt.Sprintf("r%d", i), named(name)); !errors.As(err, &se) {
+			t.Errorf("NewClassAdWire with name %q: err = %v, want a refusal", name, err)
+		}
+		if err = c.ArchiveAppendWire(ctx, "history", named(name)); !errors.As(err, &se) {
+			t.Errorf("ArchiveAppendWire with name %q: err = %v, want a refusal", name, err)
+		}
+		batch = append(batch, AdWire{Key: fmt.Sprintf("b%d", i), Ad: named(name)})
+	}
+	accepted := []string{"Owner", "my", "TARGET", "a.b", "user:condor_tail_X", "a b", "_x9"}
+	for i, name := range accepted {
+		batch = append(batch, AdWire{Key: fmt.Sprintf("ok%d", i), Ad: named(name)})
+	}
+	rej, err := tx.NewClassAdBatchWire(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rej) != len(refused) {
+		t.Errorf("batch rejected %d ads, want %d: %+v", len(rej), len(refused), rej)
+	}
+	for i, r := range rej {
+		if r.Index != i {
+			t.Errorf("batch reject %d is index %d, want %d", i, r.Index, i)
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range refused {
+		if _, ok := jobs.LookupClassAd(fmt.Sprintf("b%d", i)); ok {
+			t.Errorf("an ad with name %q was stored", refused[i])
+		}
+	}
+	for i, name := range accepted {
+		got, ok := jobs.LookupClassAd(fmt.Sprintf("ok%d", i))
+		if !ok {
+			t.Fatalf("an ad with name %q was not stored", name)
+		}
+		back, perr := classad.ParseOld(got.MarshalOldWithPrivate())
+		if perr != nil {
+			t.Fatalf("name %q: the stored ad's text does not parse: %v", name, perr)
+		}
+		requireSameWireAd(t, "name "+name, got, back)
+	}
+	seq, err := arch.Query("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range seq {
+		t.Fatal("an archive record with a refused name was appended")
+	}
+}
+
+// TestWireNewAdsNeedAWireProposeHook: with a propose hook that replicates only old-ClassAd text, the
+// server neither advertises nor accepts the wire-form NewClassAd writes -- nothing reaches the hook
+// -- while the wire-form archive append, which no hook carries, stays. A hook set with
+// SetProposeHookWire takes them.
+func TestWireNewAdsNeedAWireProposeHook(t *testing.T) {
+	d, err := db.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	s := NewServer(d)
+	var proposed []WriteOp
+	s.SetProposeHook(func(_ string, ops []WriteOp) error { proposed = append(proposed, ops...); return nil })
+	attrs := s.SessionAttrs()
+	feats := attrs[SessionAttrFeatures]
+	if strings.Contains(","+feats+",", ","+string(FeatWireWrites)+",") {
+		t.Errorf("a server with a text-only propose hook advertises %q: %s", FeatWireWrites, feats)
+	}
+	if !strings.Contains(","+feats+",", ","+string(FeatArchiveAppendWire)+",") {
+		t.Errorf("a server with a propose hook stopped advertising %q: %s", FeatArchiveAppendWire, feats)
+	}
+	cconn, sconn := netPipe()
+	go func() { _ = s.ServeConn(sconn) }()
+	c := NewClient(cconn) // advertises nothing, so the client asks
+	defer func() { c.Close(); s.Close() }()
+	ctx := context.Background()
+	ad := wireHardAd(0, "line1\nX = 5")
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.NewClassAdWire(ctx, "1", ad); !errors.Is(err, ErrWireWritesUnsupported) {
+		t.Errorf("NewClassAdWire: err = %v, want ErrWireWritesUnsupported", err)
+	}
+	if _, err = tx.NewClassAdBatchWire(ctx, []AdWire{{Key: "2", Ad: ad}}); !errors.Is(err, ErrWireWritesUnsupported) {
+		t.Errorf("NewClassAdBatchWire: err = %v, want ErrWireWritesUnsupported", err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(proposed) != 0 {
+		t.Errorf("the text-only hook was given %d wire-form writes", len(proposed))
+	}
+
+	s.SetProposeHookWire(func(_ string, ops []WriteOp) error { proposed = append(proposed, ops...); return nil })
+	if feats := s.SessionAttrs()[SessionAttrFeatures]; !strings.Contains(","+feats+",", ","+string(FeatWireWrites)+",") {
+		t.Errorf("a server with a wire propose hook does not advertise %q: %s", FeatWireWrites, feats)
+	}
+	if tx, err = c.Begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.NewClassAdWire(ctx, "1", ad); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(proposed) != 1 || len(proposed[0].Wire) == 0 {
+		t.Errorf("the wire hook was given %+v", proposed)
+	}
+}
+
+// TestWireWriteBadRequestFromASupportingServer: a malformed request to a server that advertised the
+// op is reported as the bad request it is, not as the op being unsupported.
+func TestWireWriteBadRequestFromASupportingServer(t *testing.T) {
+	c, cleanup := testPair(t)
+	defer cleanup()
+	WithPeerSessionAttrs(sessionAttrsFor(serverFeatures))(c)
+	if c.Supports(FeatArchiveAppendWire) != SupportYes {
+		t.Fatal("the client does not read the advertisement as a yes; the test proves nothing")
+	}
+	status, body, err := c.callCtx(context.Background(), func(id uint64) []byte {
+		return putStr(req(id, opArchiveAppendWire), "history") // the record is missing
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if werr := c.wireWriteStatus(FeatArchiveAppendWire, status, body); !errors.Is(werr, ErrBadRequest) || errors.Is(werr, ErrWireWritesUnsupported) {
+		t.Errorf("a truncated frame: err = %v, want ErrBadRequest", werr)
 	}
 }

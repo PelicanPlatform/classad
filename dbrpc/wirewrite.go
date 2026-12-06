@@ -17,17 +17,24 @@ import (
 // refused. The text write ops (opNewAd, opNewAdBatch, opArchiveAppend) inherit that, so a client
 // importing history or restoring a backup could not write such a value at all. These ops take the
 // store's own record encoding, which carries any value, and are otherwise their text counterparts:
-// the same authorization, table gating, system-key refusal and depth check.
+// the same authorization, table gating, system-key refusal and depth check. One check is theirs
+// alone: every top-level attribute name must be one old-ClassAd text can write and read back as
+// itself, since a text op can create no other and every text rendering of the ad depends on it.
 //
-// A client gates on Supports(FeatWireWrites). A server that advertised its features without it is
-// refused before a round trip; one that did not advertise is asked, and its stBadReq is reported as
-// ErrWireWritesUnsupported. Neither falls back to text: text would write a different value for
-// exactly the ads these ops exist for.
+// What is stored is exact; what is rendered as text is not. A text read of the ad (QueryRaw,
+// Query, the text watch) and the old-ClassAd Value a propose hook is given render a string holding
+// a newline as old-ClassAd text renders it, which does not read back as the same value. A reader
+// that needs the value exactly uses a wire-form read.
+//
+// A client gates on Supports(FeatArchiveAppendWire) and Supports(FeatWireWrites). A server that
+// advertised its features without one is refused before a round trip; one that did not advertise
+// is asked, and its stBadReq is reported as ErrWireWritesUnsupported. Neither falls back to text:
+// text would write a different value for exactly the ads these ops exist for.
 
-// ErrWireWritesUnsupported reports that the server does not accept wire-form writes (its build
-// predates FeatWireWrites). Nothing was written. The text forms remain, for values old-ClassAd
-// text can hold.
-var ErrWireWritesUnsupported = errors.New("dbrpc: the server does not accept wire-form writes (it predates the wirewrites feature)")
+// ErrWireWritesUnsupported reports that the server does not accept a wire-form write: its build
+// predates the op, or (for NewClassAd) its propose hook replicates only old-ClassAd text. Nothing
+// was written. The text forms remain, for values old-ClassAd text can hold.
+var ErrWireWritesUnsupported = errors.New("dbrpc: the server does not accept this wire-form write")
 
 // AdWire is one keyed ad for NewClassAdBatchWire.
 type AdWire struct {
@@ -35,10 +42,14 @@ type AdWire struct {
 	Ad  *classad.ClassAd
 }
 
-// refuseWireWrites returns ErrWireWritesUnsupported when the server advertised that it lacks them.
-func (c *Client) refuseWireWrites() error {
-	if c.Supports(FeatWireWrites) == SupportNo {
-		return fmt.Errorf("%w; the server advertised its features and this was not among them", ErrWireWritesUnsupported)
+// wireWritesRefusedPrefix opens the message of a server's refusal of a wire-form write it does not
+// take, which the client maps to ErrWireWritesUnsupported.
+const wireWritesRefusedPrefix = "wire writes unsupported: "
+
+// refuseWireWrites returns ErrWireWritesUnsupported when the server advertised that it lacks f.
+func (c *Client) refuseWireWrites(f Feature) error {
+	if c.Supports(f) == SupportNo {
+		return fmt.Errorf("%w; the server advertised its features and %q was not among them", ErrWireWritesUnsupported, f)
 	}
 	return nil
 }
@@ -48,13 +59,17 @@ func encodeWireAd(ad *classad.ClassAd) []byte {
 	return wire.EncodeInline(nil, ad.AST())
 }
 
-// wireWriteStatus maps a wire-form write's reply status to its error.
-func wireWriteStatus(status int32, body *reader) error {
+// wireWriteStatus maps a wire-form write's reply status to its error. stBadReq means the server
+// does not know the op only when it did not say it does; from one that advertised f it is a
+// malformed request like any other.
+func (c *Client) wireWriteStatus(f Feature, status int32, body *reader) error {
 	switch status {
 	case stOK:
 		return nil
 	case stBadReq:
-		return ErrWireWritesUnsupported
+		if c.Supports(f) != SupportYes {
+			return ErrWireWritesUnsupported
+		}
 	}
 	return statusErr(status, body)
 }
@@ -62,7 +77,7 @@ func wireWriteStatus(status int32, body *reader) error {
 // ArchiveAppendWire is ArchiveAppend with the ad sent as a wire record, so any value it holds is
 // appended as it is. See ErrWireWritesUnsupported for a server without it.
 func (c *Client) ArchiveAppendWire(ctx context.Context, name string, ad *classad.ClassAd) error {
-	if err := c.refuseWireWrites(); err != nil {
+	if err := c.refuseWireWrites(FeatArchiveAppendWire); err != nil {
 		return err
 	}
 	b := encodeWireAd(ad)
@@ -72,13 +87,13 @@ func (c *Client) ArchiveAppendWire(ctx context.Context, name string, ad *classad
 	if err != nil {
 		return err
 	}
-	return wireWriteStatus(status, body)
+	return c.wireWriteStatus(FeatArchiveAppendWire, status, body)
 }
 
 // NewClassAdWire is NewClassAd with the ad sent as a wire record, so any value it holds is stored
 // as it is. See ErrWireWritesUnsupported for a server without it.
 func (t *Tx) NewClassAdWire(ctx context.Context, key string, ad *classad.ClassAd) error {
-	if err := t.c.refuseWireWrites(); err != nil {
+	if err := t.c.refuseWireWrites(FeatWireWrites); err != nil {
 		return err
 	}
 	b := encodeWireAd(ad)
@@ -88,7 +103,7 @@ func (t *Tx) NewClassAdWire(ctx context.Context, key string, ad *classad.ClassAd
 	if err != nil {
 		return err
 	}
-	return wireWriteStatus(status, body)
+	return t.c.wireWriteStatus(FeatWireWrites, status, body)
 }
 
 // NewClassAdBatchWire is NewClassAdBatch with each ad sent as a wire record: one round trip for
@@ -98,7 +113,7 @@ func (t *Tx) NewClassAdBatchWire(ctx context.Context, items []AdWire) ([]AdRejec
 	if len(items) == 0 {
 		return nil, nil
 	}
-	if err := t.c.refuseWireWrites(); err != nil {
+	if err := t.c.refuseWireWrites(FeatWireWrites); err != nil {
 		return nil, err
 	}
 	enc := make([][]byte, len(items))
@@ -115,7 +130,7 @@ func (t *Tx) NewClassAdBatchWire(ctx context.Context, items []AdWire) ([]AdRejec
 	if err != nil {
 		return nil, err
 	}
-	if err := wireWriteStatus(status, body); err != nil {
+	if err := t.c.wireWriteStatus(FeatWireWrites, status, body); err != nil {
 		return nil, err
 	}
 	return parseAdBatchReply(body, 0, nil), nil
@@ -131,11 +146,46 @@ func decodeWireWrite(op, key string, b []byte) (*classad.ClassAd, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: decoding the wire ad: %w", op, key, err)
 	}
+	for _, attr := range a.Attributes {
+		if !oldTextName(attr.Name) {
+			return nil, fmt.Errorf("%s %s: attribute name %q cannot be written as old-ClassAd text", op, key, attr.Name)
+		}
+	}
 	ad := classad.FromAST(a)
 	if err := wire.CheckDepth(ad.AST()); err != nil {
 		return nil, fmt.Errorf("%s %s: %w", op, key, err)
 	}
 	return ad, nil
+}
+
+// oldTextName reports whether name, as a top-level attribute, is one old-ClassAd text writes and
+// reads back as itself -- the only names a text write can create. A plain identifier is; anything
+// else is asked of the old-ClassAd parser, after refusing outright the empty name and control
+// characters, which no line of text can carry as a name.
+func oldTextName(name string) bool {
+	if name == "" {
+		return false
+	}
+	plain := true
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			return false
+		case c == '_', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9' && i > 0:
+		default:
+			plain = false
+		}
+	}
+	if plain {
+		return true
+	}
+	ad, err := classad.ParseOld(name + " = 0")
+	if err != nil {
+		return false
+	}
+	attrs := ad.AST().Attributes
+	return len(attrs) == 1 && attrs[0].Name == name
 }
 
 // archiveAppendWire answers opArchiveAppendWire.
@@ -159,8 +209,21 @@ func (s *Server) archiveAppendWire(reqID uint64, r *reader) []byte {
 	return resp(reqID, stOK)
 }
 
+// refuseWireNewAd is the refusal of a wire-form NewClassAd by a server whose propose hook replicates
+// only old-ClassAd text, or nil when the server takes them.
+func (s *Server) refuseWireNewAd(reqID uint64) []byte {
+	if s.acceptsWireNewAds() {
+		return nil
+	}
+	return respErr(reqID, wireWritesRefusedPrefix+
+		"this server replicates NewClassAd writes as old-ClassAd text, which cannot hold every value a wire-form write can")
+}
+
 // newAdWire answers opNewAdWire, under the transaction's lock.
 func (s *Server) newAdWire(reqID uint64, r *reader, st *serverTxn) []byte {
+	if refused := s.refuseWireNewAd(reqID); refused != nil {
+		return refused
+	}
 	key := r.str()
 	b := r.bytesRef()
 	if r.err != nil {
@@ -180,6 +243,9 @@ func (s *Server) newAdWire(reqID uint64, r *reader, st *serverTxn) []byte {
 // newAdBatchWire answers opNewAdBatchWire, under the transaction's lock: an ad that cannot be
 // read or written is rejected by index and skipped, as opNewAdBatch does.
 func (s *Server) newAdBatchWire(reqID uint64, r *reader, st *serverTxn) []byte {
+	if refused := s.refuseWireNewAd(reqID); refused != nil {
+		return refused
+	}
 	n := r.i32()
 	if r.err != nil || n < 0 {
 		return respBad(reqID)

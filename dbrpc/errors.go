@@ -86,6 +86,8 @@ func (e *ServerError) Is(target error) bool {
 		return strings.HasPrefix(e.Msg, cursorExpiredPrefix)
 	case ErrSystemKey:
 		return strings.HasPrefix(e.Msg, systemKeyPrefix)
+	case ErrWireWritesUnsupported:
+		return strings.HasPrefix(e.Msg, wireWritesRefusedPrefix)
 	case ErrInternal:
 		return strings.HasPrefix(e.Msg, internalErrorPrefix)
 	case ErrTooDeep:
