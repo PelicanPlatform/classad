@@ -99,6 +99,9 @@ type colMergeCase struct {
 	reopen bool
 	// literal appends ads whose remnants are all tiny (colMergeAdTextLiteral).
 	literal bool
+	// heldMixed columnarizes the first half without held sections, as a build before them did, so the
+	// merges mix sources with and without them.
+	heldMixed bool
 	// rawSwitch writes the first half with RawRecords negative (every remnant compressed, payload
 	// version 3 or older) and reopens with the case's own RawRecords for the second half.
 	rawSwitch bool
@@ -199,6 +202,8 @@ func colMergeCases() []colMergeCase {
 		{name: "encrypted, widened", opts: enc, n: 600, migrate: true, widen: true, wantFallback: true},
 		{name: "encrypted, migration in progress", opts: enc, n: 600, migrate: true, migratePartial: true, wantConcat: true},
 		{name: "schema change", opts: noGroups, n: 900, reschema: true, target: 1, maxRun: 2, wantConcat: true, wantFallback: true},
+		{name: "held sections mixed", opts: groups, n: 2000, retrain: true, groups: true, heldMixed: true, wantConcat: true,
+			wantTranscode: true},
 	}
 }
 
@@ -215,6 +220,7 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 	if cerr != nil {
 		t.Fatal(cerr)
 	}
+	a.c.heldBitmapsOff.Store(tc.heldMixed)
 	gen := colMergeAdText
 	if tc.dictOrders {
 		gen = colMergeAdTextDictOrder
@@ -328,6 +334,11 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 			}
 		}
 		appendRange(tc.n/2, tc.n)
+	} else if tc.heldMixed {
+		appendRange(q, tc.n/2)
+		a.c.waitColSeal()
+		a.c.heldBitmapsOff.Store(false)
+		appendRange(tc.n/2, tc.n)
 	} else if tc.reopen {
 		appendRange(q, tc.n/2)
 		a.c.waitColSeal()
@@ -354,6 +365,9 @@ func buildColMergeArchive(t *testing.T, dir string, tc colMergeCase) (ArchiveOpt
 		if segs, grouped := colMergeGroupCensus(a.c); grouped != segs {
 			t.Fatalf("setup: %d of %d sealed segments carry group columns", grouped, segs)
 		}
+	}
+	if f, u, _ := requireHeldSectionsExact(t, "setup", a.c); tc.heldMixed && (f == 0 || u == 0) {
+		t.Fatalf("setup: %d segments with held sections and %d without; the case needs both", f, u)
 	}
 	if raw, comp := colMergeRemnantCensus(a.c); (tc.raw == rawAll && (raw == 0 || comp != 0)) ||
 		(tc.raw == rawNone && (raw != 0 || comp == 0)) || (tc.raw == rawBoth && (raw == 0 || comp == 0)) {
@@ -795,6 +809,9 @@ type colMergeOutcome struct {
 	reasons                           []string
 	// segs and grouped are colMergeGroupCensus after the merge.
 	segs, grouped int
+	// heldWith and heldWithout count the merged archive's segments with and without held sections, and
+	// heldMixedRuns the concatenated merges whose sources had both.
+	heldWith, heldWithout, heldMixedRuns int
 }
 
 // mergeColMergeArchive opens the archive at opts.Dir, runs a merge pass with the concatenating path
@@ -814,6 +831,9 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, tc colMergeCase, mi
 			o.transcoded += st.transcoded
 			o.recompressed += st.recompressed
 			o.rekeyed += st.rekeyed
+			if st.heldCarried > 0 && st.heldLearned > 0 {
+				o.heldMixedRuns++
+			}
 		},
 	})
 	target := tc.target
@@ -829,6 +849,7 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, tc colMergeCase, mi
 	requireColumnar(t, "merged", a.c)
 	requireRawPayloadVersions(t, "merged", a.c)
 	o.segs, o.grouped = colMergeGroupCensus(a.c)
+	o.heldWith, o.heldWithout, _ = requireHeldSectionsExact(t, "merged", a.c)
 	o.live = colMergeReads(t, a, midSeq)
 	requireExactZones(t, "merged", a.c)
 	if err := a.Close(); err != nil {
@@ -841,6 +862,7 @@ func mergeColMergeArchive(t *testing.T, opts ArchiveOptions, tc colMergeCase, mi
 	}
 	defer r.Close()
 	requireColumnar(t, "merged, reopened", r.c)
+	requireHeldSectionsExact(t, "merged, reopened", r.c)
 	requireRawPayloadVersions(t, "merged, reopened", r.c)
 	o.reopened = colMergeReads(t, r, midSeq)
 	return o
@@ -914,6 +936,19 @@ func runColMergeCase(t *testing.T, name string) {
 	if tc.wantRecompress && o.recompressed == 0 {
 		t.Error("no record was stored afresh under the merged codec")
 	}
+	if tc.heldMixed {
+		// Every concatenated merge carried its sources' held sections or learned them, and a segment
+		// left without one is a source no merge reached.
+		_, before, _ := requireHeldSectionsExact(t, "before", mustOpenArchive(t, opts, src).c)
+		t.Logf("held sections: %d segments without before the merge, %d with and %d without after", before,
+			o.heldWith, o.heldWithout)
+		if o.heldWithout >= before {
+			t.Errorf("the merge left %d segments without held sections, of %d", o.heldWithout, before)
+		}
+		if o.heldMixedRuns == 0 {
+			t.Error("no concatenated merge mixed sources with and without held sections")
+		}
+	}
 	diffColMergeReads(t, "concatenated", want, o.live)
 	diffColMergeReads(t, "concatenated, reopened", want, o.reopened)
 
@@ -939,6 +974,7 @@ var colMergeCaseNames = []string{
 	"raw and compressed remnants", "raw and compressed remnants, two codecs", "interned+inline", "groups", "groups, raw remnants", "groups change",
 	"reordered dictionaries", "encrypted, certified", "encrypted, certified, interned+inline",
 	"encrypted, uncertified", "encrypted, widened", "encrypted, migration in progress", "schema change",
+	"held sections mixed",
 }
 
 func TestColumnarMergeEveryCaseRuns(t *testing.T) {
@@ -985,6 +1021,19 @@ func TestColumnarMerge_EncryptedMigrating(t *testing.T) {
 	runColMergeCase(t, "encrypted, migration in progress")
 }
 func TestColumnarMerge_SchemaChange(t *testing.T) { runColMergeCase(t, "schema change") }
+func TestColumnarMerge_HeldMixed(t *testing.T)    { runColMergeCase(t, "held sections mixed") }
+
+// mustOpenArchive opens a copy of the archive at src with opts, closed at the test's end.
+func mustOpenArchive(t *testing.T, opts ArchiveOptions, src string) *Archive {
+	t.Helper()
+	opts.Dir = copyTree(t, src)
+	a, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	return a
+}
 
 // colMergeCrashBeforeCommit stages a concatenated merge of every sealed segment of the archive at
 // opts.Dir, abandons it as a crash after its intent marker and before the rename would, and requires

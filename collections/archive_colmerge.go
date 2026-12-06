@@ -98,6 +98,9 @@ type colMergeSeams struct {
 // records stored afresh under the merged codec, and sources whose cold tails were rekeyed.
 type colMergeStats struct {
 	transcoded, recompressed, rekeyed int
+	// heldCarried and heldLearned count the sources whose held sections were copied, and those whose
+	// held sets were learned from their remnants because their payloads carry none.
+	heldCarried, heldLearned int
 }
 
 // colMergeSource is one source of a concatenated merge: its parsed payload and how its records reach
@@ -111,6 +114,15 @@ type colMergeSource struct {
 	transcode bool
 	// recompress means the records are stored under another codec than the output's.
 	recompress bool
+}
+
+// published returns the source segment's published payload, bound to its records, for the passes that
+// read them (carryHeldSections); nil when there is none.
+func (src *colMergeSource) published() *colSegment {
+	if cn := src.seg.colNative.Load(); cn != nil {
+		return cn.seg
+	}
+	return nil
 }
 
 // concatColumnarRun builds the merge of run by concatenating the sources' columnar payloads and
@@ -368,6 +380,22 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 			if !src.cs.dictKeyed {
 				cs.dictKeyed = false
 			}
+		}
+	}
+	// The held sections. A source's bitmaps name its own records by field ordinal, and the sources'
+	// schemas are byte-identical, so each is moved to where its records land and unioned. A source
+	// written without a section has its set learned from its remnants (the pass its readers would make),
+	// so the merge leaves no segment behind on the format; when that cannot be done the merged payload
+	// goes without, and its readers learn the set from the records exactly as they did from the source's.
+	{
+		parsed := make([]*colSegment, len(srcs))
+		published := make([]*colSegment, len(srcs))
+		nrecs := make([]int, len(srcs))
+		for i, src := range srcs {
+			parsed[i], published[i], nrecs[i] = src.cs, src.published(), len(src.offs)
+		}
+		if learned, ok := mergeHeldSections(cs, parsed, published, nrecs); ok {
+			st.heldCarried, st.heldLearned = len(srcs)-learned, learned
 		}
 	}
 	nrec := 0

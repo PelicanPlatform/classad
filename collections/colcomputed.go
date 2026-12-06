@@ -1113,13 +1113,13 @@ const (
 var heldExceptionEvals atomic.Int64
 
 // heldUncomputed returns how many records of this block hold field idx (id) in the record without a
-// computed value, or -1 when the held index cannot say. Cached on the segment's held index, since both
-// the index and the computed values are fixed for the segment's life.
+// computed value, or -1 when the held set cannot say. Cached on the segment's held index, since both
+// the held set and the computed values are fixed for the segment's life.
 func (b *columnarBlock) heldUncomputed(idx int, id uint32, bc *blockCache) int {
-	h := b.native.held()
-	if h == nil || !h.ok {
+	if b.native == nil || b.native.heldIdx == nil {
 		return -1
 	}
+	h := b.native.heldIdx
 	key := [2]int{b.segBase, idx}
 	h.excMu.Lock()
 	v, ok := h.uncomputed[key]
@@ -1127,18 +1127,17 @@ func (b *columnarBlock) heldUncomputed(idx int, id uint32, bc *blockCache) int {
 	if ok {
 		return v
 	}
-	list := h.recs[id]
-	lo := uint32(b.segBase)
 	cb := b.computedBits(idx)
-	i := sort.Search(len(list), func(i int) bool { return list[i] >= lo })
-	for ; i < len(list) && list[i] < lo+uint32(b.n); i++ {
-		k := int(list[i] - lo)
+	if !b.heldEachOf(id, func(k int) bool {
 		if cb != nil && testBit(cb, k) {
-			continue // computed into the column: no value to decode to know that
+			return true // computed into the column: no value to decode to know that
 		}
 		if _, ok := b.computedNode(k, idx, bc); !ok {
 			v++
 		}
+		return true
+	}) {
+		return -1
 	}
 	h.excMu.Lock()
 	if h.uncomputed == nil {
@@ -1191,21 +1190,6 @@ const (
 	computedBehindTotal    = 16
 )
 
-// blockAt returns the base block holding segment record index i, and i's offset within it.
-func (cs *colSegment) blockAt(i int) (*columnarBlock, int) {
-	base := 0
-	for _, b := range cs.blocks {
-		if b == nil {
-			return nil, 0
-		}
-		if i < base+b.n {
-			return b, i - base
-		}
-		base += b.n
-	}
-	return nil, 0
-}
-
 // computedBehind reports whether cs holds cells THIS build would compute into its columns but that
 // were left in the records -- the state a payload is in when the build that columnarized it could
 // not compute as much as this one can. Widening what a computed value may contain changes neither
@@ -1229,9 +1213,10 @@ func (cs *colSegment) computedBehind() bool {
 	if s == nil {
 		return false
 	}
-	h := cs.held()
-	if h == nil || !h.ok {
-		return false // the remnants could not be read: assume nothing, rewrite nothing
+	for _, b := range cs.blocks {
+		if _, known, _ := b.heldView(); !known {
+			return false // the held set cannot be read: assume nothing, rewrite nothing
+		}
 	}
 	cc := newCellComputer(c)
 	if cc == nil {
@@ -1241,37 +1226,45 @@ func (cs *colSegment) computedBehind() bool {
 	for idx := range s.fields {
 		id := s.fields[idx].id
 		perField := 0
-		for _, gk := range h.recs[id] {
-			if total >= computedBehindTotal || perField >= computedBehindPerField {
+		behind := false
+		for _, b := range cs.blocks {
+			if total >= computedBehindTotal || perField >= computedBehindPerField || behind {
 				break
 			}
-			b, k := cs.blockAt(int(gk))
-			if b == nil {
-				break
-			}
-			if cb := b.computedBits(idx); cb != nil && testBit(cb, k) {
-				continue // the slot already holds a computed value
-			}
-			total++
-			perField++
-			iw, err := c.recordWire(seg, cs.offAt(int(gk)))
-			if err != nil {
-				continue
-			}
-			// A persistent collection's records store NAMES; the id-keyed walk cells() does sees
-			// nothing in one, so every ad would look empty and no segment would ever be behind.
-			if c.inline {
-				in, ok := c.recordToInterned(nil, iw)
-				if !ok {
-					continue
+			cb := b.computedBits(idx)
+			b.heldEachOf(id, func(k int) bool {
+				if total >= computedBehindTotal || perField >= computedBehindPerField {
+					return false
 				}
-				iw = in
-			}
-			for _, cell := range cc.cells(iw, s) {
-				if cell.idx == idx {
+				if cb != nil && testBit(cb, k) {
+					return true // the slot already holds a computed value
+				}
+				total++
+				perField++
+				iw, err := c.recordWire(seg, cs.offAt(b.segBase+k))
+				if err != nil {
 					return true
 				}
-			}
+				// A persistent collection's records store NAMES; the id-keyed walk cells() does sees
+				// nothing in one, so every ad would look empty and no segment would ever be behind.
+				if c.inline {
+					in, ok := c.recordToInterned(nil, iw)
+					if !ok {
+						return true
+					}
+					iw = in
+				}
+				for _, cell := range cc.cells(iw, s) {
+					if cell.idx == idx {
+						behind = true
+						return false
+					}
+				}
+				return true
+			})
+		}
+		if behind {
+			return true
 		}
 		if total >= computedBehindTotal {
 			break

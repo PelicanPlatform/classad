@@ -664,6 +664,10 @@ type Collection struct {
 	// colMergeSeams are the test seams of this collection's merges (archive_colmerge.go); nil in
 	// production.
 	colMergeSeams atomic.Pointer[colMergeSeams]
+	// heldBitmapsOff is a test seam: true columnarizes without the held section, writing the payload
+	// every build before colPayloadFlagHeldBitmaps wrote, so a test can build the mixed store an
+	// upgraded table holds. Production leaves it false.
+	heldBitmapsOff atomic.Bool
 	// rowGroupBytes is Options.RowGroupBytes, settable at runtime (SetRowGroupBytes) because it only
 	// governs row groups sealed from now on -- blocks already written record their own layout. Atomic
 	// because every scan that seals a segment reads it.

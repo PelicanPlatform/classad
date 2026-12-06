@@ -65,6 +65,14 @@ type colSegment struct {
 	// the writer that stored a remnant raw, and read back from the version.
 	rawRecords bool
 
+	// heldBitmaps records that the payload carries a held section (colPayloadFlagHeldBitmaps): per
+	// schema field, the roaring bitmap of the records keeping it in their remnants, written when the
+	// segment was columnarized, so no remnant is read to learn it (colheld.go). heldSec is the section's
+	// body -- a view of the payload for a parsed one -- and heldSecBytes its size on disk.
+	heldBitmaps  bool
+	heldSec      []byte
+	heldSecBytes uint32
+
 	// For a columnarized segment's payload only (see bindNative): the collection and the arena the
 	// remnants live in, and the lazily built index of the schema-field cells those remnants still
 	// hold (colheld.go). nil on a sidecar payload, whose blocks hold every value they describe.
@@ -176,6 +184,20 @@ type SchemaScanInfo struct {
 	// because they were asked for rather than because they cleared the floor.
 	Require        []string            `json:"require,omitempty"`
 	RequireSkipped []SchemaRequireSkip `json:"requireSkipped,omitempty"`
+	// HeldSectionSegments is how many of ColumnarSegments carry a held section: the record, per row
+	// group, of which schema-field cells the records keep (expressions, nested ads, lists, sealed
+	// values), so a column reader answers "is this cell in the record" from the payload alone.
+	// HeldSectionBytes is what those sections cost on disk, in total.
+	//
+	// HeldScanSegments is the rest of ColumnarSegments, written before the section existed: the first
+	// reader of one in each process decompresses every remnant of the segment to learn the same set.
+	// HeldScansBuilt is how many of them have paid that pass in this process, and HeldScanBytes what
+	// their learned sets hold resident.
+	HeldSectionSegments int   `json:"heldSectionSegments,omitempty"`
+	HeldSectionBytes    int64 `json:"heldSectionBytes,omitempty"`
+	HeldScanSegments    int   `json:"heldScanSegments,omitempty"`
+	HeldScansBuilt      int   `json:"heldScansBuilt,omitempty"`
+	HeldScanBytes       int64 `json:"heldScanBytes,omitempty"`
 }
 
 // SchemaScanGroup is one committed secondary (group) schema: the co-occurring attributes stored
@@ -289,8 +311,19 @@ func (c *Collection) SchemaScanInfo() SchemaScanInfo {
 		for _, seg := range sh.segs {
 			if seg != nil && seg != act && seg.used > 0 {
 				info.SealedSegments++
-				if seg.columnarized() {
+				if cn := seg.colNative.Load(); cn != nil {
 					info.ColumnarSegments++
+					switch cs := cn.seg; {
+					case cs.heldBitmaps:
+						info.HeldSectionSegments++
+						info.HeldSectionBytes += int64(cs.heldSecBytes)
+					default:
+						info.HeldScanSegments++
+						if h := cs.heldIdx; h != nil && h.built.Load() {
+							info.HeldScansBuilt++
+							info.HeldScanBytes += int64(h.set.size())
+						}
+					}
 				}
 				if seg.colblk.Load() != nil {
 					info.CoveredSegments++

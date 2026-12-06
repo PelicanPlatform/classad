@@ -740,7 +740,7 @@ func testColPayloadUnsortedVersion4Reads(t *testing.T, dir, control string, want
 // reports the segment unsupported rather than damaged, and Repair leaves it alone. Taking it for damage
 // would have opened the store with that segment's rows missing from every read.
 func testColPayloadUnknownFlagRefused(t *testing.T, dir string, want []string) {
-	const flag = 1 << 1
+	const flag = colPayloadFlagHeldBitmaps << 1
 	var target string
 	editPayloads(t, dir, func(p string, blob []byte) []byte {
 		if target != "" {
@@ -755,10 +755,10 @@ func testColPayloadUnknownFlagRefused(t *testing.T, dir string, want []string) {
 		if cs.hasComputed() {
 			t.Fatal("setup: a computed trailer follows the flags word")
 		}
-		// The flags word ends the body before the remnant-name trailer.
-		cs.remnants = nil
+		// The flags word ends the body before the held section and the remnant-name trailer.
+		cs.remnants, cs.heldBitmaps = nil, false
 		at := len(marshalColPayload(cs, nameOf)) - 4
-		if binary.LittleEndian.Uint32(blob[at:])&^colPayloadFlagRaw != 0 {
+		if binary.LittleEndian.Uint32(blob[at:])&^colPayloadKnownFlags != 0 {
 			t.Fatal("setup: the flags word is not where it should be")
 		}
 		nb := bytes.Clone(blob)

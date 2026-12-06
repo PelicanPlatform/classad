@@ -128,6 +128,14 @@ func (s remDictShape) archiveOptions(dir string, dict int) ArchiveOptions {
 // caller can make the reopened process number names differently from the writer.
 func buildRemDictStore(t *testing.T, s remDictShape, dict, n int, gen func(int) string, reopen func(*Options)) remDictStore {
 	t.Helper()
+	return buildRemDictStoreWith(t, s, dict, n, gen, reopen, nil)
+}
+
+// buildRemDictStoreWith is buildRemDictStore calling setup on the writing collection before any record
+// is written.
+func buildRemDictStoreWith(t *testing.T, s remDictShape, dict, n int, gen func(int) string, reopen func(*Options),
+	setup func(*Collection)) remDictStore {
+	t.Helper()
 	dir := t.TempDir()
 	st := remDictStore{dir: dir}
 	// A freshly derived schema breaks ties between fields of one kind and width by intern id, and a
@@ -153,6 +161,9 @@ func buildRemDictStore(t *testing.T, s remDictShape, dict, n int, gen func(int) 
 			t.Fatal(err)
 		}
 		pin(a.c)
+		if setup != nil {
+			setup(a.c)
+		}
 		for i := range n {
 			if err = a.Append(mustAd(t, gen(i))); err != nil {
 				t.Fatal(err)
@@ -185,6 +196,9 @@ func buildRemDictStore(t *testing.T, s remDictShape, dict, n int, gen func(int) 
 		t.Fatal(err)
 	}
 	pin(c)
+	if setup != nil {
+		setup(c)
+	}
 	for i := range n {
 		k := fmt.Sprintf("%d.0", i)
 		st.keys = append(st.keys, k)

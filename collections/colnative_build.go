@@ -363,6 +363,15 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		}
 		rems = append(rems, remnant{off: o, body: body})
 	}
+	// Which schema-field cells each record keeps, recorded in the payload so no reader has to learn it
+	// by reading every remnant (colheld.go). Taken from the bodies before lists move out of them and the
+	// remnant dictionary turns nodes into references, neither of which a walk can step over; both keep
+	// every key, so the set is the one a reader expanding the stored remnant would find.
+	heldBodies := make([][]byte, len(rems))
+	for i := range rems {
+		heldBodies[i] = rems[i].body
+	}
+	heldAdded := c.attachHeldSections(cs, heldBodies, d)
 	// The list cells the list columns hold, moved out of the records (collistmove.go). After the name list
 	// read the bodies -- a moved list keeps its key, so its name is listed either way -- and before the
 	// remnant dictionary, which then sees each moved cell as the placeholder it now is.
@@ -400,9 +409,9 @@ func (c *Collection) columnarizeSegment(sh *shard, src *segment, s *adSchema, ho
 		cs.rawRecords = cs.rawRecords || f != 0
 		total += recordLen(len(recKey(src.data, rems[i].off)), len(enc))
 	}
-	if (remDict || listsMoved || cs.rawRecords) && !remNamed {
-		// Re-marshaled so the payload carries the dictionaries and moved lists, and the flag raw
-		// remnants need, and the size below includes them.
+	if (remDict || listsMoved || cs.rawRecords || heldAdded) && !remNamed {
+		// Re-marshaled so the payload carries the dictionaries, moved lists and held section, and the
+		// flag raw remnants need, and the size below includes them.
 		if blob = marshalColPayload(cs, func(id uint32) (string, bool) { return c.intern.Name(id) }); blob == nil {
 			return nil, nil, nil
 		}
