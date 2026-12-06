@@ -2,6 +2,7 @@ package classad
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -31,25 +32,63 @@ func TestFootprint(t *testing.T) {
 	}
 }
 
-func TestMaterializeListsHonoursTheEvaluator(t *testing.T) {
-	ad, err := Parse(`[L = {CurrentTime, 1}]`)
+func TestCaptureEvaluatesLazyListsUnderTheEvaluator(t *testing.T) {
+	ad, err := Parse(`[S = "0123456789"; L = {CurrentTime, S, {S, S}}]`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lazy := ad.EvaluateAttr("L")
-	shared := NewListValue([]Value{lazy, lazy, NewIntValue(2)})
+	if got := lazy.Footprint(); got != 8+3*8 {
+		t.Fatalf("a lazy list's footprint = %d, want its shallow 32", got)
+	}
+	shared := NewListValue([]Value{lazy, lazy})
 	ev := NewEvaluator(nil)
 	ev.DisableCurrentTime()
-	out := ev.MaterializeLists(shared)
-	els, _ := out.ListValue()
-	for _, i := range []int{0, 1} {
-		inner, _ := els[i].ListValue() // a fresh, clock-on read: must find values, not expressions
-		if !inner[0].IsUndefined() {
-			t.Errorf("element %d: CurrentTime = %s after materializing with the clock off", i, inner[0])
-		}
+	out, work, ok := ev.Capture(shared, 1000, 1<<20)
+	if !ok {
+		t.Fatal("capture of a small list failed")
 	}
-	eager := NewListValue([]Value{NewIntValue(1)})
-	if got := ev.MaterializeLists(eager); got.list() != eager.list() {
-		t.Error("a list with nothing lazy in it was copied")
+	els, _ := out.ListValue()
+	inner, _ := els[0].ListValue() // a fresh, clock-on read: must find values, not expressions
+	if !inner[0].IsUndefined() {
+		t.Errorf("CurrentTime = %s after capturing with the clock off", inner[0])
+	}
+	// {undefined, "0123456789", {"0123456789", "0123456789"}}: 8 + 8 + 18 + (8 + 18 + 18) = 78, twice.
+	if got, want := out.Footprint(), int64(8+2*78); got != want {
+		t.Errorf("captured footprint = %d, want %d", got, want)
+	}
+	if work == 0 {
+		t.Error("capturing evaluated elements and charged nothing")
+	}
+	// Captured once, free the second time.
+	if again, w, _ := ev.Capture(out, 1000, 1<<20); w != 0 || again.list() != out.list() {
+		t.Errorf("capturing a captured value cost %d and copied=%v", w, again.list() != out.list())
+	}
+}
+
+func TestCaptureIsBounded(t *testing.T) {
+	ad, err := Parse(`[A = {A, A}; S = "` + strings.Repeat("x", 100) + `"; L = {S, S, S}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := NewEvaluator(nil)
+	if _, work, ok := ev.Capture(ad.EvaluateAttr("A"), 10000, 1<<40); ok || work <= 10000 {
+		t.Errorf("a self-referential list captured: ok=%v work=%d", ok, work)
+	}
+	if _, _, ok := ev.Capture(ad.EvaluateAttr("L"), 1<<20, 200); ok {
+		t.Error("a list of 324 bytes captured under a 200-byte limit")
+	}
+	if _, _, ok := ev.Capture(ad.EvaluateAttr("L"), 1<<20, 400); !ok {
+		t.Error("a list of 324 bytes did not capture under a 400-byte limit")
+	}
+}
+
+func TestFootprintOfAnAdIsItsText(t *testing.T) {
+	ad, err := Parse(`[Blob = "` + strings.Repeat("y", 4096) + `"]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp := NewClassAdValue(ad).Footprint(); fp < 4096 {
+		t.Errorf("an ad holding 4 KiB has footprint %d", fp)
 	}
 }

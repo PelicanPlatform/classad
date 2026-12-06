@@ -196,9 +196,11 @@ func exec(p *Program, ev *classad.Evaluator, stack []classad.Value, budget int) 
 			// returned.
 			els := make([]classad.Value, in.A)
 			copy(els, stack[base:])
-			stack = append(stack[:base], classad.NewListValue(els))
-			if p.script && capWork(stack[len(stack)-1]) != 0 {
-				return classad.NewErrorValue(), stack, budget + 1, false
+			lst, work := captured(ev, classad.NewListValue(els))
+			stack = append(stack[:base], lst)
+			var ok bool
+			if steps, ok = chargeWork(steps, addWork(work, capWork(lst)), budget); !ok {
+				return classad.NewErrorValue(), stack, steps, false
 			}
 			ip++
 		case OpEvalNode:

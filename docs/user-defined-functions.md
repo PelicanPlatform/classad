@@ -518,7 +518,10 @@ every scalar plus a string's length, through nested lists, so a list holding
 another list twice counts it twice. The limit applies to every value a script
 produces — the result of any call, ClassAd built-ins such as `join` and `split`
 included, a `strcat`, a list literal — and a value past it stops the run the way
-an exhausted budget does. It does not apply to values read from the ad.
+an exhausted budget does. It does not apply to values read from the ad, but data
+from the ad that a script builds into a list of its own counts at its real size:
+a list read from the ad is evaluated at that point, on the run's budget, and an
+ad counts as the length of its text.
 
 **Three places still cannot read a local**, and each is refused with a line and
 column rather than answered from the ad:
@@ -675,9 +678,15 @@ when the ad being read does not define it, and a function's result must depend
 only on its arguments. Inside a registered function, `s.CurrentTime`,
 `s["CurrentTime"]` and an attribute of `s` written over `CurrentTime` are
 `undefined` unless `s` defines `CurrentTime`, in which case they are its value.
-A list the function returns is evaluated before it is returned, so it carries
-values rather than expressions that would read the clock later. Pass the time as
-an argument if the function needs it.
+Pass the time as an argument if the function needs it.
+
+**Part of an argument the function returns untouched stays the caller's.** If
+`f(s)` returns `s.L`, a list read from the argument ad, it returns it as it is,
+and the caller evaluates its elements under the caller's own rules, exactly as
+it would evaluate `N.L` read directly: `f(N)[0]` is `N.L[0]`, clock included.
+The function itself computed nothing from the clock. A list the function
+*builds* — `{2, s.L}`, `append(...)` — is different: the argument data in it is
+evaluated when it is built, inside the function, with the clock off.
 
 A body may use the operators and constructs the compiler lowers natively, over
 its parameters: arithmetic and comparison, `&&` and `||`, `?:`, a ternary
