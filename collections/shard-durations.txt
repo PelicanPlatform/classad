@@ -139,6 +139,7 @@
 0.0 TestArchiveWithAnUnresolvableCompositeStillOpens
 0.3 TestArchiveZonePruning
 0.0 TestArityAndUnknownFunctionsDoNotEvaluateArgs
+0.1 TestAtomicCommitAfterCloseAppliesNothing
 53.4 TestAtticDictionaryStillDecodes
 0.0 TestAttrTypeProfilesAbsence
 0.0 TestAttrTypeProfilesClassifiesEachKind
@@ -260,6 +261,7 @@
 9.6 TestCloseReleasesDictionaryDescriptors
 1.4 TestCloseStopsCatchUp
 0.7 TestCloseWaitsForInFlightCatchUp
+0.0 TestClosedShardWritePublishesNothing
 159.6 TestClosureKeepsTheColumnarPathForLiterals
 0.0 TestCoalesceRanges
 168.3 TestCodecDensityReport
@@ -2078,6 +2080,7 @@
 0.0 TestWriteDictFileFailsWhenDirSyncFails
 0.0 TestWriteDictFileRecreatesMissingDir
 0.0 TestWriteDictFileSyncsDictsDir
+1.0 TestWriteRacingCloseLosesNothingReported
 12.9 TestWrongDictionaryIsNamedNotJustRejected
 0.1 TestZNM2ZoneSectionsRecomputedOnce
 17.2 TestZSTDCodecConcurrentEncodeAll

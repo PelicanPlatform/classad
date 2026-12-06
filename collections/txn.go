@@ -886,6 +886,21 @@ func (tx *Txn) applyAtomic(commits []shardCommit) [][]byte {
 		}
 	}()
 
+	// A shard emptied by Close, which teardown does one shard at a time, takes nothing: the
+	// batch is all or nothing, so it is applied to none of them and every write is reported
+	// unapplied with ErrClosed (see Txn.Commit). Applying the shards still open would leave
+	// part of an all-or-nothing batch on disk.
+	for i := range commits {
+		if tx.c.shards[commits[i].idx].closed {
+			for j := range commits {
+				for _, w := range commits[j].ws {
+					w.ok, w.closed = false, true
+				}
+			}
+			return nil
+		}
+	}
+
 	// Check pass. It runs to the end even after the first conflict, so Conflicts names the
 	// caller's whole conflicting working set rather than one key per attempt.
 	var conflicts [][]byte
