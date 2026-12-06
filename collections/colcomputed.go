@@ -1120,7 +1120,7 @@ func (b *columnarBlock) heldUncomputed(idx int, id uint32, bc *blockCache) int {
 		return -1
 	}
 	h := b.native.heldIdx
-	key := [2]int{int(b.segBase), idx}
+	key := [2]int{b.segBase, idx}
 	h.excMu.Lock()
 	v, ok := h.uncomputed[key]
 	h.excMu.Unlock()
@@ -1241,7 +1241,7 @@ func (cs *colSegment) computedBehind() bool {
 				}
 				total++
 				perField++
-				iw, err := c.recordWire(seg, cs.offAt(int(b.segBase)+k))
+				iw, err := c.recordWire(seg, cs.offAt(b.segBase+k))
 				if err != nil {
 					return true
 				}
@@ -1293,7 +1293,7 @@ func (b *columnarBlock) heldValueNode(k int, fieldID uint32, bc *blockCache) ([]
 	if !ok || c.shouldEncrypt(name) {
 		return nil, false
 	}
-	gk := int(b.segBase) + k
+	gk := b.segBase + k
 	if gk >= cs.offsLen() || seg.dictUnusable.Load() {
 		return nil, false
 	}

@@ -2,7 +2,7 @@ package collections
 
 import (
 	"fmt"
-	"math/bits"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,99 +10,106 @@ import (
 	"github.com/PelicanPlatform/classad/collections/wire"
 )
 
-// TestHeldEntryCodecExhaustive encodes every non-empty subset of every block of up to 12 records in
-// every mode that can express it, and requires each to validate and to read back exactly that subset
-// through heldFind, heldHas and heldEach. Then the same at the position-width switch (256/257 records)
-// and the list limit (65536/65537), on subsets at the edges.
-func TestHeldEntryCodecExhaustive(t *testing.T) {
+// TestHeldSectionRoundTripExhaustive writes every held set two fields can have over every segment of up
+// to 10 records -- each field held by any non-empty subset -- as a held section, and requires it to frame,
+// validate, and answer membership and every block-range question exactly; then the same at roaring's
+// container boundary (records 65535/65536) and for sets dense enough to become run and bitmap containers.
+func TestHeldSectionRoundTripExhaustive(t *testing.T) {
 	t.Parallel()
-	check := func(n int, set []int) {
+	check := func(nrec int, sets [2][]uint32) {
 		t.Helper()
-		bm := make([]byte, (n+7)/8)
-		in := make(map[int]bool, len(set))
-		for _, k := range set {
-			setBit(bm, k)
-			in[k] = true
+		var b heldSetBuilder
+		in := [2]map[uint32]bool{{}, {}}
+		ords := [2]int{1, 4}
+		for f, set := range sets {
+			for _, r := range set {
+				b.mark(ords[f], r)
+				in[f][r] = true
+			}
 		}
-		c := len(set)
-		for mode := heldAll; mode <= heldExcept; mode++ {
-			if heldModeSize(mode, n, c) < 0 {
-				continue
+		sec, err := marshalHeldSection(b.set())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !heldSectionFramed(sec, 5) || heldSectionFramed(sec, 4) {
+			t.Fatalf("nrec=%d: framing over 5 ordinals is not exactly right", nrec)
+		}
+		got, ok := parseHeldSection(sec, nrec)
+		if !ok {
+			t.Fatalf("nrec=%d sets=%v: does not validate", nrec, sets)
+		}
+		if _, ok := parseHeldSection(sec, int(max(slices.Max(sets[0]), slices.Max(sets[1])))); ok {
+			t.Fatalf("nrec=%d: validated over a segment its last record is past", nrec)
+		}
+		for _, ord := range []int{0, 2, 3, 5} {
+			if got.of(ord) != nil {
+				t.Fatalf("nrec=%d: ordinal %d has a bitmap", nrec, ord)
 			}
-			// Two entries, so the walk has to step over the first to find the second.
-			var ents []byte
-			ents = appendHeldEntryAs(ents, 2, n, bm, c, mode)
-			ents = appendHeldEntryAs(ents, 0, n, bm, c, mode)
-			if !heldEntriesValid(ents, n, 4) {
-				t.Fatalf("n=%d mode=%d set=%v: does not validate", n, mode, set)
+		}
+		for f, ord := range ords {
+			bm := got.of(ord)
+			if bm == nil {
+				t.Fatalf("nrec=%d: ordinal %d has no bitmap", nrec, ord)
 			}
-			for _, ord := range []int{2, 3} {
-				m, body, ok := heldFind(ents, n, ord)
-				if !ok || m != mode {
-					t.Fatalf("n=%d mode=%d set=%v ord=%d: found=%v mode=%d", n, mode, set, ord, ok, m)
+			for r := 0; r < nrec; r++ {
+				if bm.Contains(uint32(r)) != in[f][uint32(r)] {
+					t.Fatalf("nrec=%d ord=%d: record %d held=%v", nrec, ord, r, !in[f][uint32(r)])
 				}
-				for k := 0; k < n; k++ {
-					if heldHas(m, body, n, k) != in[k] {
-						t.Fatalf("n=%d mode=%d set=%v ord=%d: record %d held=%v", n, mode, set, ord, k, !in[k])
+			}
+			// Every block range a segment of this size can have (all of them, for the small ones).
+			step := 1
+			if nrec > 64 {
+				step = nrec / 8
+			}
+			for lo := 0; lo < nrec; lo += step {
+				for hi := lo + 1; hi <= nrec; hi += step {
+					want := false
+					for r := lo; r < hi && !want; r++ {
+						want = in[f][uint32(r)]
+					}
+					if bm.IntersectsWithInterval(uint64(lo), uint64(hi)) != want {
+						t.Fatalf("nrec=%d ord=%d: records [%d,%d) held=%v", nrec, ord, lo, hi, !want)
 					}
 				}
-				var got []int
-				heldEach(m, body, n, func(k int) bool { got = append(got, k); return true })
-				if fmt.Sprint(got) != fmt.Sprint(set) {
-					t.Fatalf("n=%d mode=%d set=%v ord=%d: heldEach gives %v", n, mode, set, ord, got)
-				}
-			}
-			for _, ord := range []int{0, 1} {
-				if _, _, ok := heldFind(ents, n, ord); ok {
-					t.Fatalf("n=%d mode=%d: ordinal %d found", n, mode, ord)
-				}
 			}
 		}
 	}
-	modesSeen := map[int]bool{}
-	for n := 1; n <= 12; n++ {
-		for mask := 1; mask < 1<<n; mask++ {
-			var set []int
-			for k := 0; k < n; k++ {
-				if mask&(1<<k) != 0 {
-					set = append(set, k)
+	subset := func(mask, n int) []uint32 {
+		var out []uint32
+		for r := 0; r < n; r++ {
+			if mask&(1<<r) != 0 {
+				out = append(out, uint32(r))
+			}
+		}
+		return out
+	}
+	for n := 1; n <= 10; n++ {
+		for m1 := 1; m1 < 1<<n; m1++ {
+			// The second field ranges over a spread of subsets rather than all of them, which would
+			// square the count without exercising anything the first does not.
+			for _, m2 := range []int{1, 1<<n - 1, m1 ^ (1<<n - 1), (m1 * 7) % (1 << n)} {
+				if m2 == 0 {
+					continue
 				}
+				check(n, [2][]uint32{subset(m1, n), subset(m2, n)})
 			}
-			check(n, set)
-			modesSeen[heldChooseMode(n, bits.OnesCount(uint(mask)))] = true
 		}
 	}
-	// Over blocks this small a list never beats the bitmap; the writer reaches the other modes in larger
-	// blocks, which the forced encodings above already read back.
-	if !modesSeen[heldAll] || !modesSeen[heldBitmap] {
-		t.Fatalf("the writer chose modes %v over the small blocks", modesSeen)
-	}
-	if heldChooseMode(64, 1) != heldList || heldChooseMode(64, 63) != heldExcept || heldChooseMode(64, 32) != heldBitmap {
-		t.Fatal("the writer does not choose a list, an exception list and a bitmap where each is smallest")
-	}
-	for _, n := range []int{255, 256, 257, 65535, 65536, 65537} {
-		edges := [][]int{{0}, {n - 1}, {0, n - 1}, {n / 2}}
-		if n > 256 {
-			edges = append(edges, []int{255}, []int{256}, []int{255, 256})
+	const big = 70000
+	every := func(from, to, stride int) []uint32 {
+		var out []uint32
+		for r := from; r < to; r += stride {
+			out = append(out, uint32(r))
 		}
-		for _, set := range edges {
-			check(n, set)
-			// The complement too, which an exception list expresses.
-			in := map[int]bool{}
-			for _, k := range set {
-				in[k] = true
-			}
-			var comp []int
-			for k := 0; k < n; k++ {
-				if !in[k] {
-					comp = append(comp, k)
-				}
-			}
-			check(n, comp)
-		}
+		return out
 	}
-	if heldModeSize(heldList, 65537, 1) >= 0 || heldModeSize(heldExcept, 65537, 65536) >= 0 {
-		t.Fatal("a list is allowed in a block past the u16 position limit")
+	for _, sets := range [][2][]uint32{
+		{{65535}, {65536}},
+		{{0, 65535, 65536, big - 1}, every(0, big, 1)},
+		{every(0, big, 2), every(1, big, 3)},
+		{every(65530, 65542, 1), every(0, 5000, 1)},
+	} {
+		check(big, sets)
 	}
 }
 
@@ -188,7 +195,7 @@ func requireHeldAnswersMatchOracle(t *testing.T, what string, c *Collection) (ce
 			for _, id := range fields {
 				anyHeld := false
 				for k := 0; k < blk.n; k++ {
-					want := held[[2]uint32{id, blk.segBase + uint32(k)}]
+					want := held[[2]uint32{id, uint32(blk.segBase + k)}]
 					anyHeld = anyHeld || want
 					if got := blk.heldKnown(k, id); got != want {
 						t.Fatalf("%s: block %d record %d field %d: heldKnown=%v, the remnant says %v (section=%v)",
@@ -484,4 +491,66 @@ func TestHeldAttrBitsSharesTheSchemaPass(t *testing.T) {
 		// The set the shared pass learned is the one a pass of its own learns.
 		requireHeldAnswersMatchOracle(t, "shared pass", c)
 	}
+}
+
+// FuzzHeldSection feeds arbitrary bytes to the held section's framing check, its validating parse and
+// the lookups a reader makes on what it admits: none may panic, an admitted bitmap names only records of
+// the segment, and a section the writer produced always round-trips.
+func FuzzHeldSection(f *testing.F) {
+	seed := func(nrec int, sets map[int][]uint32) {
+		var b heldSetBuilder
+		for ord, set := range sets {
+			for _, r := range set {
+				b.mark(ord, r)
+			}
+		}
+		sec, err := marshalHeldSection(b.set())
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(uint16(nrec), sec)
+	}
+	seed(16, map[int][]uint32{0: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 3: {7}})
+	seed(300, map[int][]uint32{1: {0, 299}, 2: {5, 6, 7, 100, 101, 102, 103}})
+	seed(9000, map[int][]uint32{0: func() []uint32 {
+		var out []uint32
+		for r := uint32(0); r < 9000; r += 2 {
+			out = append(out, r)
+		}
+		return out
+	}()})
+	f.Add(uint16(8), []byte{})
+	f.Add(uint16(8), []byte{0, 0, 0, 0, 4, 0, 0, 0, 0x3b, 0x30, 0, 0})
+	f.Fuzz(func(t *testing.T, n uint16, sec []byte) {
+		nrec := int(n)
+		const nOrd = 8
+		if !heldSectionFramed(sec, nOrd) {
+			return
+		}
+		s, ok := parseHeldSection(sec, nrec)
+		if !ok {
+			return
+		}
+		for i, bm := range s.bms {
+			if s.ords[i] >= nOrd || bm.IsEmpty() || int(bm.Maximum()) >= nrec {
+				t.Fatalf("admitted ordinal %d with records up to %d over %d", s.ords[i], bm.Maximum(), nrec)
+			}
+			for r := 0; r < nrec && r < 2048; r++ {
+				_ = bm.Contains(uint32(r))
+			}
+			for lo := 0; lo < nrec && lo < 512; lo += 7 {
+				_ = bm.IntersectsWithInterval(uint64(lo), uint64(lo+16))
+			}
+			_ = bm.CardinalityInRange(0, uint64(nrec))
+		}
+		// What was admitted re-serializes into a section that is admitted again with the same sets.
+		again, err := marshalHeldSection(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, ok := parseHeldSection(again, nrec)
+		if !ok || renderHeldSet(s) != renderHeldSet(s2) {
+			t.Fatal("an admitted section does not round-trip")
+		}
+	})
 }

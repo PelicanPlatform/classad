@@ -65,10 +65,12 @@ type colSegment struct {
 	// the writer that stored a remnant raw, and read back from the version.
 	rawRecords bool
 
-	// heldBitmaps records that the payload carries a held section (colPayloadFlagHeldBitmaps): every
-	// base block's set of schema-field cells its records keep, written when the segment was
-	// columnarized, so no remnant is read to learn it. heldSecBytes is that section's size on disk.
+	// heldBitmaps records that the payload carries a held section (colPayloadFlagHeldBitmaps): per
+	// schema field, the roaring bitmap of the records keeping it in their remnants, written when the
+	// segment was columnarized, so no remnant is read to learn it (colheld.go). heldSec is the section's
+	// body -- a view of the payload for a parsed one -- and heldSecBytes its size on disk.
 	heldBitmaps  bool
+	heldSec      []byte
 	heldSecBytes uint32
 
 	// For a columnarized segment's payload only (see bindNative): the collection and the arena the
@@ -319,7 +321,7 @@ func (c *Collection) SchemaScanInfo() SchemaScanInfo {
 						info.HeldScanSegments++
 						if h := cs.heldIdx; h != nil && h.built.Load() {
 							info.HeldScansBuilt++
-							info.HeldScanBytes += int64(h.size())
+							info.HeldScanBytes += int64(h.set.size())
 						}
 					}
 				}

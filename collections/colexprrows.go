@@ -578,7 +578,7 @@ func (s *blockVecSource) loadTail(id uint32, dst *vm.Vec) bool {
 			// Absent from the block is not absent from a columnarized record, whose remnant keeps
 			// what the columns could not take; the remnant-name list settles it where there is one.
 			// The segment's held bitmap for the attribute says which records those are.
-			if s.schemaOnly && (s.remnants == nil || s.remnants.has(id)) && (!heldOK || bitSet(held, int(b.segBase)+k)) {
+			if s.schemaOnly && (s.remnants == nil || s.remnants.has(id)) && (!heldOK || bitSet(held, b.segBase+k)) {
 				if !s.markExc(k, b.n) {
 					return false
 				}

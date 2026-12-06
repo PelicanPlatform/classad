@@ -5,91 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
 	"sort"
 	"strings"
 	"testing"
 
-	"github.com/RoaringBitmap/roaring/v2"
-
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
-
-// TestHeldEntryCodec round-trips every entry shape the writer can produce over block sizes on both
-// sides of each position width, and checks the mode it picks is the smallest that can express the set.
-func TestHeldEntryCodec(t *testing.T) {
-	t.Parallel()
-	rng := rand.New(rand.NewSource(3))
-	for _, n := range []int{1, 2, 7, 8, 9, 16, 17, 31, 64, 255, 256, 257, 1000, 65536, 65537} {
-		for _, density := range []float64{0, 0.01, 0.1, 0.5, 0.9, 0.99, 1} {
-			var m heldMarks
-			m.reset(n)
-			want := map[int][]int{}
-			for _, ord := range []int{0, 3, 4, 200} {
-				for k := 0; k < n; k++ {
-					if rng.Float64() < density || (density > 0 && k == n/2) {
-						m.mark(ord, k)
-						want[ord] = append(want[ord], k)
-					}
-				}
-			}
-			ents := m.appendEntries(nil)
-			if !heldEntriesValid(ents, n, 201) {
-				t.Fatalf("n=%d density=%v: the writer's entries do not validate", n, density)
-			}
-			if heldEntriesValid(ents, n, 200) && len(want[200]) > 0 {
-				t.Fatalf("n=%d: an ordinal outside the field space validated", n)
-			}
-			for _, ord := range []int{0, 1, 3, 4, 5, 200} {
-				md, body, ok := heldFind(ents, n, ord)
-				if ok != (len(want[ord]) > 0) {
-					t.Fatalf("n=%d density=%v ord=%d: found=%v, want %v", n, density, ord, ok, len(want[ord]) > 0)
-				}
-				if !ok {
-					continue
-				}
-				if c := len(want[ord]); md != heldChooseMode(n, c) {
-					t.Fatalf("n=%d c=%d: mode %d, want %d", n, c, md, heldChooseMode(n, c))
-				}
-				var got []int
-				heldEach(md, body, n, func(k int) bool { got = append(got, k); return true })
-				if fmt.Sprint(got) != fmt.Sprint(want[ord]) {
-					t.Fatalf("n=%d ord=%d mode=%d: covers %v, want %v", n, ord, md, got, want[ord])
-				}
-				set := map[int]bool{}
-				for _, k := range want[ord] {
-					set[k] = true
-				}
-				for k := 0; k < n; k++ {
-					if heldHas(md, body, n, k) != set[k] {
-						t.Fatalf("n=%d ord=%d mode=%d: record %d held=%v", n, ord, md, k, !set[k])
-					}
-				}
-			}
-		}
-	}
-	// The smallest mode: for every count in a 16-record block, no other mode is smaller.
-	for c := 1; c <= 16; c++ {
-		got := heldModeSize(heldChooseMode(16, c), 16, c)
-		for m := heldAll; m <= heldExcept; m++ {
-			if sz := heldModeSize(m, 16, c); sz >= 0 && sz < got {
-				t.Errorf("c=%d: chose size %d, mode %d is %d", c, got, m, sz)
-			}
-		}
-	}
-	// Malformed entries never validate: a bitmap bit past the block, a list out of order, an empty set.
-	for _, bad := range [][]byte{
-		{heldBitmap, 0x00, 0x80, 0x01},             // n=9: bit 15 set
-		{heldList, 2, 5, 3},                        // descending
-		{heldBitmap, 0, 0},                         // nothing held
-		{heldExcept, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8}, // excepts every record
-		{heldList, 1},                              // body short
-	} {
-		if heldEntriesValid(bad, 9, 4) {
-			t.Errorf("%x validated", bad)
-		}
-	}
-}
 
 // heldStoreSegments returns c's columnarized segments' payloads, pinned by the caller's store being open.
 func heldStoreSegments(c *Collection) []*colSegment {
@@ -110,8 +31,8 @@ func heldStoreSegments(c *Collection) []*colSegment {
 }
 
 // requireHeldSectionsExact checks every columnarized segment of c that carries a held section against
-// the set its remnants imply (scanHeld, the pass a payload without the section is read by), block by
-// block, and returns how many segments carry one, how many do not, and how many held cells there are.
+// the set its remnants imply (scanHeld, the pass a payload without the section is read by), field by
+// field, and returns how many segments carry one, how many do not, and how many held cells there are.
 func requireHeldSectionsExact(t *testing.T, what string, c *Collection) (flagged, unflagged, cells int) {
 	t.Helper()
 	for _, cs := range heldStoreSegments(c) {
@@ -120,56 +41,31 @@ func requireHeldSectionsExact(t *testing.T, what string, c *Collection) (flagged
 			continue
 		}
 		flagged++
-		s, ok := cs.scanHeld()
+		got, ok := parseHeldSection(cs.heldSec, cs.offsLen())
+		if !ok {
+			t.Fatalf("%s: a held section does not validate", what)
+		}
+		want, ok := cs.scanHeld()
 		if !ok {
 			t.Fatalf("%s: the remnants of a segment with a held section do not scan", what)
 		}
-		lo := uint32(0)
-		for bi, b := range cs.blocks {
-			var want []byte
-			if len(s.ends) > 0 {
-				want = s.ents[lo:s.ends[bi]]
-				lo = s.ends[bi]
-			}
-			got := b.heldEntries()
-			if !bytes.Equal(got, want) {
-				t.Fatalf("%s: block %d (records %d+%d): held section\n %s\nremnants say\n %s", what, bi, b.segBase, b.n,
-					renderHeld(got, b.n), renderHeld(want, b.n))
-			}
-			cells += heldCellCount(got, b.n)
+		if renderHeldSet(got) != renderHeldSet(want) {
+			t.Fatalf("%s: held section\n %.600s\nremnants say\n %.600s", what, renderHeldSet(got), renderHeldSet(want))
+		}
+		for _, bm := range got.bms {
+			cells += int(bm.GetCardinality())
 		}
 	}
 	return flagged, unflagged, cells
 }
 
-// renderHeld renders a block's entries as ordinal: records.
-func renderHeld(ents []byte, n int) string {
+// renderHeldSet renders a held set as ordinal: records.
+func renderHeldSet(s heldSet) string {
 	var parts []string
-	prev := -1
-	for len(ents) > 0 {
-		ord, m, body, rest, ok := heldNext(ents, n, prev)
-		if !ok {
-			return strings.Join(append(parts, "<malformed>"), " ")
-		}
-		var ks []int
-		heldEach(m, body, n, func(k int) bool { ks = append(ks, k); return true })
-		parts = append(parts, fmt.Sprintf("%d(m%d):%v", ord, m, ks))
-		ents, prev = rest, ord
+	for i, ord := range s.ords {
+		parts = append(parts, fmt.Sprintf("%d:%v", ord, s.bms[i].ToArray()))
 	}
 	return strings.Join(parts, " ")
-}
-
-func heldCellCount(ents []byte, n int) int {
-	c, prev := 0, -1
-	for len(ents) > 0 {
-		ord, m, body, rest, ok := heldNext(ents, n, prev)
-		if !ok {
-			return c
-		}
-		heldEach(m, body, n, func(int) bool { c++; return true })
-		ents, prev = rest, ord
-	}
-	return c
 }
 
 // TestHeldSectionMatchesRemnants: in every store shape -- mutable and archive, inline and interned,
@@ -273,47 +169,60 @@ func TestHeldFlagRefusedByOlderBuild(t *testing.T) {
 	}
 }
 
-// TestHeldSectionDamagedFallsBack: a held section whose entries do not validate is dropped, and the
-// segment is read as one without it.
+// TestHeldSectionDamagedFallsBack: a held section whose framing does not hold is dropped at parse, one
+// whose bitmap does not validate is dropped when first read, and either way the segment is read from its
+// remnants, with everything after the section intact.
 func TestHeldSectionDamagedFallsBack(t *testing.T) {
 	t.Parallel()
 	if !mmapSupported {
 		t.Skip("persistence is unix-only")
 	}
 	st := buildRemDictStore(t, remDictShapes[0], 1, 600, remDictAd, nil)
-	segs := heldStoreSegments(st.c)
-	cs := segs[0]
+	cs := heldStoreSegments(st.c)[0]
+	if len(cs.heldSec) == 0 {
+		t.Fatal("setup: the segment holds nothing")
+	}
 	nameOf := func(id uint32) (string, bool) { return st.c.intern.Name(id) }
-	blob := marshalColPayload(cs, nameOf)
-	good, err := unmarshalColPayload(blob, st.c.regionCodec(), st.c.intern.Intern)
-	if err != nil || !good.heldBitmaps {
-		t.Fatalf("round trip: %v, held=%v", err, good != nil && good.heldBitmaps)
-	}
-	// Find the first block with entries and flip its first entry's mode to a bitmap past its length.
-	sec := bytes.Index(blob, appendHeldSection(nil, cs))
-	if sec < 0 {
-		t.Fatal("the held section is not in the payload")
-	}
-	p := sec + 4
-	for _, b := range cs.blocks {
-		l, m := binary.Uvarint(blob[p:])
-		if l > 0 {
-			blob[p+m] = blob[p+m]&^3 | heldExcept
-			blob[p+m+1] = 0 // an exception list of no records
-			break
+	reparse := func(sec []byte) *colSegment {
+		t.Helper()
+		saved := cs.heldSec
+		cs.heldSec = sec
+		blob := marshalColPayload(cs, nameOf)
+		cs.heldSec = saved
+		got, err := unmarshalColPayload(blob, st.c.regionCodec(), st.c.intern.Intern)
+		if err != nil || got == nil {
+			t.Fatalf("a payload with a bad held section did not parse: %v", err)
 		}
-		p += m + int(l)
-		_ = b
+		if got.remnants == nil {
+			t.Fatal("the trailers after the held section were lost")
+		}
+		return got
 	}
-	bad, err := unmarshalColPayload(blob, st.c.regionCodec(), st.c.intern.Intern)
-	if err != nil || bad == nil {
-		t.Fatalf("a payload with a bad held section did not parse: %v", err)
+	// An ordinal outside the field space: dropped at parse.
+	bad := bytes.Clone(cs.heldSec)
+	binary.LittleEndian.PutUint32(bad, 1<<20)
+	if reparse(bad).heldBitmaps {
+		t.Fatal("a held section naming no field was trusted")
 	}
-	if bad.heldBitmaps {
-		t.Fatal("a held section that does not validate was trusted")
+	// A bitmap whose cookie is not roaring's: framed, so kept at parse, and refused when read.
+	bad = bytes.Clone(cs.heldSec)
+	bad[8] ^= 0xff
+	got := reparse(bad)
+	if !got.heldBitmaps {
+		t.Fatal("a well-framed held section was dropped at parse")
 	}
-	if bad.remnants == nil {
-		t.Fatal("the trailers after a dropped held section were lost")
+	if _, ok := parseHeldSection(got.heldSec, got.offsLen()); ok {
+		t.Fatal("a held section with a bitmap that is not one validated")
+	}
+	// A bitmap naming a record past the segment.
+	var b heldSetBuilder
+	b.mark(0, uint32(cs.offsLen()))
+	sec, err := marshalHeldSection(b.set())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parseHeldSection(sec, cs.offsLen()); ok {
+		t.Fatal("a held bitmap naming a record past the segment validated")
 	}
 }
 
@@ -377,13 +286,37 @@ func heldJobAdPadded(i, pad int) string {
 type heldCost struct {
 	records, segments, blocks, entries, cells int
 	section, payload, segBytes                int64
-	// Encodings of the same sets, in bytes, including entry headers and block length prefixes:
-	adaptive, bitmapOnly, listOnly int64
-	roaringPerField                int64 // one segment-wide run-optimized roaring bitmap per held field
-	perField                       map[int]int
+	// The same sets in other encodings, in bytes. The per-block ones are this PR's first design: per
+	// base block, a uvarint length, then per held field a header and an all-held marker, a bitmap, a
+	// record list or an exception list -- the smallest (adaptive), or only the first two (bitmapOnly).
+	adaptive, bitmapOnly int64
+	perField             map[int]int
 	// In memory: the held index main built from the remnants (map of []uint32 record lists, as
-	// appended), and the compact index a payload without a section now gets.
+	// appended), and the roaring set a payload without a section now gets.
 	oldIndex, newIndex int64
+}
+
+// heldBlockModeSize is the per-block design's body size for c held records of an n-record block in its
+// smallest mode (all-held, bitmap, list, exception list), or in the bitmap modes only.
+func heldBlockModeSize(n, c int, adaptive bool) int {
+	if c == n {
+		return 0
+	}
+	best := (n + 7) / 8
+	if !adaptive {
+		return best
+	}
+	w := 0
+	switch {
+	case n <= 1<<8:
+		w = 1
+	case n <= 1<<16:
+		w = 2
+	}
+	if w > 0 {
+		best = min(best, uvarintLen(uint64(c))+c*w, uvarintLen(uint64(n-c))+(n-c)*w)
+	}
+	return best
 }
 
 func measureHeldCost(t *testing.T, c *Collection) heldCost {
@@ -405,72 +338,52 @@ func measureHeldCost(t *testing.T, c *Collection) heldCost {
 			if !cs.heldBitmaps {
 				t.Fatal("a columnarized segment has no held section")
 			}
+			set, ok := parseHeldSection(cs.heldSec, cs.offsLen())
+			if !ok {
+				t.Fatal("a held section does not validate")
+			}
 			r.segments++
 			r.records += cs.offsLen()
 			r.section += int64(cs.heldSecBytes)
 			r.payload += int64(len(recPayload(seg.data, cn.rec)))
 			r.segBytes += int64(seg.used)
-			fields := map[int]*roaring.Bitmap{}
-			lists := map[int][]uint32{}
-			var adaptive, bitmapOnly, listOnly int64
+			var adaptive, bitmapOnly int64
 			for _, b := range cs.blocks {
 				r.blocks++
-				ents := b.heldEntries()
-				var bmLen, liLen int
+				var aLen, bLen int
 				prev := -1
-				for len(ents) > 0 {
-					ord, m, body, rest, ok := heldNext(ents, b.n, prev)
-					if !ok {
-						t.Fatal("malformed entries")
+				for i, ord := range set.ords {
+					cnt := int(set.bms[i].CardinalityInRange(uint64(b.segBase), uint64(b.segBase+b.n)))
+					if cnt == 0 {
+						continue
 					}
-					cnt := 0
-					heldEach(m, body, b.n, func(k int) bool {
-						cnt++
-						gk := uint32(int(b.segBase) + k)
-						if fields[ord] == nil {
-							fields[ord] = roaring.New()
-						}
-						fields[ord].Add(gk)
-						lists[ord] = append(lists[ord], gk)
-						return true
-					})
 					r.entries++
-					r.cells += cnt
-					r.perField[ord] += cnt
 					hdr := uvarintLen(uint64(ord-prev-1)<<2 | 3)
-					if cnt == b.n {
-						bmLen += hdr
-						liLen += hdr
-					} else {
-						bmLen += hdr + heldModeSize(heldBitmap, b.n, cnt)
-						if sz := heldModeSize(heldList, b.n, cnt); sz >= 0 {
-							liLen += hdr + sz
-						} else {
-							liLen += hdr + heldModeSize(heldBitmap, b.n, cnt)
-						}
-					}
-					ents, prev = rest, ord
+					aLen += hdr + heldBlockModeSize(b.n, cnt, true)
+					bLen += hdr + heldBlockModeSize(b.n, cnt, false)
+					prev = ord
 				}
-				el := len(b.heldEntries())
-				adaptive += int64(uvarintLen(uint64(el)) + el)
-				bitmapOnly += int64(uvarintLen(uint64(bmLen)) + bmLen)
-				listOnly += int64(uvarintLen(uint64(liLen)) + liLen)
+				adaptive += int64(uvarintLen(uint64(aLen)) + aLen)
+				bitmapOnly += int64(uvarintLen(uint64(bLen)) + bLen)
 			}
-			if len(fields) == 0 {
-				adaptive, bitmapOnly, listOnly = 0, 0, 0 // the section is its length word alone
+			if len(set.ords) == 0 {
+				adaptive, bitmapOnly = 0, 0 // the section is its length word alone
 			}
 			r.adaptive += 4 + adaptive
 			r.bitmapOnly += 4 + bitmapOnly
-			r.listOnly += 4 + listOnly
-			for _, bm := range fields {
-				bm.RunOptimize()
-				r.roaringPerField += int64(bm.GetSerializedSizeInBytes()) + 2 + 4 // ordinal, length
-			}
-			for _, l := range lists {
+			for i, ord := range set.ords {
+				cnt := int(set.bms[i].GetCardinality())
+				r.cells += cnt
+				r.perField[ord] += cnt
+				// main's lists grew by append, one record at a time, so their capacity is append's.
+				var l []uint32
+				for v := range cnt {
+					l = append(l, uint32(v))
+				}
 				r.oldIndex += int64(cap(l))*4 + 24 + 8 // the list, its header, its map key and slot
 			}
 			if s, ok := cs.scanHeld(); ok {
-				r.newIndex += int64(cap(s.ents) + 4*cap(s.bases) + 4*cap(s.ends))
+				r.newIndex += int64(s.size())
 			}
 		}
 	}
@@ -483,14 +396,13 @@ func (r heldCost) report(t *testing.T, label string) {
 		return fmt.Sprintf("%7d B  %.3f B/rec  %.3f%% payload  %.3f%% segment", v, float64(v)/float64(r.records),
 			100*float64(v)/float64(r.payload), 100*float64(v)/float64(r.segBytes))
 	}
-	t.Logf("%s: %d records, %d segments, %d blocks (%.1f rec/block), %d entries, %d held cells; payload %d B, segments %d B",
-		label, r.records, r.segments, r.blocks, float64(r.records)/float64(r.blocks), r.entries, r.cells, r.payload, r.segBytes)
-	t.Logf("%s: on disk (as written, adaptive)    %s", label, pr(r.section))
-	t.Logf("%s:   adaptive, recomputed           %s", label, pr(r.adaptive))
-	t.Logf("%s:   bitmap + all-held marker       %s", label, pr(r.bitmapOnly))
-	t.Logf("%s:   sorted list + all-held marker  %s", label, pr(r.listOnly))
-	t.Logf("%s:   roaring per field per segment  %s", label, pr(r.roaringPerField))
-	t.Logf("%s: in memory, remnant-scan index: main's []uint32 lists %d B (%.2f B/rec), now %d B (%.2f B/rec)",
+	t.Logf("%s: %d records, %d segments (%.0f rec/segment), %d blocks (%.1f rec/block), %d block entries, %d held cells; payload %d B, segments %d B",
+		label, r.records, r.segments, float64(r.records)/float64(r.segments), r.blocks, float64(r.records)/float64(r.blocks),
+		r.entries, r.cells, r.payload, r.segBytes)
+	t.Logf("%s: on disk, roaring per field per segment (as written)  %s", label, pr(r.section))
+	t.Logf("%s:   per block, adaptive (first design)                %s", label, pr(r.adaptive))
+	t.Logf("%s:   per block, bitmap + all-held marker               %s", label, pr(r.bitmapOnly))
+	t.Logf("%s: in memory, remnant-scan index: main's []uint32 lists %d B (%.2f B/rec), roaring %d B (%.2f B/rec)",
 		label, r.oldIndex, float64(r.oldIndex)/float64(r.records), r.newIndex, float64(r.newIndex)/float64(r.records))
 	ords := make([]int, 0, len(r.perField))
 	for o := range r.perField {
@@ -504,21 +416,17 @@ func (r heldCost) report(t *testing.T, label string) {
 	t.Logf("%s: held share by field ordinal: %s", label, strings.Join(fs, " "))
 }
 
-// TestHeldSectionCost measures what held sections cost on disk, and the encodings they were chosen
-// over, on the committed real-ad corpus and on a job-history-shaped fixture. The section must stay a
-// small fraction of the payload, and the adaptive encoding must be no larger than any alternative.
+// TestHeldSectionCost measures what held sections cost on disk, against the per-block encodings of the
+// first design, on the committed real-ad corpus and on job-history-shaped fixtures, at the test's small
+// segments and at production-sized ones. The section must stay a small fraction of the payload.
 func TestHeldSectionCost(t *testing.T) {
 	if testing.Short() {
 		t.Skip("measurement")
 	}
+	// A field held in a random third of the records costs roaring two bytes per held record (array
+	// containers), which on narrow ads -- a payload of ~65 B a record -- is over 1% of it.
 	check := func(t *testing.T, r heldCost) {
-		if r.section != r.adaptive {
-			t.Errorf("recomputed adaptive size %d, written %d", r.adaptive, r.section)
-		}
-		if r.adaptive > r.bitmapOnly || r.adaptive > r.listOnly {
-			t.Errorf("adaptive %d is larger than bitmap %d or list %d", r.adaptive, r.bitmapOnly, r.listOnly)
-		}
-		if 100*r.section > r.payload {
+		if 50*r.section > r.payload {
 			t.Errorf("held sections are %.2f%% of the payload", 100*float64(r.section)/float64(r.payload))
 		}
 	}
@@ -539,15 +447,23 @@ func TestHeldSectionCost(t *testing.T) {
 		check(t, r)
 	})
 	for _, fx := range []struct {
-		name string
-		gen  func(int) string
-	}{{"job-history", heldJobAd}, {"job-history-narrow", heldJobAdNarrow}} {
+		name    string
+		gen     func(int) string
+		segSize int
+	}{
+		{"job-history", heldJobAd, 1 << 20},
+		{"job-history-narrow", heldJobAdNarrow, 1 << 20},
+		{"job-history, 32 MiB segments", heldJobAd, 32 << 20},
+		{"job-history-narrow, 8 MiB segments", heldJobAdNarrow, 8 << 20},
+	} {
 		t.Run(fx.name, func(t *testing.T) {
 			t.Parallel()
 			if !mmapSupported {
 				t.Skip("persistence is unix-only")
 			}
-			a := buildHeldJobArchiveOpts(t, heldJobArchiveOptions(t.TempDir()), 20000, false, fx.gen)
+			opts := heldJobArchiveOptions(t.TempDir())
+			opts.SegmentSize = fx.segSize
+			a := buildHeldJobArchiveOpts(t, opts, 20000, false, fx.gen)
 			if f, u, _ := requireHeldSectionsExact(t, fx.name, a.c); f == 0 || u != 0 {
 				t.Fatalf("%d segments with a held section, %d without", f, u)
 			}
@@ -671,19 +587,23 @@ func TestHeldSectionJobHistoryReadsMatchScan(t *testing.T) {
 	if f == 0 || u != 0 || cells == 0 {
 		t.Fatalf("%d segments with a held section, %d without, %d cells", f, u, cells)
 	}
-	modes := map[int]int{}
+	allHeld, partly := 0, 0
 	for _, cs := range heldStoreSegments(on.c) {
+		set, _ := parseHeldSection(cs.heldSec, cs.offsLen())
 		for _, b := range cs.blocks {
-			ents, prev := b.heldEntries(), -1
-			for len(ents) > 0 {
-				ord, m, _, rest, _ := heldNext(ents, b.n, prev)
-				modes[m]++
-				ents, prev = rest, ord
+			for _, bm := range set.bms {
+				switch int(bm.CardinalityInRange(uint64(b.segBase), uint64(b.segBase+b.n))) {
+				case 0:
+				case b.n:
+					allHeld++
+				default:
+					partly++
+				}
 			}
 		}
 	}
-	if modes[heldAll] == 0 || modes[heldList]+modes[heldExcept]+modes[heldBitmap] == 0 {
-		t.Fatalf("the fixture does not cover both all-held and partly-held blocks: %v", modes)
+	if allHeld == 0 || partly == 0 {
+		t.Fatalf("the fixture does not cover both all-held (%d) and partly-held (%d) blocks", allHeld, partly)
 	}
 	want, got := heldJobReads(t, off.c), heldJobReads(t, on.c)
 	diffRemDictReads(t, "job-history", want, got, "projected MemoryUsage > 100", "projected JobPrio > 0",

@@ -124,8 +124,8 @@ const (
 //
 // colPayloadFlagRaw says the segment's records may be stored raw (rawFlag).
 //
-// colPayloadFlagHeldBitmaps says the payload carries a held section after the flags word: per base
-// block, which records keep which schema field in their remnants (see colheld.go). A build that
+// colPayloadFlagHeldBitmaps says the payload carries a held section after the flags word: per schema
+// field, a roaring bitmap of the records keeping it in their remnants (see colheld.go). A build that
 // predates it refuses the payload with ErrUnsupportedColumnarVersion, as it refuses any flag it does
 // not know -- a one-way upgrade, with no version bump. Such a build could not have misread the payload
 // anyway, since it would take the section for the trailers that follow, so refusing costs nothing a

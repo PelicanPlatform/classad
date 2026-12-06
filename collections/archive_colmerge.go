@@ -382,22 +382,20 @@ func (c *Collection) concatColumnar(sh *shard, run []*segment, sealCap sealRewri
 			}
 		}
 	}
-	// The held sections. A block's entries describe its own records by field ordinal, and the sources'
-	// schemas are byte-identical, so a source's entries carry over as they are. A source written
-	// without them has them learned from its remnants (the pass its readers would make), so the merge
-	// leaves no segment behind on the format; when that cannot be done the merged payload goes without,
-	// and its readers learn the set from the records exactly as they did from the source's.
-	cs.heldBitmaps = true
-	for _, src := range srcs {
-		had := src.cs.heldBitmaps
-		if !carryHeldSections(src.cs, src.published()) {
-			cs.heldBitmaps = false
-			break
+	// The held sections. A source's bitmaps name its own records by field ordinal, and the sources'
+	// schemas are byte-identical, so each is moved to where its records land and unioned. A source
+	// written without a section has its set learned from its remnants (the pass its readers would make),
+	// so the merge leaves no segment behind on the format; when that cannot be done the merged payload
+	// goes without, and its readers learn the set from the records exactly as they did from the source's.
+	{
+		parsed := make([]*colSegment, len(srcs))
+		published := make([]*colSegment, len(srcs))
+		nrecs := make([]int, len(srcs))
+		for i, src := range srcs {
+			parsed[i], published[i], nrecs[i] = src.cs, src.published(), len(src.offs)
 		}
-		if had {
-			st.heldCarried++
-		} else {
-			st.heldLearned++
+		if learned, ok := mergeHeldSections(cs, parsed, published, nrecs); ok {
+			st.heldCarried, st.heldLearned = len(srcs)-learned, learned
 		}
 	}
 	nrec := 0
