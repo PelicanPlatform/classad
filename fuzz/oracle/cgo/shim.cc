@@ -13,6 +13,7 @@
 
 #include "classad/classad_distribution.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -186,49 +187,31 @@ extern "C" int classad_eval_ad(const char *adStr, char **out) {
 	}
 }
 
-// oldToNewFormat mirrors the Go parser's convertOldToNewFormat (parser/old_classad_parser.go):
-// old ClassAds are newline-separated, unbracketed attributes; the classad library's parser
-// wants the bracketed "[ a=1; b=2 ]" syntax even in old-lex mode (parseClassAd requires
-// LEX_OPEN_BOX). Applying the identical structural conversion on both sides isolates the one
-// thing under test -- old-ClassAd string-escape lexing (tokenizeStringOld) -- so a structural
-// difference cannot masquerade as a divergence.
-static std::string oldToNewFormat(const char *src) {
-	std::string out = "[\n";
-	std::string s(src ? src : "");
-	size_t i = 0;
-	bool inBlockComment = false;
-	while (i <= s.size()) {
-		size_t nl = s.find('\n', i);
-		std::string line = s.substr(i, (nl == std::string::npos ? s.size() : nl) - i);
-		i = (nl == std::string::npos) ? s.size() + 1 : nl + 1;
-
-		if (line.find("/*") != std::string::npos) inBlockComment = true;
-		if (inBlockComment) {
-			out += line; out += "\n";
-			if (line.find("*/") != std::string::npos) inBlockComment = false;
-			continue;
-		}
-		// trim leading/trailing ASCII whitespace for the emptiness/comment/`;` checks
-		size_t b = line.find_first_not_of(" \t\r\f\v");
-		std::string trimmed = (b == std::string::npos) ? "" : line.substr(b);
-		size_t e = trimmed.find_last_not_of(" \t\r\f\v");
-		if (e != std::string::npos) trimmed = trimmed.substr(0, e + 1);
-
-		if (trimmed.empty()) continue;
-		if (trimmed.rfind("//", 0) == 0 || trimmed.rfind("#", 0) == 0) {
-			out += line; out += "\n";
-			continue;
-		}
-		if (trimmed.find('=') != std::string::npos) {
-			out += trimmed;
-			if (trimmed.back() != ';') out += ";";
-			out += "\n";
-		} else {
-			out += line; out += "\n";
-		}
-	}
-	out += "]";
-	return out;
+// The OLD-ClassAd reference is HTCondor's own line reader, not a conversion to the bracketed
+// syntax: a C++ copy of the Go parser's conversion would compare that conversion with itself.
+// Reading the way a daemon reads an old ad leaves the Go parser as the thing under test.
+//
+// What follows is ClassAd::InsertLongFormAttrValue applied line by line, as HTCondor's old-ad text
+// readers apply it: a trailing CR is dropped; a blank line, or one whose first non-blank character
+// is '#', is skipped; otherwise the line is split at its first '=', the name taken without the
+// spaces around it, and the rest parsed as an old-syntax expression. A line that does not read
+// fails the ad.
+static bool insertOldLine(ClassAd &ad, const std::string &text) {
+	const char *line = text.c_str();
+	while (isspace((unsigned char)*line)) ++line;
+	const char *peq = strchr(line, '=');
+	if (!peq) return false;
+	const char *p = peq;
+	while (p > line && p[-1] == ' ') --p;
+	std::string attr(line, p - line);
+	if (attr.empty()) return false;
+	p = peq + 1;
+	while (*p == ' ') ++p;
+	ClassAdParser parser;
+	parser.SetOldClassAd(true); // tokenizeStringOld lexing (escapes kept literal)
+	ExprTree *tree = parser.ParseExpression(std::string(p));
+	if (tree == nullptr) return false;
+	return ad.Insert(attr, tree);
 }
 
 extern "C" int classad_eval_ad_old(const char *adStr, char **out) {
@@ -237,12 +220,17 @@ extern "C" int classad_eval_ad_old(const char *adStr, char **out) {
 
 	*out = nullptr;
 	try {
-		ClassAdParser parser;
-		parser.SetOldClassAd(true); // tokenizeStringOld lexing (escapes kept literal)
 		ClassAd ad;
-		std::string bracketed = oldToNewFormat(adStr);
-		if (!parser.ParseClassAd(bracketed, ad, true)) {
-			return 0;
+		std::string s(adStr ? adStr : "");
+		size_t i = 0;
+		while (i <= s.size()) {
+			size_t nl = s.find('\n', i);
+			std::string line = s.substr(i, (nl == std::string::npos ? s.size() : nl) - i);
+			i = (nl == std::string::npos) ? s.size() + 1 : nl + 1;
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			size_t b = line.find_first_not_of(" \t");
+			if (b == std::string::npos || line[b] == '#') continue;
+			if (!insertOldLine(ad, line)) return 0;
 		}
 		std::string encoded;
 		encodeClassAd(encoded, &ad, 0);
