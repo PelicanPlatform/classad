@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"strings"
+
 	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
@@ -13,11 +15,18 @@ import (
 // ReadAttrs alone left MY.X unbound, so it evaluated to undefined where X was set. TARGET.X and
 // PARENT.X are not the row's attributes: with no match target and no parent they are undefined,
 // as the reference engine evaluates them, and they are not listed.
+//
+// Each attribute is listed once, under the first spelling it is read by: attribute names fold case,
+// so `Cpus` and `MY.cpus` are one attribute.
 func RowReadAttrs(q *vm.Query) []string {
-	out := append([]string(nil), q.ReadAttrs()...)
-	seen := make(map[string]bool, len(out))
-	for _, n := range out {
-		seen[n] = true
+	reads := q.ReadAttrs()
+	out := make([]string, 0, len(reads))
+	seen := make(map[string]bool, len(reads))
+	for _, n := range reads {
+		if k := strings.ToLower(n); !seen[k] {
+			seen[k] = true
+			out = append(out, n)
+		}
 	}
 	return collectMyReads(q.Expr(), seen, out)
 }
@@ -27,8 +36,8 @@ func collectMyReads(expr ast.Expr, seen map[string]bool, out []string) []string 
 	case nil:
 		return out
 	case *ast.AttributeReference:
-		if v.Scope == ast.MyScope && !seen[v.Name] {
-			seen[v.Name] = true
+		if k := strings.ToLower(v.Name); v.Scope == ast.MyScope && !seen[k] {
+			seen[k] = true
 			out = append(out, v.Name)
 		}
 	case *ast.ParenExpr:

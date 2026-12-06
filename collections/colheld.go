@@ -488,18 +488,20 @@ func (cs *colSegment) walkRemnants(visit func(rec int, gid uint32)) bool {
 // A segment whose payload carries no held section and whose schema fields' set is not yet learned
 // learns it in the same pass, since a reader of the segment will ask for it next. One with a held
 // section never learns that set: the section is it.
+//
+// The pass runs outside attrMu, so a query asking about an attribute already built does not wait
+// for another query's pass over the same segment. Two queries asking about the same unbuilt
+// attribute at once may each walk; the first to finish installs its bitmap and the other keeps it,
+// both being the same function of the same remnants.
 func (cs *colSegment) heldAttrBits(id uint32, want []uint32) ([]uint64, bool) {
 	if cs == nil || cs.arena == nil || cs.heldIdx == nil {
 		return nil, true
 	}
 	h := cs.heldIdx
 	h.attrMu.Lock()
-	defer h.attrMu.Unlock()
 	if ha := h.attrs[id]; ha != nil {
+		h.attrMu.Unlock()
 		return ha.bits, ha.ok
-	}
-	if h.attrs == nil {
-		h.attrs = map[uint32]*heldAttr{}
 	}
 	build := map[uint32][]uint64{}
 	words := (cs.offsLen() + 63) / 64
@@ -509,6 +511,8 @@ func (cs *colSegment) heldAttrBits(id uint32, want []uint32) ([]uint64, bool) {
 		}
 		build[w] = make([]uint64, words)
 	}
+	h.attrMu.Unlock()
+
 	mark := func(i int, gid uint32) {
 		if bits, asked := build[gid]; asked {
 			bits[i/64] |= 1 << uint(i%64)
@@ -517,24 +521,38 @@ func (cs *colSegment) heldAttrBits(id uint32, want []uint32) ([]uint64, bool) {
 	// One pass for both when the schema fields' set is still to learn. The once runs it here or has
 	// run it already, in which case this pass is the attributes' alone. Either way the walk and its ok
 	// are the ones each would have had on its own.
-	shared := false
+	shared, ok := false, false
 	if !cs.heldBitmaps {
 		h.once.Do(func() {
 			shared = true
 			cs.buildHeld(h, mark)
+			ok = h.ok
 		})
 	}
-	ok := h.ok
 	if !shared {
+		if hook := heldAttrWalkHook; hook != nil {
+			hook()
+		}
 		heldIndexBuilds.Add(1)
 		ok = cs.walkRemnants(mark)
 	}
+
+	h.attrMu.Lock()
+	defer h.attrMu.Unlock()
+	if h.attrs == nil {
+		h.attrs = map[uint32]*heldAttr{}
+	}
 	for w, bits := range build {
-		h.attrs[w] = &heldAttr{bits: bits, ok: ok}
+		if _, built := h.attrs[w]; !built {
+			h.attrs[w] = &heldAttr{bits: bits, ok: ok}
+		}
 	}
 	ha := h.attrs[id]
 	return ha.bits, ha.ok
 }
+
+// heldAttrWalkHook, when non-nil, runs before heldAttrBits's own remnant pass. Tests only.
+var heldAttrWalkHook func()
 
 // isSchemaField reports whether id is a field of the segment's base or group schemas.
 func (cs *colSegment) isSchemaField(id uint32) bool {
