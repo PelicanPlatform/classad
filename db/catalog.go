@@ -42,6 +42,10 @@ type Catalog struct {
 	// disableReadVerify is CatalogConfig.DisableReadVerification, applied to every table.
 	disableReadVerify bool
 
+	// snapVersion is the snapshot format every table of this catalog writes, 0 for the latest;
+	// shared with each table (see SetSnapshotWriteVersion).
+	snapVersion atomic.Int32
+
 	// onSealMigration and sealWorkers are carried from CatalogConfig so every table opened through this
 	// catalog reports its one-off migration, named (see CatalogConfig.OnSealMigration).
 	onSealMigration       func(table string, segments int)
@@ -380,6 +384,7 @@ func (cat *Catalog) tableConfig(dir string) Config {
 		QueryParallelism:        cat.queryPar,
 		DeltaMax:                cat.deltaMaxForDir(dir),
 		WatchRetain:             cat.watchRetainForDir(dir),
+		snapVersion:             &cat.snapVersion,
 	}
 	if cat.onSealMigration != nil {
 		// Name the table the count belongs to: the per-table hook cannot know it, and the catalog can.

@@ -56,6 +56,11 @@ type DB struct {
 
 	// snapLock{Count,Nanos} accumulate how long snapMu was held exclusively (a
 	// Truncate/Restore blocks every writer for the whole reload); surfaced via OpStats.
+	// snapVersion is the snapshot format Snapshot writes, 0 for the latest; see
+	// SetSnapshotWriteVersion. Shared with the catalog that opened the DB, so the catalog's setting
+	// governs every table's snapshot however it is taken.
+	snapVersion *atomic.Int32
+
 	snapLockCount atomic.Int64
 	snapLockNanos atomic.Int64
 	// snapLockWait{Count,Nanos} accumulate how long COMMITTERS blocked acquiring the shared
@@ -269,6 +274,10 @@ type Config struct {
 	// it where resuming matters more than the space, sized to how long a watcher may be
 	// away -- a restart, a redeploy, a partition.
 	WatchRetain time.Duration
+
+	// snapVersion, when set, is the snapshot write version this DB shares with the catalog that
+	// opened it (see Catalog.SetSnapshotWriteVersion). Unset, the DB has its own.
+	snapVersion *atomic.Int32
 }
 
 // Open opens a ClassAd log with default configuration. A non-empty dir makes it
@@ -335,6 +344,7 @@ func OpenConfig(cfg Config) (*DB, error) {
 	}
 	db := &DB{
 		c: c, id: loadOrCreateDBID(cfg.Dir), instance: randID(), dir: cfg.Dir, enc: enc,
+		snapVersion:   cfg.snapVersion,
 		sealedIndexes: sealing.sealedIndexes,
 		// Seeded with the configured hot attributes so the first save files them under the
 		// human tier rather than attributing them to a refresh that has not run yet.
@@ -347,6 +357,9 @@ func OpenConfig(cfg Config) (*DB, error) {
 	db.loadIndexConfig()
 	if sealing.widened {
 		db.saveIndexConfig() // configuration widened the persisted policy: keep it widened
+	}
+	if db.snapVersion == nil {
+		db.snapVersion = new(atomic.Int32)
 	}
 	// A store written before private attributes were sealed still holds them in the clear, and nothing
 	// would ever report it: sealing applies at encode time, so it protects new writes and leaves the
