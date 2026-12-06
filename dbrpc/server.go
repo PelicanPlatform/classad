@@ -395,7 +395,7 @@ func (o op) isMutating() bool {
 		opCreateTableMem, opTableToMemory, opCreateView, opDropView,
 		opCreateExporter, opDropExporter, opPutExporterState,
 		opArchiveCreate, opArchiveAppend, opArchiveRotate, opDeleteWhere, opCommitIdem,
-		opSetPrimaryKey, opInsertSelect, opInsertRows:
+		opSetPrimaryKey, opInsertSelect, opInsertSelectExpr, opInsertRows:
 		return true
 	}
 	return false
@@ -981,6 +981,8 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opAggregateGroupExpr:
 		sc.s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
+	case opAggregateExpr:
+		sc.s.streamAggregateExpr(ctx, reqID, body, priv, write, qlog)
 	case opTopKRows:
 		sc.s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
 	case opMatchTables:
@@ -1005,12 +1007,16 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.streamArchiveAggregateTyped(ctx, reqID, body, write, qlog)
 	case opArchiveAggregateGroupExpr:
 		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, write, qlog)
+	case opArchiveAggregateExpr:
+		sc.streamArchiveAggregateExpr(ctx, reqID, body, write, qlog)
 	case opPrimaryKey:
 		sc.s.servePrimaryKey(reqID, body, write)
 	case opSetPrimaryKey:
 		sc.s.serveSetPrimaryKey(reqID, body, write)
 	case opInsertSelect:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, write)
+		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, false)
+	case opInsertSelectExpr:
+		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, true)
 	case opInsertRows:
 		sc.s.serveInsertRows(ctx, reqID, body, priv, write)
 	case opQueryKeys:

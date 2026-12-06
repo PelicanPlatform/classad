@@ -69,7 +69,7 @@ import (
 // numTiers bounds the histogram. collections pins the tier values permanently (they are a wire
 // format), so indexing by them is safe; a value past the end would be a tier added upstream without
 // this test noticing, which checkQuery reports rather than panicking on.
-const numTiers = int(collections.TierScan) + 1
+const numTiers = int(collections.TierVector) + 1
 
 // probe names one directly-asked strategy. These are not tiers: all three answer as TierColumnar.
 type probe int
@@ -678,6 +678,13 @@ func TestAggregateStrategyTierCoverage(t *testing.T) {
 				if n != 0 {
 					t.Errorf("%d answers came back with no tier reported", n)
 				}
+				continue
+			}
+			// The vector rung serves every shape the attribute rungs decline wherever the
+			// archive carries columns, so on these fixtures it stands in front of the scan. The
+			// scan is the reference every answer above was compared against, so it is exercised
+			// either way.
+			if n == 0 && tier == collections.TierScan && h.tiers[collections.TierVector] > 0 {
 				continue
 			}
 			if n == 0 {

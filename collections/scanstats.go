@@ -28,6 +28,10 @@ const (
 	// TierScan: answered by walking records (the fall-through path); the scan counts in the rest
 	// of ScanStats describe it.
 	TierScan AggTier = 4
+	// TierVector: answered by the columnar pass with the query's expressions -- group keys,
+	// aggregate arguments, filters -- evaluated by the vectorized executor block by block
+	// (Collection.EvalExprRows). The Expr* counts say how much of it was vectors.
+	TierVector AggTier = 5
 )
 
 // String names the tier for a diagnostic (EXPLAIN ANALYZE prints it next to the counts).
@@ -43,6 +47,8 @@ func (t AggTier) String() string {
 		return "columnar"
 	case TierScan:
 		return "scan"
+	case TierVector:
+		return "vector"
 	}
 	return "AggTier(" + strconv.Itoa(int(t)) + ")"
 }
@@ -96,6 +102,21 @@ type ScanStats struct {
 	// (see AggTier). It is reported, not inferred: TierUnreported means nothing said, which is
 	// what a plain scan path that never tags itself and an older server's response both leave.
 	Tier AggTier
+
+	// The provenance of a TierVector pass (Collection.EvalExprRows). ExprBlocksVector counts the
+	// (expression, block) pairs the vectorized executor evaluated, and ExprBlocksRecord those it
+	// declined, which were evaluated one matching record at a time instead: their ratio is the
+	// share of the pass that fell back. ExprRecordExceptions counts the records evaluated alone
+	// inside a vectorized block, because the value an expression read was one a vector cannot
+	// hold. ExprRowRecords counts the matching records of windows with no columnar block, each
+	// evaluated record by record. All zero for every other tier. A TierVector pass also fills the
+	// scan counts above: segments scanned and pruned, the visible records it examined, the records
+	// it reassembled (to decide a constraint, evaluate a declined expression, or walk a window
+	// with no columnar block) and the rows it emitted.
+	ExprBlocksVector     int
+	ExprBlocksRecord     int
+	ExprRecordExceptions int
+	ExprRowRecords       int
 
 	// Phases, when non-nil, receives where the scan's wall time went (see QueryPhases). It is a
 	// pointer the CALLER sets, apart from the counts above, for three reasons. Whether to time a
@@ -234,4 +255,31 @@ func (s *ScanStats) Add(o ScanStats) {
 	s.SegmentsUnindexed += o.SegmentsUnindexed
 	s.IndexCandidates += o.IndexCandidates
 	s.SegmentsOrderSkipped += o.SegmentsOrderSkipped
+	s.ExprBlocksVector += o.ExprBlocksVector
+	s.ExprBlocksRecord += o.ExprBlocksRecord
+	s.ExprRecordExceptions += o.ExprRecordExceptions
+	s.ExprRowRecords += o.ExprRowRecords
+}
+
+func (s *ScanStats) addExprBlock(vector bool) {
+	if s == nil {
+		return
+	}
+	if vector {
+		s.ExprBlocksVector++
+	} else {
+		s.ExprBlocksRecord++
+	}
+}
+
+func (s *ScanStats) addExprException() {
+	if s != nil {
+		s.ExprRecordExceptions++
+	}
+}
+
+func (s *ScanStats) addExprRowRecord() {
+	if s != nil {
+		s.ExprRowRecords++
+	}
 }

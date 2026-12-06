@@ -85,17 +85,30 @@ func (c *Client) InsertSelect(ctx context.Context, target, source, constraint st
 	if err := c.refuseUnservableAggregate(aggs, aggSpecNamed); err != nil {
 		return 0, err
 	}
-	// The frame has no field for a group expression; sending Attr alone would group by it.
-	if hasGroupExpr(groups) {
-		return 0, fmt.Errorf("%w: INSERT ... SELECT carries no group expression", ErrGroupExprUnsupported)
+	// A group or argument expression rides opInsertSelectExpr, whose frame has a field for each;
+	// the original frame would group or aggregate by Attr/Arg alone.
+	exprs := hasGroupExpr(groups) || hasAggExpr(aggs)
+	if err := c.refuseUnservableAggExpr(aggs); err != nil {
+		return 0, err
+	}
+	if exprs && c.Supports(FeatAggExpr) == SupportNo {
+		return 0, fmt.Errorf("%w: the server advertised its features and this was not among them",
+			ErrAggExprUnsupported)
+	}
+	form, o := aggSpecNamed, opInsertSelect
+	if exprs {
+		form, o = aggSpecExpr, opInsertSelectExpr
 	}
 	status, body, err := c.callCtx(ctx, func(id uint64) []byte {
-		b := putStr(putStr(putStr(req(id, opInsertSelect), target), source), constraint)
+		b := putStr(putStr(putStr(req(id, o), target), source), constraint)
 		b = putI32(b, int32(len(groups)))
 		for _, g := range groups {
 			b = putU64(putStr(b, g.Attr), uint64(g.BucketWidth))
+			if exprs {
+				b = putStr(b, g.Expr)
+			}
 		}
-		b = putAggSpecs(b, aggs, aggSpecNamed)
+		b = putAggSpecs(b, aggs, form)
 		b = putI32(b, int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -110,6 +123,9 @@ func (c *Client) InsertSelect(ctx context.Context, target, source, constraint st
 		// different route, but it would also write through a different key rule -- the
 		// REPL's generated keys rather than the table's declared one -- so a roll-up that
 		// quietly fell back would stop being idempotent and nothing would say so.
+		if exprs {
+			return 0, ErrAggExprUnsupported
+		}
 		return 0, ErrInsertSelectUnsupported
 	}
 	if status != stOK {
@@ -175,8 +191,9 @@ func (s *Server) serveSetPrimaryKey(reqID uint64, r *reader, write func([]byte))
 	write(resp(reqID, stOK))
 }
 
-// serveInsertSelect answers opInsertSelect: reduce source, write the rows into target.
-func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte)) {
+// serveInsertSelect answers opInsertSelect: reduce source, write the rows into target. exprs is
+// opInsertSelectExpr, whose groups and specs carry expressions.
+func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), exprs bool) {
 	target := r.str()
 	source := r.str()
 	constraint := r.str()
@@ -188,8 +205,15 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 	groups := make([]db.GroupCol, nGroup)
 	for i := range groups {
 		groups[i] = db.GroupCol{Attr: r.str(), BucketWidth: int64(r.u64())}
+		if exprs {
+			groups[i].Expr = r.str()
+		}
 	}
-	aggs, ok := readAggSpecs(r, reqID, write, aggSpecNamed)
+	form := aggSpecNamed
+	if exprs {
+		form = aggSpecExpr
+	}
+	aggs, ok := readAggSpecs(r, reqID, write, form)
 	if !ok {
 		return
 	}

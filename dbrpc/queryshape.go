@@ -285,7 +285,10 @@ func aggShape(aggs []AggSpec) string {
 	parts := make([]string, 0, len(aggs))
 	for _, a := range aggs {
 		arg := a.Arg
-		if arg != "*" {
+		switch {
+		case a.Expr != "":
+			arg = queryShape(a.Expr)
+		case arg != "*":
 			arg = strings.ToLower(arg)
 		}
 		p := aggSpecFuncName(a) + "(" + arg + ")"
@@ -346,6 +349,16 @@ func aggFuncName(f AggFunc) string {
 		return "max"
 	case db.AggList:
 		return "list"
+	case db.AggMedian:
+		return "median"
+	case db.AggPercentile:
+		return "percentile"
+	case db.AggApproxMedian:
+		return "approx median"
+	case db.AggApproxPercentile:
+		return "approx percentile"
+	case db.AggStddev:
+		return "stddev"
 	}
 	return "agg" + strconv.Itoa(int(f))
 }

@@ -102,6 +102,21 @@ type blockVecSource struct {
 	// listBuf is the string dictionary buffer for a list column (see LoadListColumn), reused across
 	// blocks; a list column is consumed by its call before the next one loads.
 	listBuf []string
+
+	// tailOK opts this source into loading attributes outside the block's schema from the cold
+	// tail record by record, with the records whose value a vector cannot hold recorded in exc
+	// (nExc of them) rather than declining the block. Only EvalExprRows sets it; it repairs the
+	// exceptions afterwards (see colexprrows.go). Every other reader keeps the decline.
+	tailOK bool
+	// tailWant names every attribute the evaluation may load from the tail, so the held bitmaps
+	// they need are built together (colSegment.heldAttrBits).
+	tailWant []uint32
+	exc      []uint64
+	nExc     int
+	// The current segment's cold-tail facts, as colScope keeps them (setSegment).
+	schemaOnly    bool
+	remnants      *remnantSet
+	namesInterned bool
 }
 
 // colRef is one attribute name's resolution, held across blocks.
@@ -128,6 +143,9 @@ func (s *blockVecSource) LoadColumn(name string, scope ast.AttributeScope, dst *
 	dst.Dict, dst.Raw = nil, nil // a slot reused from the stack must not carry a previous block's column
 	id, idx, known := s.resolveRef(name)
 	if !known {
+		if s.tailOK {
+			return s.loadUnknown(dst)
+		}
 		return false
 	}
 	if idx < 0 {
@@ -135,6 +153,9 @@ func (s *blockVecSource) LoadColumn(name string, scope ast.AttributeScope, dst *
 		// full length with non-members undefined (see loadGroupColumn).
 		if loaded, handled := s.loadGroupColumn(name, dst); handled {
 			return loaded
+		}
+		if s.tailOK {
+			return s.loadTail(id, dst)
 		}
 		return false
 	}

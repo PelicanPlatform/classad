@@ -189,13 +189,15 @@ func TestGroupExprShape(t *testing.T) {
 }
 
 func TestGroupExprRefusedOnFramesWithoutIt(t *testing.T) {
-	c, cleanup := testPair(t)
+	// INSERT ... SELECT carries a group expression on opInsertSelectExpr; a server without it
+	// refuses rather than grouping by Attr.
+	c, cleanup := testPairOps(t, func(o op) bool { return o != opInsertSelectExpr })
 	defer cleanup()
 	ctx := context.Background()
 	g := []db.GroupCol{{Attr: "Owner", Expr: "Cpus + 1"}}
 	if _, err := c.InsertSelect(ctx, "t2", DefaultTable, "true", g,
-		[]db.AggSpec{{Func: AggCount, Arg: "*"}}, []string{"Owner", "n"}); !errors.Is(err, ErrGroupExprUnsupported) {
-		t.Errorf("InsertSelect: err = %v, want ErrGroupExprUnsupported", err)
+		[]db.AggSpec{{Func: AggCount, Arg: "*"}}, []string{"Owner", "n"}); !errors.Is(err, ErrAggExprUnsupported) {
+		t.Errorf("InsertSelect: err = %v, want ErrAggExprUnsupported", err)
 	}
 	if err := refuseJoinAggSpec(db.JoinAggSpec{GroupCols: g}); err == nil {
 		t.Error("a join aggregate with GroupCol.Expr was not refused")

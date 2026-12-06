@@ -676,7 +676,7 @@ func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []Ag
 	// answer is a parse of the request's expressions, and only on an archive that seals.
 	scanOnly := func(req AggRequest) bool { return redact && t.keylessWithholds(req) }
 	return []AggStrategy{
-		aggRung{"match-none", func(req AggRequest) ([]AggRow, bool, error) {
+		aggRung{rungMatchNone, func(req AggRequest) ([]AggRow, bool, error) {
 			// A constraint that can never match needs no data read at all. Answered by running the
 			// ordinary aggregation over an EMPTY sequence rather than by constructing a result
 			// here, so the shape is whatever a scan that matched nothing would have produced -- 0
@@ -834,6 +834,18 @@ func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []Ag
 			}
 			stats.SetTier(collections.TierColumnar)
 			return rows, true, nil
+		}},
+		aggRung{rungGroupedVector, func(req AggRequest) ([]AggRow, bool, error) {
+			// Everything the rungs above declined -- an expression group key, argument or
+			// FILTER, a filter they cannot lower, a string argument, COUNT(DISTINCT), a user
+			// aggregate over a column they cannot read -- evaluated a column block at a time by
+			// the vectorized executor and reduced by the reference engine. Declines with no
+			// columnar state, for a redacted reader where the scan alone reads what it may see,
+			// and for whatever EvalExprRows refuses.
+			if scanOnly(req) {
+				return nil, false, nil
+			}
+			return GroupedFromVectors(t, req, redact, stats, nil)
 		}},
 		aggRung{"projected-scan", func(req AggRequest) ([]AggRow, bool, error) {
 			// The reference, and the rung that must never decline. Scan wire-native, reading only
@@ -1052,7 +1064,7 @@ func IsMatchAll(constraint string) bool {
 		return false
 	}
 	empty := classad.New()
-	if len(empty.ExternalRefs(expr)) != 0 {
+	if len(empty.ExternalRefs(expr)) != 0 || readsRowScoped(c) {
 		return false
 	}
 	// A visible reference is not the whole question: the read set has to be statically VISIBLE at
@@ -1089,7 +1101,7 @@ func IsMatchNone(constraint string) bool {
 		return false
 	}
 	empty := classad.New()
-	if len(empty.ExternalRefs(expr)) != 0 {
+	if len(empty.ExternalRefs(expr)) != 0 || readsRowScoped(c) {
 		return false
 	}
 	// A visible reference is not the whole question: the read set has to be statically VISIBLE at
@@ -2018,4 +2030,15 @@ func (t *ArchiveTable) GroupSchemaChanges() []GroupSchemaChange { return t.a.Gro
 // GroupSchemaLastAgreement returns the archive's last persisted per-segment agreement, if any.
 func (t *ArchiveTable) GroupSchemaLastAgreement() (GroupSchemaLastAgreement, bool) {
 	return t.a.GroupSchemaLastAgreement()
+}
+
+// readsRowScoped reports whether a constraint reads the row through MY.X, which ExternalRefs does
+// not report (MY names the ad itself) and which an empty ad therefore cannot decide: `MY.Cpus > 2`
+// is false against an empty ad and true of a row with Cpus 4.
+func readsRowScoped(constraint string) bool {
+	q, err := vm.Parse(constraint)
+	if err != nil {
+		return false
+	}
+	return len(collections.RowReadAttrs(q)) != 0
 }

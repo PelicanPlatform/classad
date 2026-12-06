@@ -148,6 +148,10 @@ func refuseJoinAggSpec(spec db.JoinAggSpec) error {
 	if hasGroupExpr(spec.GroupCols) {
 		return fmt.Errorf("dbrpc: a join aggregate groups by the expression in Attr, not GroupCol.Expr")
 	}
+	// Likewise an aggregate's argument: it is an expression already, in Arg.
+	if hasAggExpr(spec.Aggs) {
+		return fmt.Errorf("dbrpc: a join aggregate takes the expression in Arg, not AggSpec.Expr")
+	}
 	for _, a := range spec.Aggs {
 		if a.Func == db.AggUser && a.UserFunc == "" {
 			return fmt.Errorf("dbrpc: a user-defined aggregate over %q names no aggregate", a.Arg)

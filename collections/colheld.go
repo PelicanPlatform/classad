@@ -41,6 +41,21 @@ type heldIndex struct {
 	// of that field have no computed value -- the per-record exception budget (heldValueNode).
 	excMu      sync.Mutex
 	uncomputed map[[2]int]int
+
+	// attrs holds, per NON-schema attribute a vectorized cold-tail load has asked about, which of
+	// the segment's records keep it in their remnant (a value the cold tail does not hold: an
+	// expression, a list, an ad). Built on first ask -- one remnant pass for every attribute a
+	// query wants that is not yet built -- and kept as a bitmap, one bit per record per attribute
+	// asked about, rather than in recs, which would cost four bytes per occurrence of every remnant
+	// attribute whether anything asks or not.
+	attrMu sync.Mutex
+	attrs  map[uint32]*heldAttr
+}
+
+// heldAttr is one non-schema attribute's held bitmap (see heldIndex.attrs).
+type heldAttr struct {
+	bits []uint64 // bit i: segment record i holds the attribute in its remnant
+	ok   bool     // false: the remnants could not be read, so every record may hold it
 }
 
 // heldIndexBuilds counts remnant passes, so a test can see the index is built once per segment.
@@ -65,10 +80,6 @@ func (cs *colSegment) held() *heldIndex {
 
 // scanHeld walks the segment's remnants and records, per schema field, the records holding it.
 func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
-	c, seg := cs.owner, cs.arena
-	if c == nil || c.intern == nil {
-		return nil, false
-	}
 	fields := map[uint32]struct{}{}
 	if sch := cs.schema(); sch != nil {
 		for _, f := range sch.fields {
@@ -80,8 +91,27 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 			fields[f.id] = struct{}{}
 		}
 	}
-	d := seg.dict.Load()
 	recs := map[uint32][]uint32{}
+	ok := cs.walkRemnants(func(i int, gid uint32) {
+		if _, isField := fields[gid]; isField {
+			recs[gid] = append(recs[gid], uint32(i))
+		}
+	})
+	if !ok {
+		return nil, false
+	}
+	return recs, true
+}
+
+// walkRemnants calls visit with every (segment record index, global attribute id) a remnant of the
+// segment holds. ok=false when a remnant cannot be read to its end or names an attribute this
+// process cannot resolve: then nothing may be concluded from what was or was not visited.
+func (cs *colSegment) walkRemnants(visit func(rec int, gid uint32)) bool {
+	c, seg := cs.owner, cs.arena
+	if c == nil || c.intern == nil {
+		return false
+	}
+	d := seg.dict.Load()
 	var buf []byte
 	n := cs.offsLen()
 	dm := seg.damaged()
@@ -95,12 +125,12 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 			bi++
 		}
 		if i >= blkEnd {
-			return nil, false // a row past every block: the payload does not describe this record
+			return false // a row past every block: the payload does not describe this record
 		}
 		blk := cs.blocks[bi-1]
 		o := cs.offAt(i)
 		if int(o) >= len(seg.data) {
-			return nil, false
+			return false
 		}
 		if dm.covers(o) {
 			continue // a damaged record's row: nothing of the record can be read
@@ -108,12 +138,12 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 		body, codec := recBody(seg.data, o, seg.codec)
 		raw, err := codec.Decompress(buf[:0], body)
 		if err != nil {
-			return nil, false
+			return false
 		}
 		buf = raw
 		// Expanded: the walk below must step over every node, and a reference is not one wire knows.
 		if e, expanded, eerr := blk.expandRemnant(raw, i-(blkEnd-blk.n), bc, exp[:0]); eerr != nil {
-			return nil, false
+			return false
 		} else if expanded {
 			exp, raw = e, e
 		}
@@ -130,16 +160,53 @@ func (cs *colSegment) scanHeld() (map[uint32][]uint32, bool) {
 				bad = true
 				return false
 			}
-			if _, isField := fields[gid]; isField {
-				recs[gid] = append(recs[gid], uint32(i))
-			}
+			visit(i, gid)
 			return true
 		})
 		if bad || !whole {
-			return nil, false
+			return false
 		}
 	}
-	return recs, true
+	return true
+}
+
+// heldAttrBits returns the held bitmap of a NON-schema attribute: bit i set when segment record i
+// keeps it in its remnant, where neither the columns nor the cold tail hold it. ok=false when the
+// remnants cannot be read, so a reader must treat every record as holding it. want names every
+// attribute the caller will ask about; the ones not yet built are built together, in one remnant
+// pass. nil, true for a segment that is not columnarized, whose records hold nothing outside it.
+func (cs *colSegment) heldAttrBits(id uint32, want []uint32) ([]uint64, bool) {
+	h := cs.held()
+	if h == nil {
+		return nil, true
+	}
+	h.attrMu.Lock()
+	defer h.attrMu.Unlock()
+	if ha := h.attrs[id]; ha != nil {
+		return ha.bits, ha.ok
+	}
+	if h.attrs == nil {
+		h.attrs = map[uint32]*heldAttr{}
+	}
+	build := map[uint32][]uint64{}
+	words := (cs.offsLen() + 63) / 64
+	for i, w := range append([]uint32{id}, want...) {
+		if _, built := h.attrs[w]; built || (i > 0 && cs.isSchemaField(w)) {
+			continue // a schema field is the held index's, and asked about through heldAt
+		}
+		build[w] = make([]uint64, words)
+	}
+	heldIndexBuilds.Add(1)
+	ok := cs.walkRemnants(func(i int, gid uint32) {
+		if bits, asked := build[gid]; asked {
+			bits[i/64] |= 1 << uint(i%64)
+		}
+	})
+	for w, bits := range build {
+		h.attrs[w] = &heldAttr{bits: bits, ok: ok}
+	}
+	ha := h.attrs[id]
+	return ha.bits, ha.ok
 }
 
 // heldAt reports whether record k of this block holds field id in its record rather than in the
@@ -205,4 +272,19 @@ func (cs *colSegment) bindNative(c *Collection, seg *segment) {
 		b.native, b.segBase = cs, base
 		base += b.n
 	}
+}
+
+// isSchemaField reports whether id is a field of the segment's base or group schemas.
+func (cs *colSegment) isSchemaField(id uint32) bool {
+	if sch := cs.schema(); sch != nil {
+		if _, ok := sch.byID[id]; ok {
+			return true
+		}
+	}
+	for _, g := range cs.groups {
+		if _, ok := g.schema.byID[id]; ok {
+			return true
+		}
+	}
+	return false
 }
