@@ -204,7 +204,12 @@ func appendHeldEntry(dst []byte, gap, n int, bm []byte) []byte {
 	for _, x := range bm {
 		c += bits.OnesCount8(x)
 	}
-	mode := heldChooseMode(n, c)
+	return appendHeldEntryAs(dst, gap, n, bm, c, heldChooseMode(n, c))
+}
+
+// appendHeldEntryAs is appendHeldEntry in a given mode, which must be able to express the c records
+// set in bm (heldModeSize is not negative).
+func appendHeldEntryAs(dst []byte, gap, n int, bm []byte, c, mode int) []byte {
 	dst = binary.AppendUvarint(dst, uint64(gap)<<2|uint64(mode))
 	switch mode {
 	case heldBitmap:
