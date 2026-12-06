@@ -136,3 +136,27 @@ func TestInputChargePastTheBudgetDeclines(t *testing.T) {
 		t.Errorf("the per-record path finished a record charged %d within %d", perRecord, perRecord/2)
 	}
 }
+
+// TestInputChargePastHalfTheShareDeclines: a lane whose input charge passes half its share of the
+// budget declines the batch, even where its whole charge would fit: the vector path stops at the
+// charge rather than carry on to the end of the program. Below half, the batch is taken.
+func TestInputChargePastHalfTheShareDeclines(t *testing.T) {
+	src := newTestSource([]map[string]string{{"S": `"` + strings.Repeat("u", 6400) + `"`}})
+	sp := mustScript(t, "result = size(toUpper(S))\n")
+	total := regSteps(sp.RegProgram(), src.ad(0))
+	instrs := regSteps(sp.RegProgram(), mustAd(t, `[S = ""]`))
+	if input := total - instrs; input <= total/2 {
+		t.Fatalf("the input charge %d of %d is not past half; the test needs a longer string", input, total)
+	}
+	// The whole charge fits the budget: the per-record path finishes, and so would the vector path's
+	// end-of-program check.
+	if _, ok := sp.RunLimited(src.ad(0), total); !ok {
+		t.Fatalf("the per-record path ran out of a budget of %d, its own charge", total)
+	}
+	if _, ok := execVec(sp.Program(), (&VecScratch{}).evaluator(), src, 1, &VecScratch{}, int64(total)); ok {
+		t.Errorf("a lane charged %d for its input took the vector path on a share of %d", total-instrs, total)
+	}
+	if _, ok := execVec(sp.Program(), (&VecScratch{}).evaluator(), src, 1, &VecScratch{}, int64(4*total)); !ok {
+		t.Errorf("a lane charged %d for its input declined a share of %d", total-instrs, 4*total)
+	}
+}
