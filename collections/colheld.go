@@ -235,12 +235,75 @@ func heldBitmapView(buf []byte, nrec int) (bm *roaring.Bitmap, ok bool) {
 			bm, ok = nil, false
 		}
 	}()
+	if !heldRunsBounded(buf) {
+		return nil, false
+	}
 	bm = roaring.New()
 	n, err := bm.FromBuffer(buf)
 	if err != nil || n != int64(len(buf)) || bm.Validate() != nil || bm.IsEmpty() || int64(bm.Maximum()) >= int64(nrec) {
 		return nil, false
 	}
+	// Validate does not check that a run's start+length fits in 16 bits, and Maximum() wraps on one
+	// that does not; every value must lie in [0, nrec) by count, not only by the reported maximum.
+	if bm.GetCardinality() != bm.CardinalityInRange(0, uint64(nrec)) {
+		return nil, false
+	}
 	return bm, true
+}
+
+// heldMaxRuns is the most runs roaring keeps in a run container before a bitmap is smaller; Validate
+// refuses more, but only after comparing every pair of runs.
+const heldMaxRuns = 2047
+
+// heldRunsBounded walks a portable-format bitmap's container headers and reports false when a run
+// container declares more than heldMaxRuns runs, so Validate's pairwise check never sees one. It does
+// not otherwise validate: a header it cannot walk returns true and is left to FromBuffer to refuse.
+func heldRunsBounded(buf []byte) bool {
+	const serialCookie, noOffsetThreshold = 12347, 4
+	if len(buf) < 4 {
+		return true
+	}
+	cookie := binary.LittleEndian.Uint32(buf)
+	if cookie&0xFFFF != serialCookie {
+		return true // no run containers in the other format
+	}
+	size := int(cookie>>16) + 1
+	pos := 4
+	runBits := (size + 7) / 8
+	if pos+runBits+4*size > len(buf) {
+		return true
+	}
+	isRun := buf[pos : pos+runBits]
+	pos += runBits
+	cards := make([]int, size)
+	for k := 0; k < size; k++ {
+		cards[k] = int(binary.LittleEndian.Uint16(buf[pos+4*k+2:])) + 1
+	}
+	pos += 4 * size
+	if size >= noOffsetThreshold {
+		pos += 4 * size
+	}
+	for k := 0; k < size; k++ {
+		if pos > len(buf) {
+			return true
+		}
+		switch {
+		case isRun[k/8]&(1<<(k%8)) != 0:
+			if pos+2 > len(buf) {
+				return true
+			}
+			runs := int(binary.LittleEndian.Uint16(buf[pos:]))
+			if runs > heldMaxRuns {
+				return false
+			}
+			pos += 2 + 4*runs
+		case cards[k] > 4096:
+			pos += 8192
+		default:
+			pos += 2 * cards[k]
+		}
+	}
+	return true
 }
 
 // heldIndex is what a columnarized segment's held cells are read into, once per segment: the views of

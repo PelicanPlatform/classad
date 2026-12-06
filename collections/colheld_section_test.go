@@ -5,9 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sort"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/PelicanPlatform/classad/collections/vm"
 )
@@ -805,5 +809,99 @@ func TestHeldSectionLookupAllocatesNothing(t *testing.T) {
 	}
 	if allocs != 0 {
 		t.Fatalf("%.0f allocations per pass over the held sections", allocs)
+	}
+}
+
+// heldOverflowRun is a portable-format bitmap of one run container whose interval [start,
+// start+length] runs past 0xFFFF: roaring's Validate accepts it and Maximum() wraps.
+func heldOverflowRun(start, length uint16) []byte {
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12347) // run-format cookie, one container
+	b = append(b, 1)                               // container 0 is a run
+	b = binary.LittleEndian.AppendUint16(b, 0)     // key
+	b = binary.LittleEndian.AppendUint16(b, 0)     // cardinality-1 (ignored for runs)
+	b = binary.LittleEndian.AppendUint16(b, 1)     // one run
+	b = binary.LittleEndian.AppendUint16(b, start)
+	b = binary.LittleEndian.AppendUint16(b, length)
+	return b
+}
+
+func TestHeldBitmapViewRefusesOverflowRun(t *testing.T) {
+	if _, ok := heldBitmapView(heldOverflowRun(100, 0xFFFF), 150); ok {
+		t.Fatal("admitted a run past 0xFFFF whose Maximum() wraps into the segment")
+	}
+}
+
+func TestHeldBitmapViewRefusesTooManyRunsQuickly(t *testing.T) {
+	const runs = 32767
+	var b []byte
+	b = binary.LittleEndian.AppendUint32(b, 12347)
+	b = append(b, 1)
+	b = binary.LittleEndian.AppendUint16(b, 0)
+	b = binary.LittleEndian.AppendUint16(b, 0)
+	b = binary.LittleEndian.AppendUint16(b, runs)
+	for r := 0; r < runs; r++ {
+		b = binary.LittleEndian.AppendUint16(b, uint16(2*r))
+		b = binary.LittleEndian.AppendUint16(b, 0)
+	}
+	start := time.Now()
+	if _, ok := heldBitmapView(b, 1<<20); ok {
+		t.Fatal("admitted a run container with more runs than roaring ever writes")
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Fatalf("refusing it took %v; the run count must be checked before Validate", d)
+	}
+}
+
+func TestHeldBitmapViewAdmitsMaxRuns(t *testing.T) {
+	bm := roaring.New()
+	for r := 0; r < heldMaxRuns; r++ {
+		bm.Add(uint32(2 * r))
+	}
+	bm.RunOptimize()
+	buf, err := bm.ToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := heldBitmapView(buf, 2*heldMaxRuns)
+	if !ok || got.GetCardinality() != heldMaxRuns {
+		t.Fatalf("refused a legitimate bitmap of %d values (ok=%v)", heldMaxRuns, ok)
+	}
+}
+
+func TestHeldRunsBoundedAdmitsWriterOutput(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	for trial := 0; trial < 200; trial++ {
+		n := 1 + rng.Intn(200000)
+		bm := roaring.New()
+		switch trial % 4 {
+		case 0: // sparse
+			for i := 0; i < 1+rng.Intn(500); i++ {
+				bm.Add(uint32(rng.Intn(n)))
+			}
+		case 1: // dense
+			for i := 0; i < n; i++ {
+				if rng.Intn(3) != 0 {
+					bm.Add(uint32(i))
+				}
+			}
+		case 2: // runs
+			for i := 0; i < n; i += 1 + rng.Intn(50) {
+				bm.AddRange(uint64(i), uint64(min(n, i+1+rng.Intn(40))))
+			}
+		default: // all
+			bm.AddRange(0, uint64(n))
+		}
+		bm.RunOptimize()
+		buf, err := bm.ToBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !heldRunsBounded(buf) {
+			t.Fatalf("trial %d: refused roaring's own output (%d values over %d)", trial, bm.GetCardinality(), n)
+		}
+		if _, ok := heldBitmapView(buf, n); !ok {
+			t.Fatalf("trial %d: refused a valid bitmap (%d values over %d)", trial, bm.GetCardinality(), n)
+		}
 	}
 }
