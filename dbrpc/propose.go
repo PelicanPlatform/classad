@@ -11,7 +11,7 @@ package dbrpc
 type WriteKind uint8
 
 const (
-	WriteNewClassAd      WriteKind = iota // store Value (old-ClassAd text) under Key
+	WriteNewClassAd      WriteKind = iota // store Value (old-ClassAd text), or Wire when set, under Key
 	WriteDestroyClassAd                   // remove Key
 	WriteSetAttribute                     // set Key's attribute Name to expression Value
 	WriteDeleteAttribute                  // remove Key's attribute Name
@@ -22,6 +22,11 @@ type WriteOp struct {
 	Kind        WriteKind
 	Key         string
 	Name, Value string
+	// Wire is a WriteNewClassAd's ad as a self-contained wire record (wire.EncodeInline), set when
+	// the client wrote it in wire form (NewClassAdWire, NewClassAdBatchWire). Value then holds the
+	// same ad as old-ClassAd text, which loses what that text cannot hold -- a string holding a
+	// newline, for one -- so a hook that can carry Wire should apply it instead.
+	Wire []byte
 }
 
 // ProposeFunc applies a committing transaction's ops to the replicated store via consensus.

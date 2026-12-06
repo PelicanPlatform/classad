@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 16
+const ProtocolVersion = 17
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -272,6 +272,12 @@ const (
 	// an older server refuses the flag on opQueryRawWireOpts and IGNORES the trailing byte the
 	// other wire-row ops carry it in, answering inline rows the client would misread.
 	FeatWireNames Feature = "wirenames"
+
+	// FeatWireWrites is the wire-form writes: opArchiveAppendWire, opNewAdWire and
+	// opNewAdBatchWire, which carry each ad as a self-contained wire record rather than
+	// old-ClassAd text, so a value that text cannot hold -- a string holding a newline -- is
+	// written as it is. Postdates advertisement, so silence is a no.
+	FeatWireWrites Feature = "wirewrites"
 )
 
 // featuresPredatingAdvertisement are the features that existed before a server advertised
@@ -322,6 +328,7 @@ var serverFeatures = []Feature{
 	FeatGroupExpr,
 	FeatAggExpr,
 	FeatQuantiles,
+	FeatWireWrites,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar

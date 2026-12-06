@@ -391,7 +391,8 @@ type QueryLog struct {
 // read-only connection).
 func (o op) isMutating() bool {
 	switch o {
-	case opNewAd, opNewAdBatch, opDestroyAd, opSetAttr, opDeleteAttr, opAdmin, opCreateTable, opDropTable,
+	case opNewAd, opNewAdBatch, opNewAdWire, opNewAdBatchWire, opArchiveAppendWire,
+		opDestroyAd, opSetAttr, opDeleteAttr, opAdmin, opCreateTable, opDropTable,
 		opCreateTableMem, opTableToMemory, opCreateView, opDropView,
 		opCreateExporter, opDropExporter, opPutExporterState,
 		opArchiveCreate, opArchiveAppend, opArchiveRotate, opDeleteWhere, opCommitIdem,
@@ -2175,6 +2176,15 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respErr(reqID, refusalMsg(err))
 		}
 		return resp(reqID, stOK)
+
+	case opArchiveAppendWire:
+		return s.archiveAppendWire(reqID, r)
+
+	case opNewAdWire:
+		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
+
+	case opNewAdBatchWire:
+		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
 		names := s.cat.ArchiveTables()
