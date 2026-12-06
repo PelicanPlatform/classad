@@ -3,6 +3,7 @@ package db
 import (
 	"iter"
 	"math"
+	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
@@ -84,15 +85,25 @@ func GroupedFromVectors(src ExprRowsSource, req AggRequest, redact bool, stats *
 		exprs = append(exprs, text)
 		return j
 	}
+	// A list-valued aggregate needs the bound only the join aggregate's frame carries; the scan
+	// refuses it (AggregateValues), and so must this rung rather than answer it with nothing.
+	for _, a := range req.Aggs {
+		if a.Func == AggList {
+			return nil, false, nil
+		}
+	}
 	groups := make([]GroupCol, len(req.GroupCols))
 	groupCol := make([]int, len(req.GroupCols))
 	for i, g := range req.GroupCols {
 		text := g.Expr
 		if text == "" {
+			// Attr is an attribute NAME on every rung, never an expression: `Stats.A` names
+			// an attribute of that spelling. A name the expression parser would read as
+			// something else declines to the scan, which reads it as a name.
+			if !plainAttrName(g.Attr) {
+				return nil, false, nil
+			}
 			text = g.Attr
-		}
-		if text == "" {
-			return nil, false, nil
 		}
 		groupCol[i] = col(text)
 		groups[i] = GroupCol{Attr: text, BucketWidth: g.BucketWidth}
@@ -112,6 +123,9 @@ func GroupedFromVectors(src ExprRowsSource, req AggRequest, redact bool, stats *
 				aggs[i].Arg = a.Expr
 			}
 		case a.Arg != "*" && a.Arg != "":
+			if !plainAttrName(a.Arg) {
+				return nil, false, nil // a name, not an expression: see the group columns above
+			}
 			aggCol[i] = col(a.Arg)
 		}
 		if a.Filter != "" {
@@ -163,4 +177,26 @@ func isNaNValue(v classad.Value) bool {
 	}
 	f, err := v.RealValue()
 	return err == nil && math.IsNaN(f)
+}
+
+// plainAttrName reports whether name, read as a ClassAd expression, is exactly a reference to the
+// attribute of that name: an identifier that is not a keyword or a scope.
+func plainAttrName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c == '_', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	switch strings.ToLower(name) {
+	case "true", "false", "undefined", "error", "is", "isnt", "my", "target", "parent":
+		return false
+	}
+	return true
 }

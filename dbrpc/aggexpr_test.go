@@ -236,3 +236,41 @@ func TestAggExprTrailerAndShape(t *testing.T) {
 		t.Errorf("aggShape = %q", got)
 	}
 }
+
+// TestAggExprFrameRefusesList: a list-valued aggregate needs a bound this frame has no field for.
+func TestAggExprFrameRefusesList(t *testing.T) {
+	spec := putU8(putStr(putStr(putStr(putStr(putU8(nil, byte(db.AggList)), "x"), ""), ""), ""), 0)
+	var wrote []byte
+	if _, ok := readAggSpecs(&reader{b: append(putI32(nil, 1), spec...)}, 1, func(b []byte) { wrote = b }, aggSpecExpr); ok {
+		t.Fatal("the expression frame accepted LIST")
+	}
+	if _, status, _, _ := respHeader(wrote); status != stErr {
+		t.Errorf("status %d, want an error", status)
+	}
+}
+
+// TestAggScopedPrivateName: a name spelled as a scoped reference to a private attribute is refused
+// for an unprivileged reader, as an argument and as a group column.
+func TestAggScopedPrivateName(t *testing.T) {
+	c, cleanup := aggExprPair(t)
+	defer cleanup()
+	ctx := context.Background()
+	for name, run := range map[string]func() error{
+		"arg": func() error {
+			_, err := c.ArchiveAggregate(ctx, "history", "true", nil, []AggSpec{{Func: AggCountDistinct, Arg: "MY._condor_privSecret"}})
+			return err
+		},
+		"group": func() error {
+			_, err := c.ArchiveAggregate(ctx, "history", "true", []string{"MY._condor_privSecret"}, []AggSpec{{Func: AggCount, Arg: "*"}})
+			return err
+		},
+		"table arg": func() error {
+			_, err := c.AggregateTable(ctx, "jobs", "true", nil, []AggSpec{{Func: AggMax, Arg: "TARGET._condor_privSecret"}})
+			return err
+		},
+	} {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "private") {
+			t.Errorf("%s: err %v, want a refusal naming the private attribute", name, err)
+		}
+	}
+}

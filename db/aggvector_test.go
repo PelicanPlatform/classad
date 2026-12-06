@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -309,8 +310,14 @@ func compareVecAgg(t *testing.T, what string, got []AggRow, want map[string][]cl
 	}
 }
 
+// vecSameValue is type-exact: an integer is never equal to a real, so a rung that answers 3.0
+// where the reference answers 3 is a difference. Reals compare to the last few bits, since the
+// two add a group's values in different orders.
 func vecSameValue(a, b classad.Value) bool {
-	if (a.IsInteger() || a.IsReal()) && (b.IsInteger() || b.IsReal()) {
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.IsReal() {
 		x, _ := a.NumberValue()
 		y, _ := b.NumberValue()
 		return x == y || math.Abs(x-y) <= 1e-9*math.Max(math.Abs(x), math.Abs(y))
@@ -474,4 +481,96 @@ func bruteAggregate(t *testing.T, ads []*classad.ClassAd, constraint string, gro
 		res[k] = vals
 	}
 	return res
+}
+
+// TestGroupedFromVectorsNamesAreNames: Arg and GroupCol.Attr are attribute NAMES on every rung. The
+// vectorized rung must not read `Stats.A` or `Cpus*2` as an expression; it declines such a name to
+// the scan, which reads it as a name.
+func TestGroupedFromVectorsNamesAreNames(t *testing.T) {
+	f := newVecAggFixture(t, 3000, 0)
+	for _, c := range []struct {
+		groups []GroupCol
+		aggs   []AggSpec
+	}{
+		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggCountDistinct, Arg: "Stats.A"}}},
+		{[]GroupCol{{Attr: "Stats.A"}}, []AggSpec{{Func: AggCount, Arg: "*"}}},
+		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggCountDistinct, Arg: "Cpus*2"}}},
+		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggCountDistinct, Arg: "MY.Owner"}}},
+		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggSum, Arg: "true"}}},
+		// A scoped reference inside an EXPRESSION: the scan does not project it (it is not among
+		// the attributes the expression reports reading), so the vectorized rung must not load it.
+		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggSum, Expr: "MY.Cpus + 1"}}},
+		{[]GroupCol{{Expr: "MY.Owner"}}, []AggSpec{{Func: AggCount, Arg: "*"}}},
+	} {
+		ladder := f.arch.aggLadder(nil, false)
+		scan, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "true", GroupCols: c.groups, Aggs: c.aggs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := f.arch.AggregateColsStats("true", c.groups, c.aggs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(aggRowsByGroup(got)) != fmt.Sprint(aggRowsByGroup(scan)) {
+			t.Errorf("%+v %+v: dispatcher %v, scan %v", c.groups, c.aggs, aggRowsByGroup(got), aggRowsByGroup(scan))
+		}
+	}
+}
+
+func aggRowsByGroup(rows []AggRow) map[string]string {
+	out := map[string]string{}
+	for _, r := range rows {
+		out[strings.Join(r.Group, "|")] = strings.Join(r.Values, ",")
+	}
+	return out
+}
+
+// TestGroupedFromVectorsRefusesList: a list-valued aggregate over a table is refused, as the scan
+// refuses it, never answered with an empty list.
+func TestGroupedFromVectorsRefusesList(t *testing.T) {
+	f := newVecAggFixture(t, 600, 0)
+	aggs := []AggSpec{{Func: AggList, Arg: "Owner"}}
+	if _, err := f.arch.AggregateColsStats("true", []GroupCol{{Attr: "Status"}}, aggs, nil); !errors.Is(err, ErrListAggregateNeedsBound) {
+		t.Errorf("archive: err %v, want ErrListAggregateNeedsBound", err)
+	}
+	if _, err := f.mut.AggregateColsStats("true", []GroupCol{{Attr: "Status"}}, aggs, nil, nil); !errors.Is(err, ErrListAggregateNeedsBound) {
+		t.Errorf("mutable: err %v, want ErrListAggregateNeedsBound", err)
+	}
+}
+
+// TestGroupedFromVectorsDeclinesToScan: where the vectorized rung cannot serve -- here, an archive
+// with no columnar state -- the ladder still reaches the scan, which answers.
+func TestGroupedFromVectorsDeclinesToScan(t *testing.T) {
+	registerVecAggScript(t)
+	cat, err := OpenCatalogConfig(CatalogConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	a, err := cat.CreateArchiveTable("history", ArchiveConfig{SegmentSize: 1 << 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ads []*classad.ClassAd
+	for i := 0; i < 500; i++ {
+		ad, perr := classad.ParseOld(vecAggAd(i))
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if err := a.Append(ad); err != nil {
+			t.Fatal(err)
+		}
+		ads = append(ads, ad)
+	}
+	groups := []GroupCol{{Expr: `Owner ?: "UNKNOWN"`}}
+	aggs := []AggSpec{{Func: AggSum, Expr: "w1units(Wall, Cpus)"}}
+	var st collections.ScanStats
+	got, err := a.AggregateColsStats("true", groups, aggs, &st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Tier != collections.TierScan || st.RecordsVisited == 0 {
+		t.Errorf("tier %v visited %d, want the scan", st.Tier, st.RecordsVisited)
+	}
+	compareVecAgg(t, "scan", got, bruteAggregate(t, ads, "true", groups, aggs))
 }

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"math"
+	"regexp"
 	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -134,7 +135,11 @@ func (c *Collection) EvalExprRows(q *vm.Query, exprs []string, redact bool, stat
 			}
 			col.cols = append(col.cols, j)
 		}
-		if !vq.Native() {
+		// A scoped reference (MY.X, TARGET.X, PARENT.X) is not among the attributes the
+		// expression reports reading, so the reference scan does not project it and evaluates
+		// it as undefined; a vector load would read the column. Such an expression is evaluated
+		// record by record, over the same projection the scan uses.
+		if !vq.Native() || scopedRefRE.MatchString(src) {
 			col.q = nil
 		}
 		er.exprs = append(er.exprs, col)
@@ -159,6 +164,10 @@ func (c *Collection) EvalExprRows(q *vm.Query, exprs []string, redact bool, stat
 	er.run(q, st, yield)
 	return true
 }
+
+// scopedRefRE finds a scope-qualified attribute reference in an expression's text. A false positive
+// (the text inside a string literal) only costs the expression its vectorization.
+var scopedRefRE = regexp.MustCompile(`(?i)\b(my|target|parent)\s*\.`)
 
 // readsPrivate reports whether any of attrs is a private attribute.
 func readsPrivate(attrs []string) bool {
@@ -191,6 +200,7 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 	stopped := false
 
 	emit := func(r []classad.Value) bool {
+		er.stats.matched()
 		if !yield(r) {
 			stopped = true
 		}
@@ -207,8 +217,10 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 				break
 			}
 			if sides.excludes(c, w) {
+				er.stats.segments(1, 1)
 				continue
 			}
+			er.stats.segments(1, 0)
 			sd := sides.at(w)
 			qq, m, fallbackM := sd.q, sd.m, sd.rm
 			seg := w.seg.colblk.Load()
@@ -245,6 +257,7 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 					if w.visible(seg.offAt(gk), s0) {
 						live[k/64] |= 1 << uint(k%64)
 						nLive++
+						er.stats.visit()
 					}
 				}
 				if nLive == 0 {
@@ -279,11 +292,13 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 					case ok:
 						hit = cv.IsTrue(k)
 					case !native:
+						er.stats.reassembled()
 						hit = c.evalOneRecord(w, seg.offAt(base+k), fallbackM)
 					default:
 						cs.k, cs.fellBack = k, false
 						v := m.EvalResolved(resolver)
 						if cs.fellBack {
+							er.stats.reassembled()
 							hit = c.evalOneRecord(w, seg.offAt(base+k), fallbackM)
 						} else {
 							hit = isTrueValue(v)
@@ -410,6 +425,8 @@ func (er *exprRows) rowWindow(w segWindow, s0 uint64, m *rowMatch, row []classad
 			break
 		}
 		if !recIsMarker(w.data, o) && w.visible(o, s0) {
+			er.stats.visit()
+			er.stats.reassembled()
 			if ww, matched := m.match(w, o); matched {
 				er.stats.addExprRowRecord()
 				er.projectWire(w, ww)
@@ -428,6 +445,7 @@ func (er *exprRows) rowWindow(w segWindow, s0 uint64, m *rowMatch, row []classad
 // project reads the attributes the expressions read out of the record at off, reassembled under the
 // pass's entitlement. ok=false when the record cannot be read.
 func (er *exprRows) project(w segWindow, off uint32, m *rowMatch) bool {
+	er.stats.reassembled()
 	ww, ok := m.adAt(w, off)
 	if !ok {
 		return false
@@ -549,8 +567,8 @@ func (s *blockVecSource) loadTail(id uint32, dst *vm.Vec) bool {
 			dst.St[k] = vm.VsUndef
 			// Absent from the block is not absent from a columnarized record, whose remnant keeps
 			// what the columns could not take; the remnant-name list settles it where there is one.
-			// The segment's held index says which records those are.
-			if s.schemaOnly && (s.remnants == nil || s.remnants.has(id)) && b.heldAt(k, id) {
+			// The segment's held bitmap for the attribute says which records those are.
+			if s.schemaOnly && (s.remnants == nil || s.remnants.has(id)) && b.heldAttrAt(k, id) {
 				if !s.markExc(k, b.n) {
 					return false
 				}

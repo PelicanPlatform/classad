@@ -109,7 +109,10 @@ type ScanStats struct {
 	// share of the pass that fell back. ExprRecordExceptions counts the records evaluated alone
 	// inside a vectorized block, because the value an expression read was one a vector cannot
 	// hold. ExprRowRecords counts the matching records of windows with no columnar block, each
-	// evaluated record by record. All zero for every other tier.
+	// evaluated record by record. All zero for every other tier. A TierVector pass also fills the
+	// scan counts above: segments scanned and pruned, the visible records it examined, the records
+	// it reassembled (to decide a constraint, evaluate a declined expression, or walk a window
+	// with no columnar block) and the rows it emitted.
 	ExprBlocksVector     int
 	ExprBlocksRecord     int
 	ExprRecordExceptions int
