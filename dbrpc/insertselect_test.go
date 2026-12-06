@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -387,5 +388,136 @@ func TestInsertSelectCancelledWritesNothing(t *testing.T) {
 	cleanup() // the server's Close waits for the request to unwind
 	if n := summary.Len(); n != 0 {
 		t.Fatalf("a cancelled INSERT ... SELECT wrote %d rows", n)
+	}
+}
+
+var archiveReduceHold struct {
+	once          sync.Once
+	mu            sync.Mutex
+	entered, open chan struct{}
+	calls         atomic.Int64
+}
+
+// TestArchiveReduceStopsWhenCancelled: a server-side INSERT ... SELECT over an
+// archive whose connection goes away during the reduce stops reducing at its next row, rather
+// than reading the rest of the archive for an answer it will not write, and writes nothing. The
+// archive aggregate ops reduce through the same ladder and stop the same way. Both ladders: the
+// keyed one a private session reduces with, and the redacted one.
+func TestArchiveReduceStopsWhenCancelled(t *testing.T) {
+	h := &archiveReduceHold
+	h.once.Do(func() {
+		if err := classad.RegisterFunction("dbrpcArchiveReduceHold", 1, 1, func([]classad.Value) classad.Value {
+			// Holds at the tenth record the constraint is evaluated on; every record it is
+			// evaluated on after that is one the reduce read after its request was cancelled.
+			if h.calls.Add(1) == 10 {
+				h.mu.Lock()
+				e, o := h.entered, h.open
+				h.entered = nil
+				h.mu.Unlock()
+				if e != nil {
+					close(e)
+					<-o
+				}
+			}
+			return classad.NewBoolValue(true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	const constraint = "dbrpcArchiveReduceHold(Owner)"
+	groups := []db.GroupCol{{Attr: "Grp"}}
+	aggs := []db.AggSpec{{Func: db.AggCount, Arg: "*"}}
+	ops := []struct {
+		name string
+		run  func(*Client) error
+	}{
+		{"insert-select", func(c *Client) error {
+			_, err := c.InsertSelect(context.Background(), "daily_summaries", "history", constraint,
+				groups, aggs, []string{"Grp", "Jobs"})
+			return err
+		}},
+		{"archive-aggregate", func(c *Client) error {
+			_, err := c.ArchiveAggregateBucketed(context.Background(), "history", constraint, groups, aggs)
+			return err
+		}},
+		{"aggregate-by-name", func(c *Client) error {
+			_, err := c.AggregateBucketedTable(context.Background(), "history", constraint, groups, aggs)
+			return err
+		}},
+	}
+	type session struct {
+		name string
+		opts ServeOptions
+	}
+	for _, op := range ops {
+		for _, sess := range []session{
+			{"private", ServeOptions{IncludePrivate: true}},
+			{"redacted", ServeOptions{}},
+		} {
+			t.Run(op.name+"/"+sess.name, func(t *testing.T) {
+				entered, open := make(chan struct{}), make(chan struct{})
+				h.mu.Lock()
+				h.entered, h.open = entered, open
+				h.mu.Unlock()
+				h.calls.Store(0)
+
+				cat, err := db.OpenCatalog(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cat.Close()
+				arch, err := cat.CreateArchiveTable("history", db.ArchiveConfig{SegmentSize: 1 << 12})
+				if err != nil {
+					t.Fatal(err)
+				}
+				const records = 4000
+				for i := 0; i < records; i++ {
+					// Every Owner distinct, so no evaluator can answer one record's constraint
+					// from another's.
+					ad, perr := classad.Parse(fmt.Sprintf(`[ Owner = "u%d"; Grp = %d ]`, i, i%7))
+					if perr != nil {
+						t.Fatal(perr)
+					}
+					if appendErr := arch.Append(ad); appendErr != nil {
+						t.Fatal(appendErr)
+					}
+				}
+				summary, err := cat.CreateTable("daily_summaries")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if setErr := summary.SetPrimaryKey([]string{"Grp"}); setErr != nil {
+					t.Fatal(setErr)
+				}
+
+				s := NewServerCatalog(cat)
+				cconn, sconn := netPipe()
+				served := make(chan struct{})
+				go func() {
+					_ = s.ServeConnOpts(sconn, sess.opts)
+					close(served) // the connection's context is cancelled by the time it returns
+				}()
+				c := NewClient(cconn)
+				done := make(chan error, 1)
+				go func() { done <- op.run(c) }()
+				select {
+				case <-entered:
+				case <-time.After(20 * time.Second):
+					t.Fatal("the reduce never started")
+				}
+				c.Close() // the connection goes away mid-reduce
+				<-done
+				<-served
+				close(open)
+				s.inflight.Wait() // the request unwinds on its own, not cut short by the server closing
+				s.Close()
+				if calls := h.calls.Load(); calls > records/2 {
+					t.Errorf("the cancelled reduce evaluated its constraint on %d of %d records", calls, records)
+				}
+				if n := summary.Len(); n != 0 {
+					t.Fatalf("a cancelled INSERT ... SELECT wrote %d rows", n)
+				}
+			})
+		}
 	}
 }

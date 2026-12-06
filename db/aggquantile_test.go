@@ -97,7 +97,7 @@ func TestExactQuantileCapRefuses(t *testing.T) {
 	if _, err := f.arch.AggregateColsStats("true", nil, aggs, nil); !errors.Is(err, ErrQuantileValuesCap) {
 		t.Errorf("archive: err %v, want ErrQuantileValuesCap", err)
 	}
-	ladder := f.arch.aggLadder(nil, false)
+	ladder := f.arch.aggLadder(nil, nil, false)
 	if _, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "true", Aggs: aggs}); !errors.Is(err, ErrQuantileValuesCap) {
 		t.Errorf("scan: err %v, want ErrQuantileValuesCap", err)
 	}
@@ -129,7 +129,7 @@ func TestDistributionAggregatesVectorized(t *testing.T) {
 	if st.Tier != collections.TierVector || st.ExprBlocksVector == 0 {
 		t.Fatalf("not served by the vectorized rung: %+v", st)
 	}
-	ladder := f.arch.aggLadder(nil, false)
+	ladder := f.arch.aggLadder(nil, nil, false)
 	scan, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "Status != 2", GroupCols: groups, Aggs: aggs})
 	if err != nil {
 		t.Fatal(err)

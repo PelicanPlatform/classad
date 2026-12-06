@@ -157,7 +157,7 @@ func TestAggLaddersAreOrderedLists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := names(a.aggLadder(nil, false)),
+	if got, want := names(a.aggLadder(nil, nil, false)),
 		"match-none,index-unconstrained,count-constraint,grouped-columns,index-constrained,columnar-aggregate,grouped-user-columns,columnar-user-aggregate,grouped-vector,projected-scan"; got != want {
 		t.Errorf("archive ladder = %q, want %q", got, want)
 	}
@@ -329,11 +329,11 @@ func TestAggLadderEveryRungMatchesTheReference(t *testing.T) {
 		t.Logf("%s: rungs exercised %v", kind, answered)
 	}
 	check(t, "mutable", d.aggLadder(nil, nil, false), true)
-	check(t, "archive", a.aggLadder(nil, false), true)
+	check(t, "archive", a.aggLadder(nil, nil, false), true)
 	// plain carries no columnar accelerator, so every columnar rung declines on it by design --
 	// which is the point of having it, and why it is not held to reaching one.
-	check(t, "archive-plain", plain.aggLadder(nil, false), false)
-	check(t, "archive-redacted", a.aggLadder(nil, true), true)
+	check(t, "archive-plain", plain.aggLadder(nil, nil, false), false)
+	check(t, "archive-redacted", a.aggLadder(nil, nil, true), true)
 
 	// The tier each archive rung reports: the caller-visible statement about which strategy ran,
 	// which several rungs share (three report TierColumnar, and the two halves of the split index
@@ -354,10 +354,10 @@ func TestAggLadderEveryRungMatchesTheReference(t *testing.T) {
 	}
 	tagged := map[string]bool{}
 	for _, tbl := range []*ArchiveTable{a, plain} {
-		for i := range tbl.aggLadder(nil, false) {
+		for i := range tbl.aggLadder(nil, nil, false) {
 			for _, req := range reqs {
 				var st collections.ScanStats
-				s := tbl.aggLadder(&st, false)[i]
+				s := tbl.aggLadder(&st, nil, false)[i]
 				if _, ok, err := s.Answer(req); err != nil || !ok {
 					continue
 				}

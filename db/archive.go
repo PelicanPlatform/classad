@@ -613,7 +613,16 @@ func (t *ArchiveTable) AggregateCols(constraint string, groupCols []GroupCol, ag
 // an untagged return reports TierUnreported, which reads as "did not say" and cannot be told from
 // a peer too old to report a tier at all.
 func (t *ArchiveTable) AggregateColsStats(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
-	return runAggLadder(t.aggLadder(stats, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
+	return t.AggregateColsStatsStop(constraint, groupCols, aggs, stats, nil)
+}
+
+// AggregateColsStatsStop is AggregateColsStats with a stop callback, as DB.AggregateColsStats
+// takes one. stop (may be nil) is polled per row by the rungs that read records -- the vectorized
+// pass and the projected scan; returning true abandons the reduce with whatever groups have
+// accumulated, so the caller must check its own cancellation before using the rows. The rungs
+// answering from stored counts and statistics do not poll it.
+func (t *ArchiveTable) AggregateColsStatsStop(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats, stop func() bool) ([]AggRow, error) {
+	return runAggLadder(t.aggLadder(stats, stop, false), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // AggregateColsStatsRedacted is AggregateColsStats for a caller NOT entitled to sealed values, as
@@ -621,7 +630,13 @@ func (t *ArchiveTable) AggregateColsStats(constraint string, groupCols []GroupCo
 // key, so a sealed value is undefined to the WHERE clause, the group key, the aggregate and its FILTER
 // alike. A sealed attribute whose older records hold it in the clear reads as undefined in those too.
 func (t *ArchiveTable) AggregateColsStatsRedacted(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats) ([]AggRow, error) {
-	return runAggLadder(t.aggLadder(stats, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
+	return t.AggregateColsStatsRedactedStop(constraint, groupCols, aggs, stats, nil)
+}
+
+// AggregateColsStatsRedactedStop is AggregateColsStatsRedacted with a stop callback; see
+// AggregateColsStatsStop.
+func (t *ArchiveTable) AggregateColsStatsRedactedStop(constraint string, groupCols []GroupCol, aggs []AggSpec, stats *collections.ScanStats, stop func() bool) ([]AggRow, error) {
+	return runAggLadder(t.aggLadder(stats, stop, true), AggRequest{Constraint: constraint, GroupCols: groupCols, Aggs: aggs}, phasesOf(stats))
 }
 
 // keylessWithholds reports whether a redacted aggregate reads, anywhere -- the constraint, a group
@@ -652,7 +667,7 @@ func (t *ArchiveTable) keylessWithholds(req AggRequest) bool {
 // aggLadder is the archive's ordered list of aggregate strategies: each serves the whole request
 // or declines to the next, and the projected scan at the end always answers. Built per call
 // because its rungs close over the caller's stats block, which they tag with the tier that served
-// the request, and because the match-all memo they share is per constraint.
+// the request, and its stop callback, and because the match-all memo they share is per constraint.
 //
 // Order is measured, not incidental, and the index rung appears TWICE on purpose. The index
 // answers an unconstrained count from postings, which nothing beats, so it goes above the columnar
@@ -674,7 +689,7 @@ func (t *ArchiveTable) keylessWithholds(req AggRequest) bool {
 // take the entitlement down to it. The index rung for a constrained count is skipped for a redacted
 // caller: it decides straddling segments by evaluating records with the key. And a redacted request
 // that reads a sealed attribute at all goes straight to the scan (see keylessWithholds).
-func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []AggStrategy {
+func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, stop func() bool, redact bool) []AggStrategy {
 	var matchAll matchAllMemo
 	// Asked per rung rather than memoized: a ladder may be driven with several requests, and the
 	// answer is a parse of the request's expressions, and only on an archive that seals.
@@ -849,7 +864,7 @@ func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []Ag
 			if scanOnly(req) {
 				return nil, false, nil
 			}
-			return GroupedFromVectors(t, req, redact, stats, nil)
+			return GroupedFromVectors(t, req, redact, stats, stop)
 		}},
 		aggRung{"projected-scan", func(req AggRequest) ([]AggRow, bool, error) {
 			// The reference, and the rung that must never decline. Scan wire-native, reading only
@@ -868,8 +883,8 @@ func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []Ag
 			// fast rungs above take every empty-constraint shape they can, and making this one
 			// agree with them would change what the server answers.
 			//
-			// No stop callback, unlike the mutable scan: the archive path takes none, and giving
-			// it one would be a new behaviour rather than a description of this one.
+			// stop abandons the scan with the groups accumulated so far, as on the mutable ladder;
+			// the caller re-checks its cancellation before using them.
 			attrs, groupCol, aggCol := AggProjection(req.GroupCols, req.Aggs)
 			stats.SetTier(collections.TierScan)
 			project := t.QueryProjectStats
@@ -880,7 +895,7 @@ func (t *ArchiveTable) aggLadder(stats *collections.ScanStats, redact bool) []Ag
 			if err != nil {
 				return nil, false, err
 			}
-			rows, err := AggregateValues(seq, attrs, req.GroupCols, req.Aggs, groupCol, aggCol, nil)
+			rows, err := AggregateValues(seq, attrs, req.GroupCols, req.Aggs, groupCol, aggCol, stop)
 			if err != nil {
 				return nil, false, err
 			}
