@@ -773,6 +773,31 @@ ad, _ := classad.Parse(`[
 ]`)
 ```
 
+### Full-Text Functions
+
+These are not in the HTCondor reference language; they back full-text search in a
+`collections` store, whose text indexes answer them (`Options.TextIndexes`).
+
+- `textMatch(subject, query)` - true when the text of `subject` matches `query`. `subject` is a
+  string, or a list whose string elements are searched together (`{Cmd, Args}`). UNDEFINED for
+  an undefined subject or query; ERROR for a non-string query or a subject that is neither a
+  string nor a list.
+- `textMatchAll(query)` - the same over every attribute of the ad whose value is a string
+  literal (expressions are not evaluated), leaving out private attributes.
+
+A word is a run of letters and digits, compared case-insensitively (`run_42.sh` is `run`, `42`,
+`sh`). Every term of the query must match: `word`, `prefix*`, `"a phrase"` (adjacent, within one
+string), and `-term` (must not match). A query with no term that must match is false.
+
+```go
+ad, _ := classad.Parse(`[
+    HoldReason = "Job has gone over memory limit";
+    a = textMatch(HoldReason, "memory -disk");       // true
+    b = textMatch(HoldReason, "\"over memory\"");    // true
+    c = textMatchAll("mem*")                         // true
+]`)
+```
+
 ### Time Functions
 
 - `time()` - Returns current Unix timestamp (seconds since epoch)

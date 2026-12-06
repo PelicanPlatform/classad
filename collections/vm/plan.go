@@ -1,9 +1,8 @@
 package vm
 
 import (
-	"strings"
-
 	"github.com/PelicanPlatform/classad/ast"
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 // ReadPlan describes what a query reads from an ad, so a store can evaluate the
@@ -62,7 +61,7 @@ func walkPlan(expr ast.Expr, seen map[string]bool, rp *ReadPlan) {
 			walkPlan(el, seen, rp)
 		}
 	case *ast.FunctionCall:
-		if strings.EqualFold(v.Name, "eval") {
+		if classad.ReadsWholeAd(v.Name) {
 			rp.PartialSafe = false
 		}
 		for _, a := range v.Args {

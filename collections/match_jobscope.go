@@ -162,7 +162,7 @@ func collectJobReads(e ast.Expr, has func(string) bool, r *jobAttrReads) {
 			}
 		}
 	case *ast.FunctionCall:
-		if strings.EqualFold(n.Name, "eval") {
+		if classad.ReadsWholeAd(n.Name) {
 			r.opaque = true
 		}
 		for _, a := range n.Args {

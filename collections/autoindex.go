@@ -88,6 +88,9 @@ func (d *demandTracker) record(probes []vm.Probe) {
 		d.total.Add(int64(len(probes)))
 	}
 	for _, p := range probes {
+		if p.Attr == "" {
+			continue // a full-text probe names no single attribute (see vm.TextProbe)
+		}
 		v, _ := d.m.LoadOrStore(strings.ToLower(p.Attr), &demandCounts{})
 		c := v.(*demandCounts) //nolint:errcheck // the demand map is keyed by folded name and only ever holds *demandCounts
 		switch p.Op {

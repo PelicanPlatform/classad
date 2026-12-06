@@ -78,6 +78,10 @@ type indexPrimitives interface {
 	// O(log n) to decline it. A zero count with no exceptional records also means the
 	// segment holds nothing the probe can match (indexCanSkip).
 	prefixKeyCount(up usableProbe) (int, bool)
+	// textEstimate estimates the candidates of a full-text probe the segment covers: its most
+	// selective requirement's posting count plus the exceptions. Exactly 0 only when the
+	// segment provably holds no match (textEstimateFrom).
+	textEstimate(up usableProbe) float64
 }
 
 // bulkOrMin is the posting count at which unionPostings switches from a running in-place
@@ -193,6 +197,11 @@ func indexCanSkip(ix indexPrimitives, up usableProbe) bool {
 		// indexSkipsPrefix) is the only thing that can.
 		return false
 	}
+	if up.text != nil {
+		// Some required token has no posting in any answering index, and no record is
+		// exceptional: nothing here holds a match.
+		return ix.coversProbe(up) && ix.textEstimate(up) == 0
+	}
 	s := ix.statsFor(up)
 	if s == nil || s.exc > 0 {
 		return false
@@ -281,6 +290,12 @@ func indexEstCandidates(ix indexPrimitives, up usableProbe) float64 {
 		// too: a composite every one of whose components is component-only is priced against
 		// nothing and taken, which is right, because there is no intersection to beat.
 		return math.MaxFloat64
+	}
+	if up.text != nil {
+		if !ix.coversProbe(up) {
+			return math.MaxFloat64
+		}
+		return ix.textEstimate(up)
 	}
 	if up.op == "prefix" {
 		// Needs the key run as well as the stats, so it cannot be expressed on a bare

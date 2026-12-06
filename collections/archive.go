@@ -142,6 +142,8 @@ type ArchiveOptions struct {
 	// (see Collection). Each tuple's attributes must also be in CategoricalAttrs/ValueAttrs
 	// or in CategoricalComponentAttrs/ValueComponentAttrs.
 	CompositeAttrs [][]string
+	// TextIndexes configures full-text indexes (see Options.TextIndexes).
+	TextIndexes [][]string
 	// CategoricalComponentAttrs / ValueComponentAttrs name attributes indexed only as
 	// composite components, with no index of their own (see Options). A constraint naming
 	// one of them alone scans.
@@ -253,6 +255,7 @@ func archiveCollectionOptions(opts ArchiveOptions) Options {
 		CategoricalAttrs:          opts.CategoricalAttrs,
 		ValueAttrs:                opts.ValueAttrs, // numeric ValueAttrs are auto-added to the zone maps
 		CompositeAttrs:            opts.CompositeAttrs,
+		TextIndexes:               opts.TextIndexes,
 		CategoricalComponentAttrs: opts.CategoricalComponentAttrs,
 		ValueComponentAttrs:       opts.ValueComponentAttrs,
 		ZoneAttrs:                 opts.ZoneAttrs,
@@ -973,6 +976,24 @@ func (a *Archive) AddIndex(categorical, value []string) bool {
 
 // DropIndex removes the named per-segment indexes. Returns false if none matched.
 func (a *Archive) DropIndex(names ...string) bool { return a.c.DropIndex(names...) }
+
+// AddTextIndex adds a full-text index over attrs (see Collection.AddTextIndex) and reindexes.
+func (a *Archive) AddTextIndex(attrs []string) (bool, error) {
+	changed, err := a.c.AddTextIndex(attrs)
+	if changed {
+		a.c.Reindex()
+	}
+	return changed, err
+}
+
+// DropTextIndex removes the full-text index over attrs. Returns false if none matched.
+func (a *Archive) DropTextIndex(attrs []string) bool { return a.c.DropTextIndex(attrs) }
+
+// TextIndexes returns the configured full-text indexes as attribute lists.
+func (a *Archive) TextIndexes() [][]string { return a.c.TextIndexes() }
+
+// TextIndexRefusals returns the configured text indexes the archive could not install.
+func (a *Archive) TextIndexRefusals() []TextIndexRefusal { return a.c.TextIndexRefusals() }
 
 // Reindex rebuilds the per-segment indexes over all segments: those sealed since the last
 // build, and those whose sidecar was built under a superseded index configuration and lie

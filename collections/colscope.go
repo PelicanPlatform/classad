@@ -561,6 +561,12 @@ func (c *Collection) indexCanPrune(q *vm.Query) bool {
 		return false
 	}
 	for _, p := range q.Probes() {
+		if p.Op == vm.TextOp {
+			if _, ok := spec.textUsableFor(p); ok {
+				return true // a text index answers it; the columnar path would read every value
+			}
+			continue
+		}
 		id, ok := c.probeAttrID(spec, p)
 		if !ok {
 			continue

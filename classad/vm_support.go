@@ -257,6 +257,8 @@ func CompareStringsFold(a, b string) int { return compareStringsFold(a, b) }
 //	unparse            needs the argument's raw AST, not its value.
 //	countMatches       evaluate their first argument once per nested ad in the
 //	evalInEachContext  second, so they need the argument EXPRESSION and a scope.
+//	textMatchAll       searches every attribute of the current ad, so it needs
+//	                   the scope itself.
 //
 // NONDETERMINISTIC -- the function returns a different value each call, so the
 // scalar and vector executors could not be differentially tested against each
@@ -277,6 +279,7 @@ var nonStrictFunctions = map[string]bool{
 	"ifthenelse": true, "strcat": true,
 	// scope or AST
 	"eval": true, "unparse": true, "countmatches": true, "evalineachcontext": true,
+	"textmatchall": true,
 	// nondeterministic
 	"random": true, "time": true, "formattime": true,
 }

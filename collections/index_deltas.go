@@ -193,6 +193,13 @@ func (c *Collection) newDeltaScope(sh *shard, s0 uint64, wins []segWindow, usabl
 			// caller re-verifies -- the same answer a delta of an unindexed attribute gets.
 			continue
 		}
+		if up.text != nil {
+			// A text probe names no single attribute, so there is no presence probe to ask,
+			// and its terms can be satisfied by tokens spread across versions -- one word in
+			// the base, another in a delta -- which no single record of the key holds. Its
+			// deltas stay admitted and are re-verified on the materialized ad.
+			continue
+		}
 		single := []usableProbe{up}
 		present := []usableProbe{{attrID: up.attrID, cat: up.cat, op: "present"}}
 		// Deltas that do not carry the probe's attribute and are not candidates on their own:

@@ -40,6 +40,9 @@ type Probe struct {
 	// A consumer that cannot resolve a path must therefore decline on Nested() rather than fall
 	// through to its flat lookup, which costs selectivity and never correctness.
 	Path []string
+
+	// Text is set, and Op is TextOp, for a full-text probe (see TextProbe). Attr is then empty.
+	Text *TextProbe
 }
 
 // Nested reports whether the probe constrains a nested path (`Res.Mem`) rather than a
@@ -136,6 +139,10 @@ func (q *Query) ExactProbes() (probes []Probe, exact bool) {
 // because the reference skips an element whose comparison is ERROR or UNDEFINED rather than
 // propagating it.
 func probeIsExact(c ast.Expr, p Probe) bool {
+	if p.Op == TextOp {
+		// Tokens are necessary conditions; adjacency and negated terms are re-verified.
+		return false
+	}
 	if p.Op == "prefix" {
 		// The literal prefix of an anchored pattern is a necessary condition for the match,
 		// never a sufficient one: `regexp("^ap40.*gpu", x)` probes "ap40" and the rest of the
@@ -383,6 +390,9 @@ func (pc probeCtx) probeFrom(c ast.Expr) (Probe, bool) {
 			return p, true
 		}
 		if p, ok := pc.regexpPrefixProbe(fc); ok {
+			return p, true
+		}
+		if p, ok := pc.textProbe(fc); ok {
 			return p, true
 		}
 		return pc.undefinedFuncProbe(fc, false)

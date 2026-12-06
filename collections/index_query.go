@@ -206,6 +206,10 @@ type usableProbe struct {
 	// and planIndex drops a component-only probe no configured composite can consume, so the
 	// flag never travels further than the composite that justifies it.
 	compOnly bool
+
+	// text is set (and op is vm.TextOp, attrID meaningless) for a full-text probe, which is
+	// answered from text indexes rather than an attribute's postings (see textindex.go).
+	text *textUsable
 }
 
 // twoSided reports whether up carries both bounds of a numeric band.
@@ -805,12 +809,13 @@ func (c *Collection) explainProbes(probes []vm.Probe, usable []usableProbe, tota
 	var out []ProbeExplain
 	var indexedAttrs []string
 	for _, p := range probes {
-		pe := ProbeExplain{Attr: p.Attr, Op: p.Op}
+		label := textProbeLabel(p)
+		pe := ProbeExplain{Attr: label, Op: p.Op}
 		var up usableProbe
 		var isUsable bool
 		pe.Indexed, pe.Kind, up, isUsable = c.probeIndexKind(p)
-		if isUsable && !slices.ContainsFunc(indexedAttrs, func(a string) bool { return strings.EqualFold(a, p.Attr) }) {
-			indexedAttrs = append(indexedAttrs, p.Attr)
+		if isUsable && !slices.ContainsFunc(indexedAttrs, func(a string) bool { return strings.EqualFold(a, label) }) {
+			indexedAttrs = append(indexedAttrs, label)
 		}
 		up = applyMerge(merges, up, &pe)
 		if isUsable {
@@ -1094,6 +1099,10 @@ func (c *Collection) probeIndexKind(p vm.Probe) (indexed bool, kind string, up u
 	if !spec.any() {
 		return false, "", usableProbe{}, false
 	}
+	if p.Op == vm.TextOp {
+		up, usable = spec.textUsableFor(p)
+		return usable, "text", up, usable
+	}
 	id, ok := c.probeAttrID(spec, p)
 	if !ok {
 		return false, "", usableProbe{}, false
@@ -1272,6 +1281,12 @@ func (c *Collection) planIndex(probes []vm.Probe) []usableProbe {
 	}
 	var out []usableProbe
 	for _, p := range probes {
+		if p.Op == vm.TextOp {
+			if up, ok := spec.textUsableFor(p); ok {
+				out = append(out, up)
+			}
+			continue
+		}
 		id, ok := c.probeAttrID(spec, p)
 		if !ok {
 			continue
@@ -1599,6 +1614,9 @@ func (si *segIndex) coversProbe(up usableProbe) bool {
 	if up.compOnly {
 		return false
 	}
+	if up.text != nil {
+		return si.textCovers(up.text)
+	}
 	if up.cat {
 		return si.cat[up.attrID] != nil
 	}
@@ -1622,7 +1640,7 @@ func (si *segIndex) candidateOffsets(usable []usableProbe) *roaring.Bitmap {
 // does not index it (covers() has already been checked in the query path, so this
 // is non-nil there; the guard keeps the estimators safe in isolation).
 func (si *segIndex) statsFor(up usableProbe) *segStats {
-	if up.compOnly {
+	if up.compOnly || up.text != nil {
 		return nil // no standalone postings, so no summary of them
 	}
 	if up.cat {
@@ -1759,6 +1777,9 @@ func (si *segIndex) coveredUpto() uint32                   { return si.upto }
 func (si *segIndex) probeOffsets(up usableProbe) *roaring.Bitmap {
 	if up.compOnly {
 		return si.allOffsets()
+	}
+	if up.text != nil {
+		return si.textOffsets(up.text)
 	}
 	if up.cat {
 		cp := si.cat[up.attrID]

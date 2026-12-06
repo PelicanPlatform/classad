@@ -365,6 +365,11 @@ func rewriteForSlot(e ast.Expr, js *jobScope, assumed map[string]bool, inCtrl bo
 			Right: rewriteForSlot(n.Right, js, assumed, true),
 		}
 	case *ast.FunctionCall:
+		if strings.EqualFold(n.Name, "textMatchAll") {
+			// Searches whichever ad it is evaluated in: the job's here, the slot's after the
+			// rewrite, where a slot's text index would answer it. Opaque.
+			return &ast.AttributeReference{Name: opaqueSlotRef, Scope: ast.TargetScope}
+		}
 		// Keep the function (arguments baked) rather than collapsing it to undefined:
 		// it yields no index probe on its own, but finite-domain materialization can
 		// turn a pure function of one low-cardinality indexed attribute into a
@@ -508,7 +513,7 @@ func dedupConjuncts(e ast.Expr) []ast.Expr {
 // impureFuncs are functions whose value is not a pure function of their arguments
 // (nondeterministic or context-dependent), so finite-domain materialization -- which
 // evaluates an expression over an attribute's known values -- must not touch them.
-var impureFuncs = map[string]bool{"random": true, "time": true, "eval": true, "unparse": true}
+var impureFuncs = map[string]bool{"random": true, "time": true, "eval": true, "unparse": true, "textmatchall": true}
 
 // maxMaterializeCard bounds how many distinct values an attribute may have to be worth
 // materializing a predicate over (evaluate the predicate once per value).

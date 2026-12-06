@@ -53,6 +53,9 @@ type persistedIndexConfig struct {
 	// say nothing. If a configured tier is added later it comes back from Config on the next
 	// open, as HotAttrs does, and this field still means what it says.
 	AutoComposites [][]string `json:"autoComposites,omitempty"`
+	// Text lists the full-text indexes, each as its attribute list. Like Categorical/Value it
+	// is the whole live set, so a runtime add or drop survives a restart.
+	Text [][]string `json:"text,omitempty"`
 	// Encrypted lists the explicitly encrypted attributes (the human-toggled set, not
 	// the always-on private attributes). Restoring it keeps a runtime encryption-policy
 	// change consistent across restarts -- and, in HA, lets a follower converge on the
@@ -217,6 +220,7 @@ func (db *DB) deriveIndexConfig(humanHot, primaryKey []string) persistedIndexCon
 	cfg := persistedIndexConfig{
 		Categorical: cat, Value: val, Auto: db.c.AutoIndexNames(),
 		AutoComposites: db.c.AutoCompositeNames(),
+		Text:           db.c.TextIndexes(),
 		Hot:            humanHot, AutoHot: autoHotNames(humanHot, db.c.HotAttrNames()),
 		Encrypted: db.c.EncryptedAttrNames(), SchemaRequire: db.c.SchemaRequireRuntimeAttrs(),
 		PrimaryKey: primaryKey,
@@ -313,6 +317,9 @@ func (db *DB) loadIndexConfig() {
 	if len(cfg.AutoComposites) > 0 && db.c.AddAutoComposites(cfg.AutoComposites) {
 		changed = true
 	}
+	if db.reconcileTextIndexes(cfg.Text) {
+		changed = true
+	}
 	if changed {
 		db.c.Reindex() // build the reconciled indexes over the already-loaded ads
 	}
@@ -354,4 +361,20 @@ func autoHotNames(human, live []string) []string {
 	}
 	sort.Strings(auto)
 	return auto
+}
+
+// reconcileTextIndexes adds the persisted text indexes the store does not already have. It only
+// adds: the indexes Config.TextIndexes configures come back on every open, as Config.HotAttrs
+// does, so a file written before text indexes existed -- which lists none -- cannot drop them, and
+// a runtime drop of a runtime-added index stays dropped because the next save no longer lists it.
+func (db *DB) reconcileTextIndexes(want [][]string) bool {
+	changed := false
+	for _, l := range want {
+		// A list that no longer resolves (an attribute since sealed at rest, say) is skipped
+		// rather than failing the open; the next save drops it.
+		if ok, err := db.c.AddTextIndex(l); err == nil && ok {
+			changed = true
+		}
+	}
+	return changed
 }

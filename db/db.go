@@ -138,6 +138,9 @@ type Config struct {
 	// (`omitempty` for the same reason the archive's is: an unconfigured field must not
 	// change the bytes an existing deployment's config file is rewritten with.)
 	CompositeAttrs [][]string `json:",omitempty"`
+	// TextIndexes configures full-text indexes, each an attribute list ({"*"} for every
+	// non-private string attribute); see collections.Options.TextIndexes.
+	TextIndexes [][]string `json:",omitempty"`
 	// CategoricalComponentAttrs / ValueComponentAttrs name attributes that exist ONLY as
 	// composite components: they carry no index of their own, so no constraint on one
 	// alone is index-answered, and which list a name appears in fixes how the composite
@@ -293,6 +296,7 @@ func OpenConfig(cfg Config) (*DB, error) {
 		CategoricalAttrs:          sealing.categorical,
 		ValueAttrs:                sealing.value,
 		CompositeAttrs:            cfg.CompositeAttrs,
+		TextIndexes:               cfg.TextIndexes,
 		CategoricalComponentAttrs: cfg.CategoricalComponentAttrs,
 		ValueComponentAttrs:       cfg.ValueComponentAttrs,
 		MatchClosureRoots:         cfg.MatchClosureRoots,
@@ -1104,6 +1108,29 @@ func (db *DB) DropIndex(names ...string) bool {
 
 // Reindex rebuilds all configured indexes from the live ads.
 func (db *DB) Reindex() { db.c.Reindex() }
+
+// AddTextIndex adds a full-text index over attrs ({"*"} for every non-private string
+// attribute) and reports whether the configuration changed. A change is persisted; the caller
+// reindexes.
+func (db *DB) AddTextIndex(attrs []string) (bool, error) {
+	changed, err := db.c.AddTextIndex(attrs)
+	if changed {
+		db.saveIndexConfig()
+	}
+	return changed, err
+}
+
+// DropTextIndex removes the full-text index over attrs. A change is persisted.
+func (db *DB) DropTextIndex(attrs []string) bool {
+	changed := db.c.DropTextIndex(attrs)
+	if changed {
+		db.saveIndexConfig()
+	}
+	return changed
+}
+
+// TextIndexes returns the configured full-text indexes as attribute lists.
+func (db *DB) TextIndexes() [][]string { return db.c.TextIndexes() }
 
 // AddHotAttrs pins the named attributes into the hot set and returns the
 // resulting hot attributes. The hot set is persisted.

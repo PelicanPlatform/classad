@@ -34,6 +34,8 @@ type mmapSegIndex struct {
 	// the components' own postings -- correct, just the cost the composite was built to
 	// avoid.
 	comps []mmapComposite
+	// texts are the full-text indexes this sidecar carries (v13), in key order.
+	texts []mmapText
 	// nrec is recordCount plus one, once read; zero until then (see recordCount).
 	nrec atomic.Uint64
 }
@@ -64,7 +66,7 @@ func (si *mmapSegIndex) stalePostings() bool {
 // statsFor returns the parsed per-segment summary for a probe's attribute (nil if the
 // attribute is not indexed in this segment).
 func (si *mmapSegIndex) statsFor(up usableProbe) *segStats {
-	if up.compOnly {
+	if up.compOnly || up.text != nil {
 		return nil // no standalone postings, so no summary of them
 	}
 	if up.cat {
@@ -134,6 +136,13 @@ func parseMmapSidecar(data []byte) (*mmapSegIndex, error) {
 			cs.key = compositeKey(cs.ids)
 			si.comps = append(si.comps, mmapComposite{spec: cs, off: m.u32()})
 		}
+	}
+	if v >= 13 {
+		texts, err := parseTextDirectory(m)
+		if err != nil {
+			return nil, fmt.Errorf("archive: corrupt sidecar text directory: %w", err)
+		}
+		si.texts = texts
 	}
 	if m.err != nil {
 		return nil, fmt.Errorf("archive: corrupt sidecar directory: %w", m.err)
@@ -235,6 +244,9 @@ func (si *mmapSegIndex) coversProbe(up usableProbe) bool {
 	if up.compOnly {
 		return false
 	}
+	if up.text != nil {
+		return si.textCovers(up.text)
+	}
 	if up.cat {
 		_, ok := si.catDir[up.attrID]
 		return ok
@@ -274,6 +286,9 @@ func (si *mmapSegIndex) candidateOffsets(usable []usableProbe) *roaring.Bitmap {
 func (si *mmapSegIndex) probeOffsets(up usableProbe) *roaring.Bitmap {
 	if up.compOnly {
 		return si.allOffsets()
+	}
+	if up.text != nil {
+		return si.textOffsets(up.text)
 	}
 	if up.cat {
 		attrOff, ok := si.catDir[up.attrID]

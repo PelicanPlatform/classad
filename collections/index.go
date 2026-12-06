@@ -111,6 +111,9 @@ type indexSpec struct {
 	// whose id already means an attribute is refused, and at query time a probe whose shape
 	// disagrees with the spec declines to a scan. A collision costs selectivity, never rows.
 	paths map[uint32]attrPath
+
+	// texts are the configured full-text indexes, ordered by key (see textindex.go).
+	texts []textSpec
 }
 
 // attrPath is a nested attribute path an index is keyed on: `Res.Mem` is {"Res","Mem"}.
@@ -511,7 +514,7 @@ func (s *indexSpec) recordMember(node []byte, p attrPath, i int, dict *segDictHa
 // every component declared component-only there is no catIDs/valIDs entry anywhere, and
 // without this the planner would decline the query before the composite was ever offered it.
 func (s *indexSpec) any() bool {
-	return s != nil && (len(s.catIDs) > 0 || len(s.valIDs) > 0 || len(s.comps) > 0)
+	return s != nil && (len(s.catIDs) > 0 || len(s.valIDs) > 0 || len(s.comps) > 0 || len(s.texts) > 0)
 }
 
 // newIndexSpec resolves configured attribute names to interned ids (gen 0). A name holding a
@@ -635,6 +638,18 @@ func (s *indexSpec) signature() uint64 {
 			mix(uint64(id))
 		}
 	}
+	if len(s.texts) > 0 {
+		// The text indexes by key, under their own separator, and only when there are any, so
+		// a configuration without one signs exactly as it did before text indexes existed.
+		mix(^uint64(3))
+		for _, ts := range s.texts {
+			for i := 0; i < len(ts.key); i++ {
+				h ^= uint64(ts.key[i])
+				h *= prime64
+			}
+			mix(^uint64(0))
+		}
+	}
 	return h
 }
 
@@ -660,6 +675,7 @@ func (s *indexSpec) clone() *indexSpec {
 		}
 	}
 	n.comps = append([]compositeSpec(nil), s.comps...)
+	n.texts = append([]textSpec(nil), s.texts...)
 	if s.compOnly != nil {
 		n.compOnly = make(map[uint32]bool, len(s.compOnly))
 		for id, cat := range s.compOnly {
@@ -729,6 +745,14 @@ func newInlineIndexSpec(catNames, valNames []string) *indexSpec {
 func (s *indexSpec) equalIDs(o *indexSpec) bool {
 	if len(s.cat) != len(o.cat) || len(s.val) != len(o.val) || len(s.comps) != len(o.comps) {
 		return false
+	}
+	if len(s.texts) != len(o.texts) {
+		return false
+	}
+	for i := range s.texts {
+		if s.texts[i].key != o.texts[i].key {
+			return false
+		}
 	}
 	if len(s.compOnly) != len(o.compOnly) {
 		return false
@@ -809,6 +833,7 @@ type segIndex struct {
 	cat     map[uint32]*catPostings // interned attr id -> postings
 	val     map[uint32]*valPostings
 	comp    map[string]*compPostings // composite tuple identity -> postings (see composite.go)
+	text    map[string]*textPostings // text index key -> postings (see textindex.go)
 }
 
 // buildSegIndex scans a segment's records in [0, upto) and returns its index for
@@ -842,6 +867,9 @@ func (si *segIndex) finish() {
 	for _, cp := range si.comp {
 		cp.finishStats()
 	}
+	for _, tp := range si.text {
+		tp.finish()
+	}
 }
 
 // indexSegRange posts seg's records in [from, upto) into a new, UNFINISHED segIndex whose upto is
@@ -857,6 +885,10 @@ func indexSegRange(c *Collection, seg *segment, from, upto int, spec *indexSpec)
 		cat:     make(map[uint32]*catPostings, len(spec.catIDs)),
 		val:     make(map[uint32]*valPostings, len(spec.valIDs)),
 		comp:    make(map[string]*compPostings, len(spec.comps)),
+		text:    make(map[string]*textPostings, len(spec.texts)),
+	}
+	for _, ts := range spec.texts {
+		si.text[ts.key] = newTextPostings(ts)
 	}
 	for _, id := range spec.catIDs {
 		si.cat[id] = &catPostings{
@@ -905,6 +937,9 @@ func indexSegRange(c *Collection, seg *segment, from, upto int, spec *indexSpec)
 		if w, err := c.recordWireIn(seg, data, o, buf); err == nil {
 			buf = w
 			si.indexRecord(o, wire.Ad(w), spec, dict)
+			for _, ts := range spec.texts {
+				si.indexTextRecord(o, wire.Ad(w), spec, dict, c, ts)
+			}
 		} else {
 			noteReadSkip(err) // left out of the postings: a query served by them will not find it
 		}

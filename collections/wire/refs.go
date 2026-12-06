@@ -385,7 +385,8 @@ func refsExact(c *cursor, depth int, r *NodeRefs, isEval func(uint32) bool) bool
 			n := int(c.uvarint())
 			start := c.pos
 			c.skip(n)
-			if c.ok && foldEqualBytes(c.b[start:start+n], "eval") {
+			// eval and textMatchAll read attributes they do not name.
+			if c.ok && (foldEqualBytes(c.b[start:start+n], "eval") || foldEqualBytes(c.b[start:start+n], "textmatchall")) {
 				return false
 			}
 		}

@@ -62,7 +62,7 @@ func (si *mmapSegIndex) coversSpec(spec *indexSpec) bool {
 			return false
 		}
 	}
-	return si.coversComposites(spec)
+	return si.coversComposites(spec) && si.coversTexts(spec)
 }
 
 // coversComposites reports whether the sidecar carries a composite for every tuple spec
