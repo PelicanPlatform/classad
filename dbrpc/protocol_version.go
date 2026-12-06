@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 16
+const ProtocolVersion = 17
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -272,6 +272,18 @@ const (
 	// an older server refuses the flag on opQueryRawWireOpts and IGNORES the trailing byte the
 	// other wire-row ops carry it in, answering inline rows the client would misread.
 	FeatWireNames Feature = "wirenames"
+
+	// FeatArchiveAppendWire is opArchiveAppendWire: an archive append carrying the ad as a
+	// self-contained wire record rather than old-ClassAd text, so a value that text cannot hold --
+	// a string holding a newline -- is appended as it is. Postdates advertisement, so silence is a
+	// no.
+	FeatArchiveAppendWire Feature = "archiveappendwire"
+
+	// FeatWireWrites is opNewAdWire and opNewAdBatchWire, the transaction's NewClassAd writes in
+	// the same form. Not advertised by a server whose propose hook can replicate only old-ClassAd
+	// text (SetProposeHook rather than SetProposeHookWire). Postdates advertisement, so silence is
+	// a no.
+	FeatWireWrites Feature = "wirewrites"
 )
 
 // featuresPredatingAdvertisement are the features that existed before a server advertised
@@ -322,6 +334,8 @@ var serverFeatures = []Feature{
 	FeatGroupExpr,
 	FeatAggExpr,
 	FeatQuantiles,
+	FeatArchiveAppendWire,
+	FeatWireWrites,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar
@@ -357,6 +371,11 @@ func (s *Server) SessionAttrs() map[string]string {
 			if _, ok := s.cat.(joinWireCatalog); !ok {
 				continue
 			}
+		}
+		// A wire-form NewClassAd through a propose hook that replicates only text would be
+		// acknowledged and then replicated as a different value.
+		if f == FeatWireWrites && !s.acceptsWireNewAds() {
+			continue
 		}
 		// A chain needs the same catalog AND a join that accepts more than two tables.
 		// The second is not implied by the first: a catalog from an older build has the

@@ -76,6 +76,10 @@ type Server struct {
 	// the accumulated ops are handed to propose, which is the store's sole writer. Set by
 	// the consistent-HA daemon on the leader; nil for a standalone store. See propose.go.
 	propose ProposeFunc
+	// proposeWire says propose applies WriteOp.Wire (SetProposeHookWire). A hook that does not
+	// can only replicate a NewClassAd as its old-ClassAd text, so wire-form NewClassAd writes are
+	// refused while it is set (see wirewrite.go).
+	proposeWire bool
 
 	// qstats aggregates served queries by shape (EnableQueryStats); nil when the server
 	// is not aggregating. Held in an atomic pointer because it is read on every query
@@ -391,7 +395,8 @@ type QueryLog struct {
 // read-only connection).
 func (o op) isMutating() bool {
 	switch o {
-	case opNewAd, opNewAdBatch, opDestroyAd, opSetAttr, opDeleteAttr, opAdmin, opCreateTable, opDropTable,
+	case opNewAd, opNewAdBatch, opNewAdWire, opNewAdBatchWire, opArchiveAppendWire,
+		opDestroyAd, opSetAttr, opDeleteAttr, opAdmin, opCreateTable, opDropTable,
 		opCreateTableMem, opTableToMemory, opCreateView, opDropView,
 		opCreateExporter, opDropExporter, opPutExporterState,
 		opArchiveCreate, opArchiveAppend, opArchiveRotate, opDeleteWhere, opCommitIdem,
@@ -2175,6 +2180,15 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respErr(reqID, refusalMsg(err))
 		}
 		return resp(reqID, stOK)
+
+	case opArchiveAppendWire:
+		return s.archiveAppendWire(reqID, r)
+
+	case opNewAdWire:
+		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
+
+	case opNewAdBatchWire:
+		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
 		names := s.cat.ArchiveTables()

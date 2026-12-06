@@ -697,6 +697,17 @@ const (
 	opArchiveAggregateExpr op = 93
 	// [target][source][constraint][nGroup]{[attr][width u64][expr]}[nAgg]{...as opAggregateExpr...}[nNames]{[name]}
 	opInsertSelectExpr op = 94
+
+	// The wire-form writes (FeatWireWrites): the ad in each is a self-contained wire record
+	// (wire.EncodeInline) rather than old-ClassAd text, which cannot hold every value -- a string
+	// holding a newline, for one. Each is its text counterpart's frame with the text replaced.
+	//
+	// [name][wireAd] -> status; mutating
+	opArchiveAppendWire op = 95
+	// [txnID][key][wireAd] -> status; mutating
+	opNewAdWire op = 96
+	// [txnID][n i32]{[key][wireAd]} -> [nReject i32]{[index i32][errMsg]}; mutating
+	opNewAdBatchWire op = 97
 )
 
 // joinLayout names a join request body: which spelling it uses, and whether it carries
@@ -969,6 +980,12 @@ func (o op) String() string {
 		return "ArchiveAggregateStats"
 	case opArchiveAppend:
 		return "ArchiveAppend"
+	case opArchiveAppendWire:
+		return "ArchiveAppendWire"
+	case opNewAdWire:
+		return "NewClassAdWire"
+	case opNewAdBatchWire:
+		return "NewClassAdBatchWire"
 	case opArchiveCreate:
 		return "ArchiveCreate"
 	case opArchiveList:

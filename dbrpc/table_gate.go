@@ -33,7 +33,7 @@ func (sc *serverConn) tableWritable(table string) bool {
 func (sc *serverConn) tableWriteTarget(o op, body *reader) (table, what string, ok bool) {
 	r := *body
 	switch o {
-	case opNewAd, opNewAdBatch, opDestroyAd, opSetAttr, opDeleteAttr, opCommitIdem:
+	case opNewAd, opNewAdBatch, opNewAdWire, opNewAdBatchWire, opDestroyAd, opSetAttr, opDeleteAttr, opCommitIdem:
 		// A transaction is bound to one table at opBegin, so its table is the target of
 		// every write through it -- there is no way to address a second table from one
 		// transaction. Begin itself is not gated: a transaction is also how a peer gets a
@@ -59,7 +59,7 @@ func (sc *serverConn) tableWriteTarget(o op, body *reader) (table, what string, 
 		// the second is deliberately not consulted here.
 		table = r.str()
 		return table, o.String(), r.err == nil
-	case opDeleteWhere, opArchiveAppend, opArchiveRotate,
+	case opDeleteWhere, opArchiveAppend, opArchiveAppendWire, opArchiveRotate,
 		opCreateTable, opCreateTableMem, opDropTable, opArchiveCreate,
 		opCreateView, opDropView:
 		// Creating is gated as well as dropping: a peer that creates the owned name first
