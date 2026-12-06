@@ -464,6 +464,12 @@ func readAggSpecs(r *reader, reqID uint64, write func([]byte), form aggSpecForm)
 			write(respBad(reqID))
 			return nil, false
 		}
+		// A distribution aggregate rides only the expression frames, which carry PERCENTILE's
+		// fraction; on an older frame it would be answered as PERCENTILE(x, 0), the minimum.
+		if form < aggSpecExpr && aggs[i].Func >= db.AggMedian && aggs[i].Func <= db.AggStddev {
+			write(respErr(reqID, fmt.Sprintf("aggregate function %d rides only the expression opcodes", aggs[i].Func)))
+			return nil, false
+		}
 		if form >= aggSpecExpr {
 			aggs[i].Expr = r.str()
 			// The older frames answer an unknown function "undefined"; this one refuses it, so a
