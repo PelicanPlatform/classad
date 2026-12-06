@@ -219,8 +219,8 @@ type AggSpec struct {
 	//
 	// Only the strategies that evaluate expressions serve it -- the vectorized columnar pass and
 	// the reference scan; runAggLadder routes such a request past every rung that reads Arg by
-	// attribute. The paths that take an AggSpec without scanning a table (join aggregates,
-	// top-k rows) refuse it rather than read Arg.
+	// attribute. A join aggregate, whose Arg is already an expression, refuses it rather than
+	// read Arg. Arg itself is always an attribute NAME, never parsed as an expression.
 	Expr string
 
 	// Param is the constant second argument of a function that takes one (AggFunc.TakesParam):

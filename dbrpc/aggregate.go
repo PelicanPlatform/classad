@@ -467,8 +467,9 @@ func readAggSpecs(r *reader, reqID uint64, write func([]byte), form aggSpecForm)
 		if form >= aggSpecExpr {
 			aggs[i].Expr = r.str()
 			// The older frames answer an unknown function "undefined"; this one refuses it, so a
-			// function added later on this opcode cannot be silently misread by this server.
-			if aggs[i].Func > db.AggStddev {
+			// function added later on this opcode cannot be silently misread by this server. A
+			// list-valued aggregate needs a bound this frame has no field for.
+			if aggs[i].Func > db.AggStddev || aggs[i].Func == db.AggList {
 				write(respErr(reqID, fmt.Sprintf("unknown aggregate function %d", aggs[i].Func)))
 				return nil, false
 			}
@@ -680,7 +681,7 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 			return
 		}
 		for _, a := range aggs {
-			if a.Arg != "*" && a.Expr == "" && classad.IsPrivateAttribute(a.Arg) {
+			if a.Arg != "*" && a.Expr == "" && privateName(a.Arg) {
 				write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
 				return
 			}
@@ -778,6 +779,17 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 	ph.Record(collections.PhaseEncode, m)
 }
 
+// privateName reports whether an attribute NAME is private, or -- for a name a reader might send
+// spelled as a scoped reference, `MY.ClaimId` -- reads one when parsed as an expression. A name is
+// read as a name everywhere, so the second test only makes the check stricter.
+func privateName(name string) bool {
+	if classad.IsPrivateAttribute(name) {
+		return true
+	}
+	ref, _ := db.PrivateConstraintRef(name)
+	return ref != ""
+}
+
 // refusePrivateAggExprs refuses, for an unprivileged reader, an aggregate argument expression
 // reading a private attribute, with the authorization walker a filter is checked with.
 func refusePrivateAggExprs(reqID uint64, aggs []AggSpec, write func([]byte)) bool {
@@ -811,7 +823,7 @@ func refusePrivateGroups(reqID uint64, groupCols []GroupCol, write func([]byte))
 			}
 			continue
 		}
-		if classad.IsPrivateAttribute(g.Attr) {
+		if privateName(g.Attr) {
 			write(respErr(reqID, "cannot group by private attribute "+g.Attr))
 			return true
 		}

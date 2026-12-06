@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
@@ -172,7 +171,7 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 			return
 		}
 		for _, a := range aggs {
-			if a.Arg != "*" && a.Expr == "" && classad.IsPrivateAttribute(a.Arg) {
+			if a.Arg != "*" && a.Expr == "" && privateName(a.Arg) {
 				write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
 				return
 			}
