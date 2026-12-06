@@ -1057,6 +1057,10 @@ func adString(ad *classad.ClassAd, includePrivate bool) string {
 // streamWatch runs a watch, streaming each event as a frame [kind u8][key][ad][cursor]
 // under reqID -- the ad as ClassAd text, or as wire bytes when wireForm is set (opWatchWire), until the client cancels it (opWatchStop) or the connection
 // closes. cursor empty starts from now.
+//
+// A system-keyed record's changes (db.SystemKey: CommitIdempotent's markers) go to DAEMON
+// sessions only, which is how a replica following this store converges to the whole table. Every
+// other session's watch skips them, as its scans and queries do.
 func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, wireForm bool, write func([]byte)) {
 	table := r.str()
 	cursor := append([]byte(nil), r.bytesRef()...)
@@ -1097,7 +1101,11 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 		write(respErr(reqID, err.Error()))
 		return
 	}
+	daemon := sc.opts.Privileged
 	for ev := range seq {
+		if !daemon && db.IsSystemKey(ev.Key) {
+			continue
+		}
 		b := putU8(respHead(reqID, stStream), byte(ev.Kind))
 		b = putStr(b, ev.Key)
 		if wireForm {
