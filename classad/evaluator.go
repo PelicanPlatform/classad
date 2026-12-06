@@ -2285,6 +2285,7 @@ var functionArity = map[string]funcArity{
 	"stringlistsubsetmatch": {2, 3}, "stringlistregexpmember": {2, 4},
 	"regexpmember": {2, 3}, "regexps": {3, 4}, "replace": {3, 4},
 	"replaceall": {3, 4},
+	"textmatch":  {2, 2}, "textmatchall": {1, 1},
 }
 
 // evaluateStrcat implements strcat with the reference engine's short-circuit:
@@ -2372,6 +2373,8 @@ func (e *Evaluator) evaluateFunctionCall(fc *ast.FunctionCall) Value {
 		return e.evaluateEvalInEach(fc.Args, false)
 	case "evalineachcontext":
 		return e.evaluateEvalInEach(fc.Args, true)
+	case "textmatchall":
+		return e.evaluateTextMatchAll(fc.Args)
 	}
 
 	// Evaluate all arguments. A cyclic argument propagates (the reference
@@ -2474,6 +2477,8 @@ func applyBuiltin(e *Evaluator, funcName string, args []Value) Value {
 	// Pattern matching functions
 	case "regexp":
 		return builtinRegexp(args)
+	case "textmatch":
+		return builtinTextMatch(e, args)
 
 	// Control flow functions
 	// ifThenElse is handled lazily before argument evaluation (above).
