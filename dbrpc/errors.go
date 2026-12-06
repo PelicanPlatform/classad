@@ -2,6 +2,7 @@ package dbrpc
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/PelicanPlatform/classad/db"
@@ -20,6 +21,8 @@ import (
 //   - ErrTableReadOnly (a *ServerError): the table belongs to another writer on the
 //     server, so this connection may read it but not modify it. Deterministic; do not
 //     retry.
+//   - ErrSystemKey (a *ServerError): a write named a system key (db.SystemKey), which only
+//     the server's own process writes. Deterministic; do not retry.
 //   - ErrInternal (a *ServerError): serving the request panicked -- a server bug. The
 //     server failed only that request and keeps serving; a replay most likely fails
 //     the same way, so surface it.
@@ -81,6 +84,8 @@ func (e *ServerError) Is(target error) bool {
 		return strings.HasPrefix(e.Msg, archiveTablePrefix)
 	case ErrCursorExpired:
 		return strings.HasPrefix(e.Msg, cursorExpiredPrefix)
+	case ErrSystemKey:
+		return strings.HasPrefix(e.Msg, systemKeyPrefix)
 	case ErrInternal:
 		return strings.HasPrefix(e.Msg, internalErrorPrefix)
 	case ErrTooDeep:
@@ -151,6 +156,27 @@ var ErrArchiveTable = errors.New("dbrpc: table is an append-only archive")
 // restart the listing from the zero cursor, and surface the restart to whoever holds the
 // page token rather than presenting the rows so far as the whole list.
 var ErrCursorExpired = errors.New("dbrpc: pagination cursor expired")
+
+// ErrSystemKey reports that the server refused a write naming a system key (db.SystemKey,
+// a key beginning with a NUL byte). That keyspace holds the store's own bookkeeping records
+// -- idempotency markers among them -- and only the server's own process writes it; clients
+// may not write system keys. It arrives as a *ServerError, from NewClassAd, DestroyClassAd,
+// SetAttribute and DeleteAttribute, and in an AdReject's Cause for a batch. Deterministic:
+// replaying the write fails the same way.
+var ErrSystemKey = errors.New("dbrpc: clients may not write system keys")
+
+// systemKeyPrefix opens the message of a system-key refusal, which the client maps to
+// ErrSystemKey.
+const systemKeyPrefix = "system key: "
+
+// systemKeyRefusal is the refusal message for a client write naming key, or "" when key is
+// an ordinary key.
+func systemKeyRefusal(op, key string) string {
+	if !db.IsSystemKey(key) {
+		return ""
+	}
+	return fmt.Sprintf("%s%s %q: clients may not write system keys", systemKeyPrefix, op, key)
+}
 
 // cursorExpiredPrefix opens the message of a cursor-expired refusal, which the client maps to
 // ErrCursorExpired.
