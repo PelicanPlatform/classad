@@ -736,10 +736,10 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 			write(respErr(reqID, aggErrMsg(aerr)))
 			return
 		}
-		obs.Rows = len(rows)
 		if cancelled(ctx) {
 			return // client gone mid-scan: nothing left to stream
 		}
+		obs.Rows = len(rows) // after the check: a stopped reduce streamed nothing
 		// writeAggRows terminates the stream itself.
 		m := ph.Mark()
 		writeAggRows(reqID, rows, typed, write)
@@ -777,10 +777,10 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 		write(respErr(reqID, aggErrMsg(err)))
 		return
 	}
-	obs.Rows = len(rows)
 	if cancelled(ctx) {
 		return // client gone mid-scan: nothing left to stream
 	}
+	obs.Rows = len(rows) // after the check: a stopped reduce streamed nothing
 	m := ph.Mark()
 	writeAggRows(reqID, rows, typed, write)
 	ph.Record(collections.PhaseEncode, m)

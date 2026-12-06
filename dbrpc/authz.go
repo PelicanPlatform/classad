@@ -57,6 +57,11 @@ func (a authz) has(l authLevel) bool {
 	return false
 }
 
+// seesSystemKeys reports whether a connection's watches carry system-keyed records
+// (CommitIdempotent's markers). Only a DAEMON peer -- a replica following the store -- gets
+// them; scans and queries hide them from every session.
+func (a authz) seesSystemKeys() bool { return a.daemon }
+
 // requestLevels is the level each gated request needs, keyed by the subject its refusal names.
 // The admin actions have their own table (adminActionLevels).
 var requestLevels = map[string]authLevel{

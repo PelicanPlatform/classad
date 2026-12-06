@@ -1230,6 +1230,9 @@ func (db *DB) ForEach(fn func(ad *classad.ClassAd) bool) {
 // enumeration path. System records are durable bookkeeping (e.g. idempotency markers)
 // stored in the same table as data but hidden from every client scan/query/DeleteWhere;
 // this is the only way to enumerate them. Reads a consistent snapshot. See SystemKey.
+//
+// Watch does carry their changes, so an in-process replica converges to the whole table,
+// markers included; dbrpc passes them on to DAEMON sessions only.
 func (db *DB) ForEachSystemAd(fn func(key string, ad *classad.ClassAd) bool) {
 	db.c.ForEachSystemAd(fn)
 }

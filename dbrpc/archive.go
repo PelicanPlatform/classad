@@ -216,10 +216,10 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 		write(respErr(reqID, aggErrMsg(err)))
 		return
 	}
-	obs.Rows = len(rows)
 	if cancelled(ctx) {
 		return
 	}
+	obs.Rows = len(rows) // after the check: a stopped reduce streamed nothing
 	// One buffer across rows; see writeAggRows for why that is safe here. Timed as one
 	// PhaseEncode interval, net of the writes it encloses.
 	m := ph.Mark()
