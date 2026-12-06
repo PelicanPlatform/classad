@@ -131,6 +131,10 @@ func (sh *shard) finishFlush() {
 // commit sequence, then runs the durability sync once.
 func (sh *shard) applyWrites(writes []pendingPut) {
 	acq, held := sh.lockWrite()
+	if sh.closed {
+		sh.unlockWrite(acq, held)
+		return // emptied by Close: nothing written, nothing to publish; the caller reports ErrClosed
+	}
 	seq := sh.commitSeq + 1
 	for i := range writes {
 		sh.put(writes[i].hash, writes[i].key, writes[i].ad, seq, writes[i].codec, writes[i].hdrFlags, writes[i].ct)
@@ -151,6 +155,10 @@ func (sh *shard) applyWrites(writes []pendingPut) {
 // sequence, then runs the durability sync once.
 func (sh *shard) applyOne(p pendingPut) {
 	acq, held := sh.lockWrite()
+	if sh.closed {
+		sh.unlockWrite(acq, held)
+		return // emptied by Close: nothing written, nothing to publish; the caller reports ErrClosed
+	}
 	seq := sh.commitSeq + 1
 	sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 	sh.commitSeq = seq
@@ -193,6 +201,10 @@ func (sh *shard) commitDeferred(p pendingPut) {
 	rl := recordLen(len(p.key), len(p.ad))
 	for tries := 0; ; tries++ {
 		acq, held := sh.lockWrite()
+		if sh.closed {
+			sh.unlockWrite(acq, held)
+			return // emptied by Close: nothing written, nothing to hold for publish
+		}
 		if tries < 2 && sh.rollLeavesUnsyncedLocked(rl, p.codec) {
 			sh.unlockWrite(acq, held)
 			sh.sync()
@@ -300,6 +312,10 @@ func (sh *shard) dropDeferredLocked() {
 // single fresh commit sequence, then runs the durability sync once for the batch.
 func (sh *shard) applyBatch(batch []*commitReq) {
 	acq, held := sh.lockWrite()
+	if sh.closed {
+		sh.unlockWrite(acq, held)
+		return // emptied by Close: nothing written, nothing to publish; the caller reports ErrClosed
+	}
 	seq := sh.commitSeq + 1
 	for _, r := range batch {
 		for i := range r.writes {

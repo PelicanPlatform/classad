@@ -244,6 +244,14 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 	if err != nil {
 		return // reduceForInsert already answered
 	}
+	// A mutable table's reduce stops early when the request is cancelled (its connection
+	// closed, the server shutting down) and returns the groups it had so far, with no error.
+	// Writing those would store a partial roll-up as if it were the answer, possibly into a
+	// store already closing; nothing is written instead.
+	if cerr := ctx.Err(); cerr != nil {
+		write(respErr(reqID, "INSERT ... SELECT cancelled before its write: "+cerr.Error()))
+		return
+	}
 	n, err := targetRef.db.InsertSelectInto(rows, db.InsertSpec{
 		GroupCols: groups, Aggs: aggs, Names: names,
 	})

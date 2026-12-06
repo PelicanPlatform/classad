@@ -16,10 +16,13 @@ import (
 // monotonic commit sequence used for MVCC scan visibility. Each shard is locked
 // independently to reduce contention.
 type shard struct {
-	mu   sync.RWMutex
-	dir  map[uint64]loc // key hash -> head of bucket chain (pointer-free value)
-	segs []*segment     // indexed by segment id (id == index)
-	act  *segment       // current append target
+	mu sync.RWMutex
+	// closed is set, under mu, when the collection's teardown empties the shard. A write that
+	// takes the lock after it finds nothing to write into and must not try (see ErrClosed).
+	closed bool
+	dir    map[uint64]loc // key hash -> head of bucket chain (pointer-free value)
+	segs   []*segment     // indexed by segment id (id == index)
+	act    *segment       // current append target
 	// zpre is the zone prefix for segs (zoneprefix.go), built on demand by the zone-scoped reads.
 	zpre atomic.Pointer[zonePrefix]
 
@@ -500,6 +503,9 @@ func (sh *shard) findCurrent(head loc, key []byte) (loc, bool) {
 // superseded at seq; the new record is prepended as the bucket head. Caller holds
 // the write lock.
 func (sh *shard) put(h uint64, key, ad []byte, seq uint64, codec Codec, hdrFlags uint32, ct bool) {
+	if sh.closed {
+		return // emptied by Close: no segment to write into; the caller reports ErrClosed
+	}
 	if sh.appendOnly {
 		// Append log: write a new record with no bucket-chain link and never supersede
 		// or index it. Records accumulate in commit order; there is no per-key current
@@ -555,7 +561,7 @@ func (sh *shard) put(h uint64, key, ad []byte, seq uint64, codec Codec, hdrFlags
 // zero (parentEmptied) -- the signal Delete uses to auto-delete an orphaned
 // structural parent. Caller holds the write lock.
 func (sh *shard) del(h uint64, key []byte, seq uint64, codec Codec) (removed, parentEmptied bool) {
-	if sh.appendOnly {
+	if sh.appendOnly || sh.closed {
 		return false, false // an append log has no per-key delete
 	}
 	old, ok := sh.findCurrent(sh.dirGet(h), key)

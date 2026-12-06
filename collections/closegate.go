@@ -1,6 +1,14 @@
 package collections
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
+
+// ErrClosed reports a write to a collection that has been closed. Close empties every shard, so a
+// write arriving after it -- or racing it -- has nothing to write into; it is refused with this
+// error (Put, a Txn.Commit's writes in CommitResult.UnappliedErrs) instead of faulting.
+var ErrClosed = errors.New("collections: the collection is closed")
 
 // closeGate accounts for readers that are inside the collection across more than one
 // segment pin, so a close cannot unmap memory under them.
