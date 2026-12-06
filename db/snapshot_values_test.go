@@ -333,17 +333,150 @@ func TestSnapshotV1Unreadable(t *testing.T) {
 	}
 }
 
-// FuzzSnapshotV1NeverRestoresWrong: a version-1 snapshot of any string either restores it exactly
-// or fails -- it never restores a different value.
-func FuzzSnapshotV1NeverRestoresWrong(f *testing.F) {
-	for _, s := range snapshotHardStrings[:len(snapshotHardStrings)-1] {
-		f.Add(s)
+// v1Alphabet is the bytes old-ClassAd text treats specially, newlines weighted.
+const v1Alphabet = "\"\\'\n\n= ;+[]{},abX1 \r"
+
+func v1RandString(r *rand.Rand) string {
+	b := make([]byte, r.IntN(8))
+	for i := range b {
+		b[i] = v1Alphabet[r.IntN(len(v1Alphabet))]
 	}
-	f.Fuzz(func(t *testing.T, s string) {
+	return string(b)
+}
+
+// v1RandExpr builds a random expression over hard strings: literals, lists, nested ads, calls and
+// comparisons, up to three deep.
+func v1RandExpr(r *rand.Rand, depth int) ast.Expr {
+	k := r.IntN(6)
+	if depth > 2 {
+		k = 0
+	}
+	switch k {
+	case 0, 1:
+		return &ast.StringLiteral{Value: v1RandString(r)}
+	case 2:
+		l := &ast.ListLiteral{}
+		for n := r.IntN(3) + 1; n > 0; n-- {
+			l.Elements = append(l.Elements, v1RandExpr(r, depth+1))
+		}
+		return l
+	case 3:
+		return &ast.RecordLiteral{ClassAd: &ast.ClassAd{Attributes: []*ast.AttributeAssignment{
+			{Name: "N", Value: v1RandExpr(r, depth+1)}}}}
+	case 4:
+		return &ast.FunctionCall{Name: "strcat", Args: []ast.Expr{v1RandExpr(r, depth+1), v1RandExpr(r, depth+1)}}
+	default:
+		return &ast.BinaryOp{Op: "==", Left: ast.NewAttributeReference("Q", ast.NoScope),
+			Right: &ast.ParenExpr{Inner: v1RandExpr(r, depth+1)}}
+	}
+}
+
+// v1RandAd is an ad of one to four attributes of v1RandExpr.
+func v1RandAd(r *rand.Rand) *classad.ClassAd {
+	ad := classad.New()
+	for i := r.IntN(4) + 1; i > 0; i-- {
+		ad.Insert(fmt.Sprintf("A%d", i), v1RandExpr(r, 0))
+	}
+	return ad
+}
+
+// requireV1ExactOrError requires reading ad's version-1 text to give back exactly ad, or an error.
+func requireV1ExactOrError(t *testing.T, ad *classad.ClassAd) {
+	t.Helper()
+	text := ad.MarshalOldWithPrivate()
+	got, err := parseSnapshotV1Ad(text)
+	if err != nil {
+		return
+	}
+	wa, ga := ad.AST().Attributes, got.AST().Attributes
+	same := len(wa) == len(ga)
+	for i := 0; same && i < len(wa); i++ {
+		same = wa[i].Name == ga[i].Name && sameExpr(wa[i].Value, ga[i].Value)
+	}
+	if !same {
+		t.Fatalf("version-1 text read as a different ad\ntext %q\nwant %s\ngot  %s", text, ad.StringWithPrivate(), got.StringWithPrivate())
+	}
+}
+
+// TestSnapshotV1ExactOrError: reading a version-1 ad gives back exactly the ad written, or an error
+// -- over random ads of several attributes holding lists, nested ads and expressions of hard strings.
+func TestSnapshotV1ExactOrError(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 9))
+	for trial := 0; trial < 50000; trial++ {
+		requireV1ExactOrError(t, v1RandAd(r))
+	}
+}
+
+// TestSnapshotV1RefusesAmbiguousText: version-1 texts that two different ads would have written --
+// one read an attribute at a time, one read whole by ParseOld -- are refused, not read as the other.
+func TestSnapshotV1RefusesAmbiguousText(t *testing.T) {
+	split := classad.New()
+	split.InsertAttrString("A1", "x\"\ny")
+	split.InsertAttrString("A2", "\"\nz")
+	whole, err := classad.Parse(`[A = strcat("a\\", Q == " \nb", Q == "\",")]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ad := range map[string]*classad.ClassAd{"per-attribute": split, "whole": whole} {
+		t.Run(name, func(t *testing.T) {
+			text := ad.MarshalOldWithPrivate()
+			if got, err := parseSnapshotV1Ad(text); err == nil {
+				t.Fatalf("read %q as %s, want a refusal", text, got.StringWithPrivate())
+			}
+			snap := v1Snapshot(t, map[string]*classad.ClassAd{"bad": ad})
+			dst, err := Open("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			if err := dst.Restore(bytes.NewReader(snap)); err == nil || !strings.Contains(err.Error(), `"bad"`) {
+				t.Errorf("restore = %v, want a refusal naming the ad", err)
+			}
+		})
+	}
+}
+
+// TestSnapshotV1RestoresOrdinaryAds: the exactness check refuses nothing an ordinary ad's version-1
+// text holds -- reals, negative numbers, scoped references, operators, nested lists and ads, quoted
+// names, regexps and Windows paths with backslashes, NaN and infinities.
+func TestSnapshotV1RestoresOrdinaryAds(t *testing.T) {
+	for _, src := range []string{
+		`[ClusterId = 12; ProcId = 0; Owner = "alice"; Args = "-c 'echo hi'"; RequestMemory = ifThenElse(MemoryUsage =!= undefined, MemoryUsage, 2048); Requirements = (TARGET.Arch == "X86_64") && (TARGET.Memory >= RequestMemory); Rank = 0.0; NiceUser = false; JobPrio = -5; ExitCode = undefined; Err = error; Regex = regexp("^\\d+$", Name); Path = "C:\\Program Files\\x"; Uni = "h\u00e9llo"]`,
+		`[A = 0.1; B = 1e-300; C = 3.0; D = -2.5; F = 123456789012345; G = -9223372036854775807; H = 2.5E10; I = 1.0 / 3; N = real("NaN"); P = real("INF"); Z = -0.0]`,
+		`[A = {1, "two", 3.0, {4, [X = 5]}}; B = [Inner = "x"; L = {undefined, error, true}]; C = B.Inner; D = A[1]; E = X ?: "dflt"; F = !Y; G = -(Z); H = X =?= Y; I = X is Y; K = MY.A + PARENT.B; L = strcat("/*", "*/"); M = "// x"; N = "# y"]`,
+		`['odd name' = 2; Q = 'odd name' + 1; Bs = "back\\slash"; Qq = "q\"q"; Mix = "x\\\"y"; Tab = "a\tb"; Empty = ""]`,
+	} {
+		ad, err := classad.Parse(src)
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		got, err := parseSnapshotV1Ad(ad.MarshalOldWithPrivate())
+		if err != nil {
+			t.Fatalf("refused an ordinary ad: %v\n%s", err, ad.MarshalOldWithPrivate())
+		}
+		requireSameAd(t, "ordinary", ad, got)
+	}
+	ad := classad.New()
+	ad.InsertAttr("user:condor_tail_X", 1)
+	if _, err := parseSnapshotV1Ad(ad.MarshalOldWithPrivate()); err != nil {
+		t.Errorf("refused a verbatim name: %v", err)
+	}
+}
+
+// FuzzSnapshotV1NeverRestoresWrong: a version-1 snapshot of any string, and of a random ad of
+// several attributes built from a seed, either restores exactly or fails -- it never restores a
+// different value.
+func FuzzSnapshotV1NeverRestoresWrong(f *testing.F) {
+	for i, s := range snapshotHardStrings[:len(snapshotHardStrings)-1] {
+		f.Add(s, uint64(i))
+	}
+	f.Fuzz(func(t *testing.T, s string, seed uint64) {
+		requireV1ExactOrError(t, v1RandAd(rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))))
 		ad := classad.New()
 		ad.InsertAttrString("S", s)
 		ad.Insert("L", &ast.ListLiteral{Elements: []ast.Expr{&ast.StringLiteral{Value: s}}})
 		ad.InsertAttr("Z", 1)
+		requireV1ExactOrError(t, ad)
 		snap := v1Snapshot(t, map[string]*classad.ClassAd{"k": ad})
 		dst, err := Open("")
 		if err != nil {

@@ -29,12 +29,18 @@ import (
 // holding a newline or a quote.
 
 // parseSnapshotV1Ad parses one ad of a version-1 snapshot.
+//
+// Whatever reads it, the result must be exactly the ad that was written, so it is checked the only
+// way a version-1 ad can be: written out again with MarshalOldWithPrivate -- the encoder that
+// wrote it -- it must give back the same text, byte for byte, and no attribute name in it may hold
+// a quote, a newline or a private-use rune (a placeholder that escaped into a name). An ad whose
+// text two different ads would have written fails that check and is refused.
 func parseSnapshotV1Ad(text string) (*classad.ClassAd, error) {
 	records, special, closed := splitV1Records(text)
 	if !special {
 		// Nothing ParseOld misreads: the path every version-1 restore has always taken. A text it
-		// still refuses is retried an attribute at a time below, which reads a few more.
-		if ad, err := classad.ParseOld(text); err == nil {
+		// refuses, or reads as something else, is retried an attribute at a time below.
+		if ad, err := classad.ParseOld(text); err == nil && verifyV1Ad(ad, text) == nil {
 			return ad, nil
 		}
 	}
@@ -56,7 +62,106 @@ func parseSnapshotV1Ad(text string) (*classad.ClassAd, error) {
 		}
 		out.Insert(attrs[0].Name, attrs[0].Value)
 	}
+	if err := verifyV1Ad(out, text); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// verifyV1Ad reports why ad is not certainly the ad version 1 wrote as text, or nil when it is.
+func verifyV1Ad(ad *classad.ClassAd, text string) error {
+	for _, a := range ad.AST().Attributes {
+		if badV1Name(a.Name) {
+			return fmt.Errorf("attribute name %q cannot have been written by version 1; the text is ambiguous", a.Name)
+		}
+		if name, bad := badV1NameIn(a.Value); bad {
+			return fmt.Errorf("attribute %q refers to the name %q, which version 1 cannot have written; the text is ambiguous", a.Name, name)
+		}
+	}
+	if ad.MarshalOldWithPrivate() != text {
+		return fmt.Errorf("it does not read back as the text version 1 wrote; the text is ambiguous")
+	}
+	return nil
+}
+
+// badV1Name reports whether name holds a byte a version-1 name cannot be trusted with: a quote, a
+// newline or carriage return, or a private-use rune.
+func badV1Name(name string) bool {
+	for _, r := range name {
+		switch {
+		case r == '"', r == '\'', r == '\n', r == '\r':
+			return true
+		case r >= 0xE000 && r <= 0xF8FF:
+			return true
+		}
+	}
+	return false
+}
+
+// badV1NameIn reports the first name under e -- an attribute reference, a select, a nested ad's
+// attribute -- that badV1Name refuses.
+func badV1NameIn(e ast.Expr) (string, bool) {
+	var found string
+	var walk func(ast.Expr) bool
+	walk = func(e ast.Expr) bool {
+		switch v := e.(type) {
+		case *ast.AttributeReference:
+			if badV1Name(v.Name) {
+				found = v.Name
+				return false
+			}
+		case *ast.SelectExpr:
+			if badV1Name(v.Attr) {
+				found = v.Attr
+				return false
+			}
+			return walk(v.Record)
+		case *ast.ParenExpr:
+			return walk(v.Inner)
+		case *ast.UnaryOp:
+			return walk(v.Expr)
+		case *ast.BinaryOp:
+			return walk(v.Left) && walk(v.Right)
+		case *ast.ElvisExpr:
+			return walk(v.Left) && walk(v.Right)
+		case *ast.ConditionalExpr:
+			return walk(v.Condition) && walk(v.TrueExpr) && walk(v.FalseExpr)
+		case *ast.SubscriptExpr:
+			return walk(v.Container) && walk(v.Index)
+		case *ast.FunctionCall:
+			for _, a := range v.Args {
+				if !walk(a) {
+					return false
+				}
+			}
+		case *ast.ListLiteral:
+			for _, el := range v.Elements {
+				if !walk(el) {
+					return false
+				}
+			}
+		case *ast.RecordLiteral:
+			return walk(v.ClassAd)
+		case *ast.ClassAd:
+			if v == nil {
+				return true
+			}
+			for _, a := range v.Attributes {
+				if badV1Name(a.Name) {
+					found = a.Name
+					return false
+				}
+				if !walk(a.Value) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if walk(e) {
+		return "", false
+	}
+	return found, true
 }
 
 // v1Record is one attribute's line of a version-1 ad, with the positions of the bytes inside its
