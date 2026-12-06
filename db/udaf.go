@@ -150,6 +150,12 @@ func validAggName(name string) bool {
 
 // RegisterAggregate registers agg under name, for use as AggSpec{Func: AggUser, UserFunc: name}.
 //
+// A name may be a built-in distribution aggregate's -- MEDIAN, PERCENTILE, APPROX_MEDIAN,
+// APPROX_PERCENTILE, STDDEV. Which one a query means is the front end's choice, since the request
+// names AggUser or the built-in selector explicitly; the SQL front end gives a registered aggregate
+// precedence, so a site aggregate registered before these were built in keeps its meaning, and the
+// built-in applies where nothing is registered under the name.
+//
 // It fails rather than overwriting, so that what an aggregate means cannot depend on package
 // initialization order. A caller that MEANS to install over whatever is there says so, with
 // ReplaceAggregate.
@@ -175,10 +181,6 @@ func RegisterAggregate(name string, agg Aggregate) error {
 	}
 	if !validAggName(name) {
 		return fmt.Errorf("RegisterAggregate(%q): not a name a query can refer to: %w", name, ErrBadAggregate)
-	}
-	if reservedAggName(name) {
-		return fmt.Errorf("RegisterAggregate(%q): the name of a built-in aggregate, which a query "+
-			"would reach instead: %w", name, ErrBadAggregate)
 	}
 	folded := strings.ToLower(name)
 	entry := aggEntry{name: name, agg: agg}
@@ -230,10 +232,6 @@ func ReplaceAggregate(name string, agg Aggregate) error {
 	}
 	if !validAggName(name) {
 		return fmt.Errorf("ReplaceAggregate(%q): not a name a query can refer to: %w", name, ErrBadAggregate)
-	}
-	if reservedAggName(name) {
-		return fmt.Errorf("ReplaceAggregate(%q): the name of a built-in aggregate, which a query "+
-			"would reach instead: %w", name, ErrBadAggregate)
 	}
 	folded := strings.ToLower(name)
 	entry := aggEntry{name: name, agg: agg}
@@ -372,15 +370,4 @@ type udafPanic struct {
 
 func (e *udafPanic) Error() string {
 	return fmt.Sprintf("aggregate %q panicked: %v", e.name, e.val)
-}
-
-// reservedAggName reports whether name (any case) is a built-in distribution aggregate's -- MEDIAN,
-// PERCENTILE, APPROX_MEDIAN, APPROX_PERCENTILE, STDDEV -- which a SQL front end resolves to the
-// built-in before any registered aggregate, so a registration under it could never be reached.
-func reservedAggName(name string) bool {
-	switch strings.ToLower(name) {
-	case "median", "percentile", "approx_median", "approx_percentile", "stddev":
-		return true
-	}
-	return false
 }

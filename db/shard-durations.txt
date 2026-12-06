@@ -311,7 +311,7 @@
 0.0 TestDeriveKeysDistinctRows
 0.0 TestDeriveKeysRefusesCollidingRows
 2.5 TestDistributionAggregatesVectorized
-0.0 TestDistributionNamesReserved
+0.0 TestDistributionNamesRegistrable
 0.6 TestDropTableDoesNotWaitForReaders
 9.9 TestDropTableUnderReaders
 0.0 TestDropTableUnderReadersChild

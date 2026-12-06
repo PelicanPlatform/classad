@@ -414,15 +414,17 @@ func TestApproxQuantileTinyValues(t *testing.T) {
 	}
 }
 
-// TestDistributionNamesReserved: a registered aggregate cannot take a built-in distribution
-// aggregate's name, which a query would resolve to the built-in.
-func TestDistributionNamesReserved(t *testing.T) {
-	for _, name := range []string{"median", "PERCENTILE", "Approx_Median", "approx_percentile", "stddev"} {
-		if err := RegisterAggregate(name, ladderSumScanAgg{}); !errors.Is(err, ErrBadAggregate) {
-			t.Errorf("RegisterAggregate(%q): %v, want ErrBadAggregate", name, err)
+// TestDistributionNamesRegistrable: a site aggregate may be registered under a built-in
+// distribution aggregate's name (the front end gives it precedence), as the package's own example
+// registers "stddev".
+func TestDistributionNamesRegistrable(t *testing.T) {
+	for _, name := range []string{"Median", "approx_PERCENTILE"} {
+		if err := RegisterAggregate(name, ladderSumScanAgg{}); err != nil {
+			t.Fatalf("RegisterAggregate(%q): %v", name, err)
 		}
-		if err := ReplaceAggregate(name, ladderSumScanAgg{}); !errors.Is(err, ErrBadAggregate) {
-			t.Errorf("ReplaceAggregate(%q): %v, want ErrBadAggregate", name, err)
+		if _, ok := LookupAggregate(name); !ok {
+			t.Errorf("%q registered but not found", name)
 		}
+		UnregisterAggregate(name)
 	}
 }
