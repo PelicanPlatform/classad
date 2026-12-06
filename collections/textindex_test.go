@@ -434,3 +434,52 @@ func TestTextIndexDifferential(t *testing.T) {
 		})
 	}
 }
+
+// TestTextIndexArchiveInterned covers the archive whose sealed segments are interned at seal, so
+// their records are keyed by a segment dictionary: the global index has to name every attribute
+// through that dictionary to tell private attributes apart and post the rest. A record it fails
+// to read posts nothing, which would drop matching rows -- so the answers, compared with a scan,
+// are the check.
+func TestTextIndexArchiveInterned(t *testing.T) {
+	t.Parallel()
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	a, err := CreateArchive(ArchiveOptions{Dir: t.TempDir(), SegmentSize: 4096, InternAtSeal: true,
+		TextIndexes: [][]string{{"*"}, {"HoldReason"}, {"Cmd", "Args"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for i := range 300 {
+		if err := a.Append(textAd(t, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Reindex()
+	c := a.c
+	if sidecar, total := dnfSidecarCounts(c); sidecar == 0 {
+		t.Fatalf("no sealed segment is served by a sidecar (%d segments)", total)
+	}
+	for _, tq := range textQueries {
+		q, err := vm.Parse(tq.expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigsEqual(t, tq.expr, collectQuery(t, c, tq.expr), scanMatches(t, c, q))
+	}
+	if ex := textPlan(t, c, `textMatchAll("refused")`); ex.Plan != "indexed" || ex.IndexSegments == 0 {
+		t.Errorf("global text probe on the archive: plan %q: %s", ex.Plan, ex.Reason)
+	}
+	var st ScanStats
+	q, err := vm.Parse(`textMatchAll("secretword")`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range c.QueryRawWireStats(q, []string{"ClusterId"}, false, &st) {
+		t.Fatal("a private attribute's text matched")
+	}
+	if st.IndexCandidates != 0 {
+		t.Errorf("private text reached the archive's global index: %+v", st)
+	}
+}
