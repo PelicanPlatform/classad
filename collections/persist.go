@@ -2039,6 +2039,7 @@ func (c *Collection) teardown(discard bool) error {
 		// shard -- walks straight into the released mapping and takes the process down with
 		// a runtime fault. With nothing left to find, such a read answers empty instead.
 		// Segments a scan pinned stay alive through their windows until it unpins them.
+		sh.closed = true
 		sh.dir = nil
 		sh.segs = nil
 		sh.segsChanged()

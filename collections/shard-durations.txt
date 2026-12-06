@@ -2073,6 +2073,7 @@
 49.7 TestWireRowSealedValueNeedsEntitlement
 0.0 TestWireToInlineUndecodableRecordIsSkipped
 0.0 TestWorthProbing
+0.1 TestWriteAfterCloseIsAnError
 0.1 TestWriteAfterDamagedDictionaryInLastSegment
 0.0 TestWriteDictFileFailsWhenDirSyncFails
 0.0 TestWriteDictFileRecreatesMissingDir

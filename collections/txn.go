@@ -229,6 +229,8 @@ type txnWrite struct {
 	// a wire-ingested ad on demand -- a collection with no ordered index never does.
 	buf *txnBuf
 	ok  bool // committed (true) or conflicted (false)
+	// closed reports a write not applied because the collection was closed (ErrClosed).
+	closed bool
 }
 
 // hdrFlags returns the record header flag bits for this write.
@@ -272,6 +274,14 @@ func (sh *shard) applyTxn(ws []*txnWrite) (changed bool, seq uint64) {
 // path changed, and it still takes and drops exactly one lock for exactly this body.
 func (sh *shard) applyTxnLocked(ws []*txnWrite) (changed bool, seq uint64) {
 	seq = sh.commitSeq + 1
+	if sh.closed {
+		// Emptied by Close while this commit was on its way in: nothing is written, and every
+		// write is reported unapplied with ErrClosed (see Txn.Commit).
+		for _, w := range ws {
+			w.ok, w.closed = false, true
+		}
+		return false, seq
+	}
 	// Single-writer fast path: all of a shard's buffered writes share one snapshot
 	// (ws[0].base). If no one has committed to this shard since -- commitSeq is still
 	// that snapshot -- then no key can have changed, so every write succeeds without a
@@ -1083,6 +1093,12 @@ func (tx *Txn) Commit() CommitResult {
 			tx.c.shards[c.idx].publishTxn(tx.c, c.ws, c.seq)
 		}
 		for _, w := range c.ws {
+			if w.closed {
+				res.Unapplied = append(res.Unapplied, w.key)
+				res.UnappliedReasons = append(res.UnappliedReasons, "collection closed")
+				res.UnappliedErrs = append(res.UnappliedErrs, ErrClosed)
+				continue
+			}
 			if !w.ok {
 				res.Conflicts = append(res.Conflicts, w.key)
 				continue
