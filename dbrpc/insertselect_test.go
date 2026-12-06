@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/db"
@@ -325,5 +327,65 @@ func TestInsertSelectReportsBadConstraint(t *testing.T) {
 		[]string{"Owner", "Jobs"})
 	if err == nil {
 		t.Fatal("a malformed constraint was accepted, want a refusal")
+	}
+}
+
+var insertSelectHold struct {
+	once          sync.Once
+	mu            sync.Mutex
+	entered, open chan struct{}
+}
+
+// TestInsertSelectCancelledWritesNothing: a server-side INSERT ... SELECT whose connection goes
+// away during the reduce writes nothing -- not the partial groups the cancelled reduce returns,
+// and not into a store that may be closing.
+func TestInsertSelectCancelledWritesNothing(t *testing.T) {
+	insertSelectHold.once.Do(func() {
+		if err := classad.RegisterFunction("dbrpcInsertSelectHold", 1, 1, func(args []classad.Value) classad.Value {
+			// Holds at the first "bob" row, so the reduce has already formed a group when the
+			// cancellation stops it: a write would store that partial result.
+			if s, _ := args[0].StringValue(); s != "bob" {
+				return classad.NewBoolValue(true)
+			}
+			insertSelectHold.mu.Lock()
+			e, o := insertSelectHold.entered, insertSelectHold.open
+			insertSelectHold.entered = nil
+			insertSelectHold.mu.Unlock()
+			if e != nil {
+				close(e)
+				<-o
+			}
+			return classad.NewBoolValue(true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	entered, open := make(chan struct{}), make(chan struct{})
+	insertSelectHold.mu.Lock()
+	insertSelectHold.entered, insertSelectHold.open = entered, open
+	insertSelectHold.mu.Unlock()
+
+	c, _, summary, cleanup := rollupPair(t)
+	ctx := context.Background()
+	if err := c.SetPrimaryKey(ctx, "daily_summaries", []string{"Owner"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.InsertSelect(ctx, "daily_summaries", "history", "dbrpcInsertSelectHold(Owner)",
+			[]db.GroupCol{{Attr: "Owner"}}, []db.AggSpec{{Func: db.AggCount, Arg: "*"}}, []string{"Owner", "Jobs"})
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the reduce never started")
+	}
+	c.Close() // the connection goes away mid-reduce
+	<-done
+	close(open)
+	cleanup() // the server's Close waits for the request to unwind
+	if n := summary.Len(); n != 0 {
+		t.Fatalf("a cancelled INSERT ... SELECT wrote %d rows", n)
 	}
 }

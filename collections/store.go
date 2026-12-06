@@ -1337,6 +1337,9 @@ func (c *Collection) Put(key []byte, ad *classad.ClassAd) error { return c.put(k
 func (c *Collection) putDeferred(key []byte, ad *classad.ClassAd) error { return c.put(key, ad, true) }
 
 func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
+	if c.gate.isClosed() {
+		return ErrClosed
+	}
 	if err := wire.CheckDepth(ad.AST()); err != nil {
 		return err
 	}
@@ -1373,6 +1376,11 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	// maintenance pass. After the collapse, so the segment it hands over holds no live delta.
 	c.columnarizeAtSeal()
 	err = c.writeError()
+	if err == nil && c.gate.isClosed() {
+		// Closed while this write was on its way in: the shard may have been emptied before it,
+		// in which case nothing was written. Reported rather than guessed.
+		err = ErrClosed
+	}
 	if err == nil {
 		c.maintainOrdered(key, ad)
 	}
