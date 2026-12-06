@@ -306,6 +306,10 @@ type Options struct {
 	// {"ProcId","ClusterId"} are two composites, and either answers the same conjunctions.
 	// Optional.
 	CompositeAttrs [][]string
+	// TextIndexes configures full-text indexes, each an attribute list: {"HoldReason"} for one
+	// attribute, {"Cmd", "Args"} for several searched together, or {"*"} for every non-private
+	// string attribute. They serve textMatch and textMatchAll (see textindex.go). Optional.
+	TextIndexes [][]string
 	// CategoricalComponentAttrs / ValueComponentAttrs name attributes that are indexed ONLY
 	// as composite components: they may appear in a CompositeAttrs tuple, and they get no
 	// index of their own. Which list a name is in fixes its KIND, exactly as
@@ -561,6 +565,8 @@ type Collection struct {
 	// it when it re-resolves the same tuples against the inline spec -- so it is bounded by
 	// Options.CompositeAttrs and does not grow across reopens. Read by CompositeRefusals.
 	compRefused []CompositeRefusal
+	// textRefused is the configured text indexes this store could not install, as compRefused.
+	textRefused []TextIndexRefusal
 	// recWalked counts records examined one at a time by the phases that walk them: extent
 	// recovery, the directory rebuild, the searches for a segment's dictionary and columnar
 	// payload records, index and zone builds, and the seal-collapse check. Open reads it into
@@ -1072,6 +1078,7 @@ func New(opts Options) *Collection {
 	baseSpec := newIndexSpec(c.intern, opts.CategoricalAttrs, opts.ValueAttrs)
 	baseSpec.setComponentAttrs(c.intern, opts.CategoricalComponentAttrs, opts.ValueComponentAttrs)
 	c.compRefused = baseSpec.setComposites(c.intern, opts.CompositeAttrs, false)
+	c.textRefused = baseSpec.setTexts(c.intern, opts.TextIndexes)
 	c.spec.Store(baseSpec)
 	// Zone maps (append-only only): cover the explicit ZoneAttrs, every value-indexed
 	// attribute (a range query on an indexed attr should prune whole segments too), and the

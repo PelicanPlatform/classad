@@ -683,7 +683,7 @@ func (c *Collection) adClosed(w []byte, p *projPlan, sd *segDictHandle, sc *self
 			} else {
 				return true // an id this process cannot name: assume the worst
 			}
-			return wire.FoldEqualBytes(nm, "eval")
+			return wire.FoldEqualBytes(nm, "eval") || wire.FoldEqualBytes(nm, "textmatchall")
 		}
 	}
 	for changed := true; changed; {

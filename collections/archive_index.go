@@ -34,6 +34,8 @@ import (
 //	         the live spec keys its composites by too, so a sidecar built under a different
 //	         tuple set matches none of them and the segment falls back to intersecting the
 //	         components' own postings.
+//	         textN uint32; textN × { keyLen uint32; key; blockOff uint32 }  (v13) -- the
+//	         full-text indexes, after the composites; the block layout is in textindex.go.
 //	  cat attr block @attrOff: excOff uint32; postedOff uint32; n uint32;
 //	         keyOff [n+1] uint32 (delimit sorted folded keys in keysBlob); bmOff [n] uint32;
 //	         keysBlob;
@@ -65,7 +67,7 @@ import (
 // simply rejected and reindexed.
 const (
 	sidecarMagic   = 0x41524358 // "ARCX"
-	sidecarVersion = 12         // v12: exact-case run elided when it mirrors the folded run
+	sidecarVersion = 13         // v13: full-text indexes (see textindex.go)
 
 	// sidecarMinVersion is the oldest layout still read. v9 is byte-for-byte v10; it differs only in
 	// what its value postings hold. A v9 builder put a negative number stored as unary minus over a
@@ -293,6 +295,12 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 	}
 	sort.Slice(compBlks, func(i, j int) bool { return compBlks[i].spec.key < compBlks[j].spec.key })
 
+	// Full-text postings (v13), into the bitmaps region with the rest.
+	textBlks, textErr := emitTextBlocks(si, emit)
+	if textErr != nil {
+		return nil, textErr
+	}
+
 	// Meta section: directory (with attrOff placeholders backpatched as each block is
 	// written) followed by the sorted-key attr blocks.
 	metaOff := uint32(len(b))
@@ -344,6 +352,9 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 		compSlot[i] = len(b)
 		b = appendU32(b, 0)
 	}
+	// Text directory (v13), after the composite directory so a v11/v12 reader stops before it.
+	var textSlot []int
+	b, textSlot = appendTextDirectory(b, textBlks)
 	for i := range catBlks {
 		cb := &catBlks[i]
 		binary.LittleEndian.PutUint32(b[catSlot[i]:], uint32(len(b)))
@@ -459,6 +470,10 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 			b = appendU32(b, o)
 		}
 		b = append(b, blob...)
+	}
+	for i := range textBlks {
+		binary.LittleEndian.PutUint32(b[textSlot[i]:], uint32(len(b)))
+		b = appendTextBlock(b, &textBlks[i])
 	}
 
 	binary.LittleEndian.PutUint32(b[metaOffPos:], metaOff)

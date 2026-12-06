@@ -83,6 +83,8 @@ var adminActionLevels = map[string]authLevel{
 	"index.add.categorical": needOperator,
 	"index.add.value":       needOperator,
 	"index.drop":            needOperator,
+	"index.add.text":        needOperator,
+	"index.drop.text":       needOperator,
 	"index.reindex":         needOperator,
 	"hot.add":               needOperator,
 	"hot.refresh":           needOperator,

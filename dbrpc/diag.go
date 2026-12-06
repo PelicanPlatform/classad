@@ -17,15 +17,18 @@ import (
 // tuning advice -- the payload of the diagnostic ".stats"/".indexes"/".hot"
 // commands.
 type Diagnostics struct {
-	Stats              db.Stats             `json:"stats"`
-	OpStats            db.OpStats           `json:"opStats"`
-	Hot                []string             `json:"hot"`
-	CategoricalIndexes []string             `json:"categoricalIndexes"`
-	ValueIndexes       []string             `json:"valueIndexes"`
-	IndexSizes         db.IndexSizes        `json:"indexSizes"`
-	Codec              db.CodecStats        `json:"codec"`
-	Suggestions        []db.IndexSuggestion `json:"suggestions"`
-	DropSuggestions    []db.DropSuggestion  `json:"dropSuggestions"`
+	Stats              db.Stats   `json:"stats"`
+	OpStats            db.OpStats `json:"opStats"`
+	Hot                []string   `json:"hot"`
+	CategoricalIndexes []string   `json:"categoricalIndexes"`
+	ValueIndexes       []string   `json:"valueIndexes"`
+	// TextIndexes are the full-text indexes, each as its attribute list ({"*"} for the global
+	// one).
+	TextIndexes     [][]string           `json:"textIndexes,omitempty"`
+	IndexSizes      db.IndexSizes        `json:"indexSizes"`
+	Codec           db.CodecStats        `json:"codec"`
+	Suggestions     []db.IndexSuggestion `json:"suggestions"`
+	DropSuggestions []db.DropSuggestion  `json:"dropSuggestions"`
 	// EncryptionEnabled reports whether encryption at rest is active; EncryptedAttrs is
 	// the explicit encrypted-attribute set (private attributes are always encrypted and
 	// are not listed here).
@@ -125,6 +128,7 @@ type diagTable interface {
 	OpStats() db.OpStats
 	HotAttrs() []string
 	IndexedAttrs() (categorical, value []string)
+	TextIndexes() [][]string
 	IndexSizes() db.IndexSizes
 	CodecStats(sampleMax int) db.CodecStats
 	SuggestIndexes(sampleMax int) []db.IndexSuggestion
@@ -151,6 +155,7 @@ func diagCommon(t diagTable, detail bool) Diagnostics {
 		Hot:                t.HotAttrs(),
 		CategoricalIndexes: cat,
 		ValueIndexes:       val,
+		TextIndexes:        t.TextIndexes(),
 		Codec:              t.CodecStats(diagSampleMax),
 		EncryptionEnabled:  t.EncryptionEnabled(),
 		EncryptedAttrs:     t.EncryptedAttrNames(),
@@ -298,6 +303,31 @@ func (s *Server) admin(t *db.DB, action string, args []string, auth authz) (stri
 			t.Reindex() // rebuild segment indexes so the dropped postings are reclaimed
 		}
 		return changedMsg("dropped index on "+join(args), changed), nil
+	case "index.add.text":
+		// args are the attributes searched together, or "*" for every non-private string
+		// attribute.
+		if len(args) == 0 {
+			return "", fmt.Errorf("index.add.text needs at least one attribute, or * for every string attribute")
+		}
+		changed, err := t.AddTextIndex(args)
+		if err != nil {
+			return "", err
+		}
+		what := "text index on " + join(args)
+		if !changed {
+			return what + " (no change)", nil
+		}
+		t.Reindex()
+		return what + " (changed; reindexed existing ads)", nil
+	case "index.drop.text":
+		if len(args) == 0 {
+			return "", fmt.Errorf("index.drop.text needs the indexed attributes, or *")
+		}
+		changed := t.DropTextIndex(args)
+		if changed {
+			t.Reindex()
+		}
+		return changedMsg("dropped text index on "+join(args), changed), nil
 	case "index.reindex":
 		t.Reindex()
 		return "reindexed", nil
@@ -429,6 +459,24 @@ func archiveAdmin(a *db.ArchiveTable, action string, args []string, maintainOpts
 			a.Reindex()
 		}
 		return archiveIndexMsg(a, changedMsg("dropped index on "+join(args), changed)), nil
+	case "index.add.text":
+		if len(args) == 0 {
+			return "", fmt.Errorf("index.add.text needs at least one attribute, or * for every string attribute")
+		}
+		changed, err := a.AddTextIndex(args)
+		if err != nil {
+			return "", err
+		}
+		return archiveIndexMsg(a, changedMsg("text index on "+join(args), changed)), nil
+	case "index.drop.text":
+		if len(args) == 0 {
+			return "", fmt.Errorf("index.drop.text needs the indexed attributes, or *")
+		}
+		changed := a.DropTextIndex(args)
+		if changed {
+			a.Reindex()
+		}
+		return archiveIndexMsg(a, changedMsg("dropped text index on "+join(args), changed)), nil
 	case "index.reindex":
 		// An operator's reindex goes past the backfill horizon: it is the way to have every
 		// segment answer from its index now rather than as maintenance gets to it.

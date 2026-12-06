@@ -582,6 +582,7 @@ func Open(opts Options) (*Collection, error) {
 	// actually uses, so re-applying a configuration on every reopen leaves one entry per
 	// refused tuple and not one per open.
 	c.compRefused = inlineSpec.setComposites(nil, opts.CompositeAttrs, false)
+	c.textRefused = inlineSpec.setTexts(nil, opts.TextIndexes)
 	c.openIdxDiag.CompositeRefusals = c.compRefused
 	c.spec.Store(inlineSpec)
 	// Inline mode keys the hot header by (folded) name; install the configured HotAttrs

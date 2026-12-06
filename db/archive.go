@@ -118,6 +118,9 @@ type ArchiveConfig struct {
 	// it is a composite that does not come back -- along with the sidecar rebuild that creating
 	// it paid for.
 	CompositeAttrs [][]string `json:",omitempty"`
+	// TextIndexes configures full-text indexes (see collections.ArchiveOptions.TextIndexes),
+	// persisted with the rest of the index set for the reason CompositeAttrs is.
+	TextIndexes [][]string `json:",omitempty"`
 	// CategoricalComponentAttrs / ValueComponentAttrs name attributes that exist ONLY as
 	// composite components: they carry no index of their own, so no constraint on one
 	// alone is index-answered, and which list a name appears in fixes how the composite
@@ -335,6 +338,7 @@ func openArchiveTable(dir string, cfg ArchiveConfig, seal *archiveSealing) (*Arc
 		CategoricalAttrs:          categorical,
 		ValueAttrs:                value,
 		CompositeAttrs:            cfg.CompositeAttrs,
+		TextIndexes:               cfg.TextIndexes,
 		CategoricalComponentAttrs: cfg.CategoricalComponentAttrs,
 		ValueComponentAttrs:       cfg.ValueComponentAttrs,
 		ZoneAttrs:                 cfg.ZoneAttrs,
@@ -1339,8 +1343,31 @@ func (t *ArchiveTable) saveIndexConfig() {
 		cfg.CategoricalAttrs, cfg.ValueAttrs = t.a.IndexedAttrs()
 		cfg.AutoAttrs = t.a.AutoIndexNames()
 		cfg.CompositeAttrs, cfg.AutoComposites = t.a.CompositeAttrs(), t.a.AutoCompositeNames()
+		cfg.TextIndexes = t.a.TextIndexes()
 	})
 }
+
+// AddTextIndex adds a full-text index over attrs ({"*"} for every non-private string attribute)
+// and reindexes within the backfill horizon. A change is persisted.
+func (t *ArchiveTable) AddTextIndex(attrs []string) (bool, error) {
+	changed, err := t.a.AddTextIndex(attrs)
+	if changed {
+		t.saveIndexConfig()
+	}
+	return changed, err
+}
+
+// DropTextIndex removes the full-text index over attrs. A change is persisted.
+func (t *ArchiveTable) DropTextIndex(attrs []string) bool {
+	changed := t.a.DropTextIndex(attrs)
+	if changed {
+		t.saveIndexConfig()
+	}
+	return changed
+}
+
+// TextIndexes returns the configured full-text indexes as attribute lists.
+func (t *ArchiveTable) TextIndexes() [][]string { return t.a.TextIndexes() }
 
 // Reindex rebuilds the per-segment indexes of segments sealed since the last build, and of
 // segments within the backfill horizon whose index predates the current configuration.

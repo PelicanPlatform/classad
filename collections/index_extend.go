@@ -357,12 +357,23 @@ func extendSegIndex(c *Collection, seg *segment, base *segIndex, upto int, spec 
 		np.post = mergePostings(bp.post, np.post)
 		np.exc = roaring.Or(bp.exc, np.exc)
 	}
+	for key, np := range si.text {
+		bp := base.text[key]
+		if bp == nil {
+			return buildSegIndex(c, seg, upto, spec)
+		}
+		np.post = mergePostings(bp.post, np.post)
+		np.exc = roaring.Or(bp.exc, np.exc)
+	}
 	for _, cp := range si.cat {
 		cp.finalizeExact()
 		cp.finishStats()
 	}
 	for _, cp := range si.comp {
 		cp.finishStats()
+	}
+	for _, tp := range si.text {
+		tp.finish()
 	}
 	for id, vp := range si.val {
 		vp.finishStatsSorted(vals[id])
