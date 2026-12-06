@@ -180,11 +180,6 @@ func listFusion(p *Program, ip int) (fn string, argc, span int, ok bool) {
 // fuses and the source can serve the column. handled=false leaves everything to the ordinary path;
 // handled with ok=false declines the whole evaluation.
 func (s *VecScratch) tryListFused(p *Program, ip int, src ColumnSource) (next int, handled, ok bool) {
-	// A script charges a list built-in for the list's length (inputWork), which the fused loops do
-	// not bill; the ordinary path declines a list attribute and the per-record path charges it.
-	if s.script {
-		return 0, false, true
-	}
 	ls, isList := src.(ListColumnSource)
 	if !isList {
 		return 0, false, true
@@ -203,6 +198,31 @@ func (s *VecScratch) tryListFused(p *Program, ip int, src ColumnSource) (next in
 	lc, served := ls.LoadListColumn(r.name, r.scope)
 	if !served || lc == nil || lc.N != s.n {
 		return 0, false, true
+	}
+	// A script charges the call or the `is` test for its inputs, as the per-record path does: the
+	// list's length plus one where the record holds one, and a long string operand's length. Billed
+	// per live lane before the call consumes the operand.
+	if s.script {
+		var x *Vec
+		if argc == 2 {
+			x = s.stack[s.depth-1]
+		}
+		for k := 0; k < s.n; k++ {
+			if !s.laneLive(k) {
+				continue
+			}
+			var w int64
+			if lc.Has(k) {
+				lo, hi := lc.Bounds(k)
+				w = int64(hi-lo) + 1
+			}
+			if x != nil {
+				w += cellWork(x, k)
+			}
+			if !s.chargeLane(k, w) {
+				return 0, true, false
+			}
+		}
 	}
 	if !s.listCall(fn, argc, lc) {
 		return 0, true, false

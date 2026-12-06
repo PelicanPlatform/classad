@@ -478,13 +478,11 @@ func applyBinop(ev *classad.Evaluator, op string, l, r classad.Value) (classad.V
 // or a long string does work in proportion to it -- sum walks every element, == compares every byte
 // -- for the one step its instruction is charged, so a loop of them over a capped list ran a full
 // budget for something like a hundred CPU-minutes. In a script each such call and operator is also
-// charged for its inputs: a list operand's footprint in eight-byte units (about one step an
-// element), a string operand's length in 64-byte units.
-//
-// Strings shorter than 64 bytes are free, and no vector element is a list, so over the attribute
-// values a vector holds the charge is almost always zero; where it is not, the vector executor
-// declines the batch to the per-record path rather than bill a per-element amount it has no place
-// for. An ordinary expression is never charged this way: it answers what classad.Eval answers.
+// charged for its inputs: a list operand's length plus one, a string operand's length in 64-byte
+// units. Both are functions of the operand's value alone, so the vector executor bills the same
+// amount per lane (see VecScratch.chargeLane), reading a string lane's length and a list column's
+// per-record bounds. An ordinary expression is never charged this way: it answers what
+// classad.Eval answers.
 
 // stringChargeBytes is how many bytes of a string operand cost one step.
 const stringChargeBytes = 64
@@ -497,7 +495,7 @@ func inputWork(v classad.Value) int {
 			return len(s) / stringChargeBytes
 		}
 	case v.IsList():
-		return int(min(v.Footprint()/8, int64(math.MaxInt32)))
+		return v.ListLen() + 1
 	}
 	return 0
 }
@@ -509,6 +507,17 @@ func inputsWork(args []classad.Value) int {
 		w = addWork(w, inputWork(a))
 	}
 	return w
+}
+
+// cellWork is inputWork for element i of a vector, which is never a list.
+func cellWork(v *Vec, i int) int64 {
+	if v.Mask || (rawSupported && v.Raw != nil) {
+		return 0
+	}
+	if st, _, str := v.Cell(i); st == VsString {
+		return int64(len(str) / stringChargeBytes)
+	}
+	return 0
 }
 
 // hasChargedString reports whether any of the first n elements of v is a string that inputWork

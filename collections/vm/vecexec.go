@@ -334,6 +334,11 @@ func (q *Query) VecEval(src ColumnSource, n int, scratch *VecScratch) (*Vec, boo
 func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecScratch, budget int64) (*Vec, bool) {
 	s.reset(n)
 	s.script = p.script
+	if s.laneDirty {
+		clear(s.laneWork)
+		s.laneDirty = false
+	}
+	s.maxLaneWork = 0
 	if p.hasLoopJump {
 		// A `break` or a `continue`. This executor reads control flow by REGION -- an If by the
 		// jumps that end its arms, a While by the back edge at its header -- and both of those
@@ -369,6 +374,7 @@ func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecS
 	if perRecord < 1 {
 		perRecord = 1
 	}
+	s.perRecord = perRecord
 	// Which columns are named more than once. Computed with the program, like the charge prefix, and
 	// rebuilt here only for a Program assembled by hand.
 	slots, nSlots := p.refSlots, p.nColSlots
@@ -439,10 +445,14 @@ func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecS
 			}
 		case OpBinop:
 			right, left := s.pop(), s.top()
-			// A script charges an operator for a string operand of 64 bytes or more, per record,
-			// and this executor bills per instruction; such a batch goes to the per-record path.
+			// A script charges an operator for a string operand of 64 bytes or more, per record:
+			// billed per live lane, before the kernel overwrites left.
 			if s.script && (hasChargedString(left, s.n) || hasChargedString(right, s.n)) {
-				return nil, false
+				for i := 0; i < s.n; i++ {
+					if s.laneLive(i) && !s.chargeLane(i, cellWork(left, i)+cellWork(right, i)) {
+						return nil, false
+					}
+				}
 			}
 			if !binopVec(ev, p.ops[in.A], left, right) {
 				return nil, false
@@ -613,6 +623,11 @@ func execVec(p *Program, ev *classad.Evaluator, src ColumnSource, n int, s *VecS
 	if s.depth != 1 || len(s.blends) != 0 || len(s.preds) != 0 || len(s.paths) != 0 || len(s.loops) != 0 {
 		return nil, false
 	}
+	// A record whose input charges and instructions together could pass its budget is the per-record
+	// path's to decide: it ends that record's run where this executor would have finished it.
+	if s.maxLaneWork > 0 && int64(vops[len(p.code)])+s.maxLaneWork > perRecord {
+		return nil, false
+	}
 	res := s.top()
 	s.applyFaults(res)
 	return res, true
@@ -627,7 +642,14 @@ type VecScratch struct {
 	// script is set for the evaluation of a script program, whose operators and calls are charged
 	// for their inputs (see inputWork). Set by execVec.
 	script bool
-	ev     *classad.Evaluator
+	// perRecord is one record's share of the batch budget, set by execVec.
+	perRecord int64
+	// laneWork is each lane's input charge so far this batch, and maxLaneWork the largest; laneWork
+	// is allocated and cleared only once a charge is billed (laneDirty). See chargeLane.
+	laneWork    []int64
+	maxLaneWork int64
+	laneDirty   bool
+	ev          *classad.Evaluator
 	// codeBits is OpMember's per-block bitset over a dictionary's codes (see memberCodes).
 	codeBits []uint64
 
@@ -1242,13 +1264,22 @@ func callFuncVec(ev *classad.Evaluator, f funcInfo, s *VecScratch) bool {
 		for j, a := range args {
 			vals[j] = a.valueData(i)
 		}
-		// A call reporting work beyond its one step declines the batch: the charge here is billed
-		// per instruction, and a per-element extra has no place in it. No call over vector elements
-		// reports any -- an element is a scalar, and only lists and long strings cost more -- so this
-		// is a guard rather than a path.
+		// Work beyond the call's one step -- a script's input charge for a long string -- is billed
+		// to each live lane the call ran for; a constant call ran for all of them. A result past the
+		// value cap declines the batch, and the per-record path ends the run.
 		v, work := applyFunc(ev, f, vals)
-		if work != 0 || !dst.setValueData(i, v) {
+		if work == workOverCap || !dst.setValueData(i, v) {
 			return false
+		}
+		if work != 0 && !allConst && s.laneLive(i) && !s.chargeLane(i, int64(work)) {
+			return false
+		}
+		if work != 0 && allConst {
+			for k := 0; k < dst.n; k++ {
+				if s.laneLive(k) && !s.chargeLane(k, int64(work)) {
+					return false
+				}
+			}
 		}
 	}
 	dst.Const = allConst
@@ -2076,3 +2107,26 @@ func (v *Vec) CopyElem(i int, src *Vec, j int) bool {
 
 // Len is the vector's element count.
 func (v *Vec) Len() int { return v.n }
+
+// laneLive reports whether record i is live in the region being executed.
+func (s *VecScratch) laneLive(i int) bool {
+	return s.liveAll || (i/64 < len(s.live) && s.live[i/64]>>(uint(i)%64)&1 != 0)
+}
+
+// chargeLane bills record i an input charge (see inputWork), as the per-record path would bill it,
+// into the batch charge. It reports false -- decline the batch -- once any record's input charges,
+// with the program's own instructions on top, could exceed its share of the budget: the per-record
+// path then runs that record out of budget exactly, where this executor could not.
+func (s *VecScratch) chargeLane(i int, w int64) bool {
+	if w == 0 {
+		return true
+	}
+	if len(s.laneWork) < s.n {
+		s.laneWork = make([]int64, s.n)
+	}
+	s.laneDirty = true
+	s.laneWork[i] += w
+	s.maxLaneWork = max(s.maxLaneWork, s.laneWork[i])
+	s.charge += w
+	return s.maxLaneWork <= s.perRecord/2
+}

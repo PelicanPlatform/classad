@@ -3,6 +3,8 @@ package vm
 import (
 	"strings"
 	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 // CLASSAD'S OWN BUILT-INS AND OPERATORS, IN A SCRIPT, ARE CHARGED FOR THEIR INPUTS. sum walks every
@@ -56,47 +58,81 @@ func TestExpressionsAreNotChargedForInputs(t *testing.T) {
 	}
 }
 
-// TestInputChargeAndTheVectorPath: a short string is free, so a script over short strings stays on
-// the vector path and its batch charge is the sum of the per-record charges; a long one declines the
-// batch to the per-record path.
-func TestInputChargeAndTheVectorPath(t *testing.T) {
-	src := vecCorpus()
-	n := len(src.recs)
-	sp := mustScript(t, "t = S\nresult = toUpper(t) == \"USER3\"\n")
+// vecChargeAgrees runs a script over a batch and requires the vector path to take it, to agree with
+// the per-record path value for value, and to bill the batch exactly the per-record charges' sum.
+func vecChargeAgrees(t *testing.T, label string, sp *ScriptProgram, src ColumnSource, ad func(int) *classad.ClassAd, n int) {
+	t.Helper()
 	var scratch VecScratch
 	got, ok := sp.VecEval(src, n, &scratch)
 	if !ok {
-		t.Fatal("a script over short strings declined the vector path")
+		t.Errorf("%s: declined the vector path", label)
+		return
 	}
 	var want int64
 	for i := 0; i < n; i++ {
-		if v := sp.Run(src.ad(i)); !sameValue(got.value(i), v) {
-			t.Errorf("record %d: vector %s != scalar %s", i, got.value(i), v)
+		if v := sp.Run(ad(i)); !sameValue(got.value(i), v) {
+			t.Errorf("%s record %d: vector %s != scalar %s", label, i, got.value(i), v)
 		}
-		want += int64(regSteps(sp.RegProgram(), src.ad(i)))
+		want += int64(regSteps(sp.RegProgram(), ad(i)))
 	}
 	if scratch.charge != want {
-		t.Errorf("vector batch charge %d, per-record charges sum to %d", scratch.charge, want)
-	}
-	long := newTestSource([]map[string]string{{"S": `"` + strings.Repeat("y", 100) + `"`}, {"S": `"z"`}})
-	if _, ok := sp.VecEval(long, 2, &VecScratch{}); ok {
-		t.Error("a script comparing a 100-byte string stayed on the vector path, which does not bill its input charge")
+		t.Errorf("%s: vector batch charge %d, per-record charges sum to %d", label, scratch.charge, want)
 	}
 }
 
-// TestScriptDoesNotFuseListBuiltins: the fused list-column loops bill a list built-in one step, and a
-// script charges it the list's length, so in a script the fusion is not taken; an expression keeps it.
-func TestScriptDoesNotFuseListBuiltins(t *testing.T) {
+// TestInputChargeOnTheVectorPath: long strings are billed per lane on the vector path rather than
+// declining it -- an operator, a call, a constant call, and a predicated arm, where only the lanes
+// that ran the arm are billed.
+func TestInputChargeOnTheVectorPath(t *testing.T) {
+	long := strings.Repeat("p", 150)
+	recs := []map[string]string{
+		{"S": `"` + long + `1"`, "A": "1"}, {"S": `"short"`, "A": "9"}, {"S": `"` + long + `"`, "A": "3"},
+		{"A": "7"}, {"S": `"` + strings.Repeat("q", 70) + `"`, "A": "5"},
+	}
+	src := newTestSource(recs)
+	for _, script := range []string{
+		"t = S\nresult = t == \"" + long + "1\"\n",
+		"t = S\nresult = size(toUpper(t))\n",
+		"result = size(toUpper(\"" + long + "\")) + A\n",
+		"x = 0\nif A > 4:\n    x = size(toLower(S))\nresult = x\n",
+		"n = 0\ni = 0\nwhile i < A:\n    n += size(S)\n    i += 1\nresult = n\n",
+	} {
+		vecChargeAgrees(t, script, mustScript(t, script), src, src.ad, len(recs))
+	}
+}
+
+// TestInputChargeOnFusedListColumns: a list built-in over a list column stays fused in a script and
+// bills each lane the list's length plus one, as the per-record path does.
+func TestInputChargeOnFusedListColumns(t *testing.T) {
 	src := listParityCorpus(t)
 	n := len(src.recs)
-	before := ListFusedCalls.Load()
-	if _, ok := mustScript(t, "result = size(MY.LI)\n").VecEval(src, n, &VecScratch{}); ok {
-		t.Error("a script's size() over a list column stayed on the vector path")
+	for _, script := range []string{
+		"t = size(MY.LI)\nresult = t > 1\n",
+		"result = member(1, MY.LI)\n",
+		"result = MY.LS is undefined\n",
+		"result = sum(MY.LR)\n",
+	} {
+		before := ListFusedCalls.Load()
+		vecChargeAgrees(t, script, mustScript(t, script), src, src.ad, n)
+		if ListFusedCalls.Load() == before {
+			t.Errorf("%q did not take the fused list path", script)
+		}
 	}
-	if ListFusedCalls.Load() != before {
-		t.Error("a script took the fused list path, which does not bill its input charge")
+}
+
+// TestInputChargePastTheBudgetDeclines: a record whose input charges could pass its budget is left
+// to the per-record path, which ends its run.
+func TestInputChargePastTheBudgetDeclines(t *testing.T) {
+	src := newTestSource([]map[string]string{{"S": `"` + strings.Repeat("r", 6400) + `"`}})
+	sp := mustScript(t, "n = 0\ni = 0\nwhile i < 100:\n    n += size(S)\n    i += 1\nresult = n\n")
+	perRecord := regSteps(sp.RegProgram(), src.ad(0))
+	if _, ok := sp.VecEval(src, 1, &VecScratch{}); !ok {
+		t.Fatalf("the vector path declined a record charged %d against %d", perRecord, DefaultStepBudget)
 	}
-	if !checkListParity(t, src, "size(LI) > 1") {
-		t.Error("an expression's size() over a list column no longer takes the fused path")
+	if _, ok := execVec(sp.Program(), (&VecScratch{}).evaluator(), src, 1, &VecScratch{}, int64(perRecord/2)); ok {
+		t.Errorf("a record charged %d finished on the vector path within a budget of %d", perRecord, perRecord/2)
+	}
+	if _, ok := sp.RunLimited(src.ad(0), perRecord/2); ok {
+		t.Errorf("the per-record path finished a record charged %d within %d", perRecord, perRecord/2)
 	}
 }

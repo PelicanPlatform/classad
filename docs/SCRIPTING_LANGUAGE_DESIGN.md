@@ -1838,14 +1838,19 @@ script built-ins, and that left the old ones: `sum`, `member`, `join`, `split`, 
 and `==`/`=?=` over long strings or lists all do O(n) work for one step, so a loop of `sum(L)` over a
 2^19-element list ran 1000 iterations in about 2 s on a million steps -- a full budget near a hundred
 CPU-minutes. In a script, every ClassAd call and operator also charges `inputWork` of its operands:
-a list's footprint in 8-byte units, a string's length in 64-byte units. It is the stack and register
-executors' charge alike; ordinary expressions are untouched (`funcInfo.script`, `Program.script`).
+a list's length plus one (`Value.ListLen`, which evaluates nothing), a string's length in 64-byte
+units. It is the stack and register executors' charge alike; ordinary expressions are untouched
+(`funcInfo.script`, `Program.script`).
 
-The vector executor stays exact by declining rather than billing: no `Vec` holds a list, and a string
-under 64 bytes is free, so a script over ordinary attribute values keeps the vector path with a batch
-charge equal to the per-record sum; a call or operator over a 64-byte-or-longer string declines the
-batch, and the fused list-column loops are not taken in a script, since they bill a list built-in
-one step.
+The vector executor bills the same amount per lane (`VecScratch.chargeLane`): a string lane's length
+for an operator or a call, and for the fused list-column loops each record's length from the
+column's bounds, all only for live lanes, so the batch charge equals the per-record sum
+(`TestInputChargeOnTheVectorPath`, `TestInputChargeOnFusedListColumns`). Declining instead was the
+first version, and it put ordinary script shapes on the per-record path at ten times the cost -- a
+78-byte path compared with `==`, `size(L) > 2` over a list column -- where the same constraints as
+plain expressions stayed vector. Exactness against the per-record BUDGET is kept by declining only
+when a record's input charges could pass it: more than half its share, or with the loop's
+instruction bound or the program's on top more than all of it.
 
 ### 11.3 Corrections — prose above that is now false
 

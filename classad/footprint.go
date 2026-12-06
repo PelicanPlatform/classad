@@ -30,6 +30,15 @@ func (v Value) Footprint() int64 {
 	return 8
 }
 
+// ListLen is the number of elements in a list value, without evaluating any of them, and 0 for any
+// other value.
+func (v Value) ListLen() int {
+	if v.valueType != ListValue {
+		return 0
+	}
+	return v.listLen()
+}
+
 func (ld *listData) footprintOf() int64 {
 	if c := ld.footprint.Load(); c != 0 {
 		return c - 1
