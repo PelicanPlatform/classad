@@ -200,7 +200,7 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 	// Where the read goes through an index (exprRowsReadPlan), a window is walked only for the
 	// records that index cannot rule out, and a window it rules out entirely is skipped before its
 	// columns are touched.
-	rp := c.exprRowsReadPlan(queryPlan{q: q, probes: q.Probes(), stats: er.stats})
+	rp := c.exprRowsReadPlan(c.newQueryPlan(q, nil, er.stats, er.redact))
 	ct := q.ReadsCurrentTime()
 	cs := &colScope{bc: st.cache, c: c}
 	resolver := cs.resolve
