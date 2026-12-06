@@ -296,7 +296,7 @@ func TestConvertOldToNewFormat(t *testing.T) {
 		{
 			name:     "with comments",
 			input:    "// Comment\nFoo = 3\nBar = \"hello\"",
-			expected: "[\n// Comment\nFoo = 3;\nBar = \"hello\";\n]",
+			expected: "[\nFoo = 3;\nBar = \"hello\";\n]",
 		},
 		{
 			name:     "empty input",
@@ -317,5 +317,69 @@ func TestConvertOldToNewFormat(t *testing.T) {
 				t.Errorf("convertOldToNewFormat() = %q, expected %q", result, tt.expected)
 			}
 		})
+	}
+}
+
+// TestParseOldCommentsRespectStrings: a comment marker inside a string literal or a quoted name is
+// part of it, wherever the line sits; real comments -- block comments on one line, across lines and
+// after an assignment, "//" after an assignment, "#" lines -- are removed without taking the
+// separator of the line they share.
+func TestParseOldCommentsRespectStrings(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        map[string]string // attribute -> its value's String()
+	}{
+		{"block open in a string", "A = \"/* not a comment\"\nB = 2", map[string]string{"A": `"/* not a comment"`, "B": "2"}},
+		{"block close in a string", "A = \"not */ a comment\"\nB = 2", map[string]string{"A": `"not */ a comment"`, "B": "2"}},
+		{"both in strings", "A = \"/*\"\nB = \"*/\"\nC = 3", map[string]string{"A": `"/*"`, "B": `"*/"`, "C": "3"}},
+		{"line comment in a string", "A = \"// x\"\nB = 2", map[string]string{"A": `"// x"`, "B": "2"}},
+		{"glob path", "Path = \"/data/*\"\nN = 1", map[string]string{"Path": `"/data/*"`, "N": "1"}},
+		{"quoted name", "A = 'x/*y' + 1\nB = 2", map[string]string{"B": "2"}},
+		{"escaped quote then marker", "A = \"a\\\"/* b\"\nB = 2", map[string]string{"A": `"a\"/* b"`, "B": "2"}},
+		{"trailing block comment", "A = 1 /* note */\nB = 2", map[string]string{"A": "1", "B": "2"}},
+		{"trailing line comment", "A = 1 // note\nB = 2", map[string]string{"A": "1", "B": "2"}},
+		{"block across lines", "A = 1 /* starts\nstill comment\nends */ B = 2\nC = 3", map[string]string{"A": "1", "B": "2", "C": "3"}},
+		{"block between tokens", "A = 1 /* c */ + 2\nB = 2", map[string]string{"A": "(1 + 2)", "B": "2"}},
+		{"hash line", "# comment\nA = 1", map[string]string{"A": "1"}},
+		{"leading block", "/* header */\nA = \"x\"", map[string]string{"A": `"x"`}},
+		{"division is not a comment", "A = 6 / 3\nB = 2", map[string]string{"A": "(6 / 3)", "B": "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ad, err := ParseOldClassAd(tc.input)
+			if err != nil {
+				t.Fatalf("ParseOldClassAd(%q): %v", tc.input, err)
+			}
+			got := map[string]string{}
+			for _, a := range ad.Attributes {
+				got[a.Name] = a.Value.String()
+			}
+			for name, want := range tc.want {
+				if got[name] != want {
+					t.Errorf("%s = %q, want %q (ad %v)", name, got[name], want, ad)
+				}
+			}
+		})
+	}
+}
+
+// TestParseOldStringEndingInBackslash: the old format escapes only the delimiter, so a string ending
+// in a backslash is written `"x\"` and read as that at the end of its line -- not as an escaped quote
+// running into the next line.
+func TestParseOldStringEndingInBackslash(t *testing.T) {
+	ad, err := ParseOldClassAd("A = \"back\\\"\nB = \"\\\"\nC = 3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"A": "back\\", "B": "\\"}
+	for _, a := range ad.Attributes {
+		if w, ok := want[a.Name]; ok {
+			s, isStr := a.Value.(*ast.StringLiteral)
+			if !isStr || s.Value != w {
+				t.Errorf("%s = %v, want the string %q", a.Name, a.Value, w)
+			}
+		}
+	}
+	if len(ad.Attributes) != 3 {
+		t.Errorf("read %d attributes, want 3: %v", len(ad.Attributes), ad)
 	}
 }

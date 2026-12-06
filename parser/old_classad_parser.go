@@ -55,34 +55,18 @@ func convertOldToNewFormat(input string) string {
 	var result strings.Builder
 	result.WriteString("[\n")
 
-	lines := strings.Split(input, "\n")
 	inBlockComment := false
+	for _, line := range strings.Split(input, "\n") {
+		// Comments are removed before the line is looked at, and only where they are comments: a
+		// "/*", "*/" or "//" inside a string literal is part of the string. Deciding by
+		// strings.Contains read `A = "/* x"` as opening a block comment, which swallowed the ';'
+		// of every line after it.
+		var code string
+		code, inBlockComment = stripOldComments(line, inBlockComment)
+		trimmed := strings.TrimSpace(code)
 
-	for _, line := range lines {
-		// Handle block comments
-		if strings.Contains(line, "/*") {
-			inBlockComment = true
-		}
-		if inBlockComment {
-			result.WriteString(line)
-			result.WriteString("\n")
-			if strings.Contains(line, "*/") {
-				inBlockComment = false
-			}
-			continue
-		}
-
-		trimmed := strings.TrimSpace(line)
-
-		// Skip empty lines
-		if trimmed == "" {
-			continue
-		}
-
-		// Skip comment-only lines
-		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
-			result.WriteString(line)
-			result.WriteString("\n")
+		// Skip empty and comment-only lines ("#" starts one in the old format).
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 
@@ -101,21 +85,80 @@ func convertOldToNewFormat(input string) string {
 				name := strings.TrimSpace(trimmed[:eq])
 				stmt = ast.QuoteAttributeName(name) + " " + trimmed[eq:]
 			}
-			// Add the line with a semicolon if it doesn't already have one
-			if !strings.HasSuffix(stmt, ";") {
+			// Add the line with a semicolon if it doesn't already have one. A line ending in a
+			// backslash and the closing quote is a string ending in a backslash (the old format
+			// escapes only the delimiter, and the lexer reads `\"` at the end of a line as that);
+			// the semicolon goes on the next line, so the quote is still at the end of one.
+			switch {
+			case strings.HasSuffix(stmt, `\"`), strings.HasSuffix(stmt, `\'`):
+				result.WriteString(stmt)
+				result.WriteString("\n;\n")
+			case !strings.HasSuffix(stmt, ";"):
 				result.WriteString(stmt)
 				result.WriteString(";\n")
-			} else {
+			default:
 				result.WriteString(stmt)
 				result.WriteString("\n")
 			}
 		} else {
 			// Non-assignment line, keep as is (might be part of multi-line expression)
-			result.WriteString(line)
+			result.WriteString(code)
 			result.WriteString("\n")
 		}
 	}
 
 	result.WriteString("]")
 	return result.String()
+}
+
+// stripOldComments returns line with its comments removed -- a block comment, which may have begun
+// on an earlier line (inBlock) and may run past this one (the second result), and a "//" comment
+// to the end of the line -- leaving string literals and quoted names whole. A literal is delimited
+// as the old-format lexer delimits it (scanStringOld): a backslash before the delimiter escapes it
+// unless the line ends there, and a literal still open at the end of the line holds the rest of it.
+func stripOldComments(line string, inBlock bool) (string, bool) {
+	if !inBlock && strings.IndexByte(line, '/') < 0 {
+		return line, false // no comment can start here: the common case, unchanged
+	}
+	var b strings.Builder
+	for i := 0; i < len(line); {
+		if inBlock {
+			end := strings.Index(line[i:], "*/")
+			if end < 0 {
+				return b.String(), true
+			}
+			i += end + 2
+			inBlock = false
+			b.WriteByte(' ') // a comment separates the tokens either side of it
+			continue
+		}
+		switch c := line[i]; {
+		case c == '"' || c == '\'':
+			j := i + 1
+			for j < len(line) {
+				if line[j] == '\\' && j+1 < len(line) && line[j+1] == c && j+2 < len(line) {
+					j += 2
+					continue
+				}
+				if line[j] == c {
+					break
+				}
+				j++
+			}
+			if j < len(line) {
+				j++ // the closing delimiter
+			}
+			b.WriteString(line[i:j])
+			i = j
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			return b.String(), false
+		case c == '/' && i+1 < len(line) && line[i+1] == '*':
+			inBlock = true
+			i += 2
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), inBlock
 }
