@@ -91,9 +91,8 @@ func TestExactQuantileSemantics(t *testing.T) {
 // the values that fit -- on the vectorized rung and on the scan alike.
 func TestExactQuantileCapRefuses(t *testing.T) {
 	f := newVecAggFixture(t, 600, 0)
-	old := MaxQuantileValues
-	MaxQuantileValues = 100
-	defer func() { MaxQuantileValues = old }()
+	old := SetMaxQuantileValues(100)
+	defer SetMaxQuantileValues(old)
 	aggs := []AggSpec{{Func: AggMedian, Arg: "Wall"}}
 	if _, err := f.arch.AggregateColsStats("true", nil, aggs, nil); !errors.Is(err, ErrQuantileValuesCap) {
 		t.Errorf("archive: err %v, want ErrQuantileValuesCap", err)
@@ -345,5 +344,85 @@ func TestMomentsMerge(t *testing.T) {
 	y, _ := whole.stddev().NumberValue()
 	if math.Abs(x-y) > 1e-9*y {
 		t.Errorf("merged stddev %v, single pass %v", x, y)
+	}
+}
+
+// TestExactQuantileRankAndOrder: a decimal fraction lands on its decimal rank, and integers past
+// 2^53 keep their order and type.
+func TestExactQuantileRankAndOrder(t *testing.T) {
+	var hundred []any
+	for i := 0; i < 100; i++ {
+		hundred = append(hundred, i)
+	}
+	for p, want := range map[float64]string{0.29: "29", 0.57: "57", 0.5: "50", 0.999: "99", 0.01: "1"} {
+		if got := ValueText(reduceOne(t, AggSpec{Func: AggPercentile, Param: p}, qvals(hundred...))); got != want {
+			t.Errorf("PERCENTILE(0..99, %v) = %s, want %s", p, got, want)
+		}
+	}
+	big := []classad.Value{classad.NewIntValue(1<<53 + 1), classad.NewIntValue(1 << 53)}
+	if got := reduceOne(t, AggSpec{Func: AggPercentile, Param: 0}, big); ValueText(got) != fmt.Sprint(int64(1<<53)) {
+		t.Errorf("PERCENTILE(x, 0) of {2^53+1, 2^53} = %v", got)
+	}
+	ns := []classad.Value{classad.NewIntValue(1733400000000000001), classad.NewIntValue(1733400000000000000),
+		classad.NewIntValue(1733400000000000002)}
+	if got := reduceOne(t, AggSpec{Func: AggMedian}, ns); !got.IsInteger() || ValueText(got) != "1733400000000000001" {
+		t.Errorf("MEDIAN of three nanosecond timestamps = %v", got)
+	}
+	// An integral real beside an integer it equals as a float but not exactly.
+	mixed := []classad.Value{classad.NewIntValue(1<<53 + 1), classad.NewRealValue(1 << 53)}
+	if got := reduceOne(t, AggSpec{Func: AggPercentile, Param: 0}, mixed); !got.IsReal() {
+		t.Errorf("PERCENTILE(x, 0) of {2^53+1, 2.0^53} = %v, want the real", got)
+	}
+}
+
+// TestStddevLargeOffset: values far from zero keep their deviation (timestamps).
+func TestStddevLargeOffset(t *testing.T) {
+	for _, off := range []float64{0, 1e6, 1e8, 1e9, 1.7e9, 1.7e18} {
+		var vals []classad.Value
+		for i := 0; i < 999; i++ {
+			vals = append(vals, classad.NewRealValue(off+float64(i%3)*1000))
+		}
+		f, _ := reduceOne(t, AggSpec{Func: AggStddev}, vals).RealValue()
+		want := 1000 * math.Sqrt(666.0/998)
+		if off >= 1e18 {
+			continue // past float64's integer precision the offsets themselves round
+		}
+		if math.Abs(f-want) > 1e-6*want {
+			t.Errorf("STDDEV of %g + {0,1000,2000}: %v, want %v", off, f, want)
+		}
+	}
+	var c []classad.Value
+	for i := 0; i < 1000; i++ {
+		c = append(c, classad.NewRealValue(1.7e9+0.1))
+	}
+	if f, _ := reduceOne(t, AggSpec{Func: AggStddev}, c).RealValue(); f != 0 {
+		t.Errorf("STDDEV of a constant column = %v, want 0", f)
+	}
+}
+
+// TestApproxQuantileTinyValues: the relative error holds for magnitudes far below 1.
+func TestApproxQuantileTinyValues(t *testing.T) {
+	for _, scale := range []float64{1e-13, 1e-100, 1e-300} {
+		var vals []classad.Value
+		for i := 1; i <= 101; i++ {
+			vals = append(vals, classad.NewRealValue(float64(i)*scale))
+		}
+		got, _ := reduceOne(t, AggSpec{Func: AggApproxMedian}, vals).RealValue()
+		if want := 51 * scale; math.Abs(got-want) > ApproxQuantileRelErr*want {
+			t.Errorf("APPROX_MEDIAN of k*%g = %v, want %v within 1%%", scale, got, want)
+		}
+	}
+}
+
+// TestDistributionNamesReserved: a registered aggregate cannot take a built-in distribution
+// aggregate's name, which a query would resolve to the built-in.
+func TestDistributionNamesReserved(t *testing.T) {
+	for _, name := range []string{"median", "PERCENTILE", "Approx_Median", "approx_percentile", "stddev"} {
+		if err := RegisterAggregate(name, ladderSumScanAgg{}); !errors.Is(err, ErrBadAggregate) {
+			t.Errorf("RegisterAggregate(%q): %v, want ErrBadAggregate", name, err)
+		}
+		if err := ReplaceAggregate(name, ladderSumScanAgg{}); !errors.Is(err, ErrBadAggregate) {
+			t.Errorf("ReplaceAggregate(%q): %v, want ErrBadAggregate", name, err)
+		}
 	}
 }

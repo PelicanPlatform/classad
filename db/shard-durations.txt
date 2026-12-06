@@ -57,6 +57,7 @@
 0.0 TestApproxCountDistinctSkipsUndefined
 0.0 TestApproxCountDistinctStar
 0.0 TestApproxCountDistinctTimeSeries
+0.0 TestApproxQuantileTinyValues
 0.1 TestArchiveAddHotAttrsPersistsAsHuman
 1.8 TestArchiveAggregateColsStats
 2.2 TestArchiveAggregateMatchesBruteForce
@@ -310,6 +311,7 @@
 0.0 TestDeriveKeysDistinctRows
 0.0 TestDeriveKeysRefusesCollidingRows
 2.5 TestDistributionAggregatesVectorized
+0.0 TestDistributionNamesReserved
 0.6 TestDropTableDoesNotWaitForReaders
 9.9 TestDropTableUnderReaders
 0.0 TestDropTableUnderReadersChild
@@ -324,6 +326,7 @@
 1.4 TestEvalConstraintCountsCorrectly
 0.0 TestEveryAccumulatorStartsFromTheIdentity
 0.6 TestExactQuantileCapRefuses
+0.0 TestExactQuantileRankAndOrder
 0.0 TestExactQuantileSemantics
 4.8 TestExplainJoinAgreesWithTheJoinItDescribes
 4.8 TestExplainJoinBoundIsAboveWhatAProbeLeavesHeld
@@ -595,6 +598,7 @@
 0.2 TestSpliceIsTakenForTheOrdinaryShape
 0.3 TestSplicedRowDecodesAsTheCompositeDoes
 0.0 TestStatsCountWhatTheQueryDid
+0.0 TestStddevLargeOffset
 0.0 TestSystemKeyHiddenFromClientButDurable
 0.0 TestTableConfigCarriesTheDefault
 0.0 TestTableConfigCarriesTheOverride

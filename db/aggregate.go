@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/vm"
@@ -125,9 +126,12 @@ const (
 	// AggMedian is the exact median, as Python's statistics.median computes it: the middle
 	// value of the sorted numbers, or the mean of the middle two for an even count (a real).
 	// AggPercentile is the exact value ranked floor(Param*n) in the sorted numbers, the rank
-	// clamped to [0, n-1]; Param is the fraction, 0.25 for the first quartile. Both keep every
-	// number of the group until the end, bounded by MaxQuantileValues per query: a query past
-	// it is REFUSED (ErrQuantileValuesCap), never answered from a sample.
+	// clamped to [0, n-1]; Param is the fraction, 0.25 for the first quartile, and a product
+	// within a billionth of an integer is that integer, so a decimal fraction (0.29 of 100) lands
+	// on its decimal rank (29) despite its binary spelling. Integers are ordered as integers, so
+	// values past 2^53 keep their order. Both keep every number of the group, unboxed (nine
+	// bytes each), until the end, bounded by MaxQuantileValues() per query: a query past it is
+	// REFUSED (ErrQuantileValuesCap), never answered from a sample.
 	AggMedian
 	AggPercentile
 	// AggApproxMedian and AggApproxPercentile answer the same ranks from a mergeable sketch
@@ -136,8 +140,10 @@ const (
 	// middle value, not the mean of the two.
 	AggApproxMedian
 	AggApproxPercentile
-	// AggStddev is the sample standard deviation, sqrt((Σx² - (Σx)²/n) / (n-1)), from the
-	// count, sum and sum of squares; undefined for fewer than two numbers.
+	// AggStddev is the sample standard deviation, sqrt(Σ(x-mean)² / (n-1)), accumulated as the
+	// count, mean and sum of squared deviations (Welford, merged by Chan's rule): the stable
+	// form of (n, Σx, Σx²), which cancels to 0 for values far from zero (timestamps).
+	// Undefined for fewer than two numbers.
 	AggStddev
 )
 
@@ -147,12 +153,31 @@ func (f AggFunc) takesParam() bool { return f == AggPercentile || f == AggApprox
 // TakesParam reports whether f takes a second, constant argument (AggSpec.Param).
 func (f AggFunc) TakesParam() bool { return f.takesParam() }
 
-// MaxQuantileValues bounds the numbers the exact distribution aggregates (AggMedian,
-// AggPercentile) keep across one query. A variable so a test can lower it.
-var MaxQuantileValues = 10_000_000
+// maxQuantileValues bounds the numbers the exact distribution aggregates (AggMedian,
+// AggPercentile) keep across one query; see SetMaxQuantileValues.
+var maxQuantileValues atomic.Int64
+
+func init() { maxQuantileValues.Store(DefaultMaxQuantileValues) }
+
+// DefaultMaxQuantileValues is the default bound on the numbers one query's exact medians and
+// percentiles keep: 10M values, about 90 MB unboxed.
+const DefaultMaxQuantileValues = 10_000_000
+
+// MaxQuantileValues reports the bound SetMaxQuantileValues set.
+func MaxQuantileValues() int { return int(maxQuantileValues.Load()) }
+
+// SetMaxQuantileValues sets the bound on the numbers one query's exact medians and percentiles
+// keep, process-wide (a server sets it from its configuration), and returns the previous one. n
+// <= 0 restores the default.
+func SetMaxQuantileValues(n int) int {
+	if n <= 0 {
+		n = DefaultMaxQuantileValues
+	}
+	return int(maxQuantileValues.Swap(int64(n)))
+}
 
 // ErrQuantileValuesCap reports an exact median or percentile asked over more numbers than
-// MaxQuantileValues. The approximate forms answer the same question in bounded memory.
+// MaxQuantileValues(). The approximate forms answer the same question in bounded memory.
 var ErrQuantileValuesCap = errors.New("an exact MEDIAN/PERCENTILE would keep more values than it may")
 
 // ErrListAggregateNeedsBound reports a list-valued aggregate asked for where no bound on it
@@ -627,7 +652,7 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 	// allocating a slice per row; a group keeps its own copy only when created.
 	groups := map[string]*groupState{}
 	var order []string
-	quantileKept := 0
+	quantileKept, quantileCap := 0, MaxQuantileValues()
 	scratch := make([]string, nGroup)
 	rowGroup := make([]classad.Value, nGroup) // this row's value of each group column
 	for vals := range seq {
@@ -694,9 +719,9 @@ func aggregateValues(seq iter.Seq[[]classad.Value], attrs []string, groupCols []
 				// An exact median or percentile kept one more number: refuse past the cap
 				// rather than truncate, before the memory is spent.
 				quantileKept++
-				if quantileKept > MaxQuantileValues {
+				if quantileKept > quantileCap {
 					return nil, fmt.Errorf("%w (%d); use APPROX_MEDIAN / APPROX_PERCENTILE, "+
-						"or narrow the query", ErrQuantileValuesCap, MaxQuantileValues)
+						"or narrow the query", ErrQuantileValuesCap, quantileCap)
 				}
 			}
 		}
@@ -806,6 +831,8 @@ type aggAcc struct {
 	// sketch is the approximate distribution aggregates' state, and moments AggStddev's.
 	sketch  *quantileSketch
 	moments moments
+	// exact is the exact distribution aggregates' numbers, unboxed.
+	exact exactNums
 	// elided counts the values a bounded aggregate did not keep (AggList past its cap).
 	// Counted rather than merely dropped, because a cut list and a short one are the same
 	// bytes and the caller has to be able to tell them apart.
@@ -858,8 +885,7 @@ func (a *aggAcc) update(spec AggSpec, v classad.Value, maxList int) bool {
 			a.approx.addText(GroupValueText(v))
 		}
 	case AggMedian, AggPercentile:
-		if v.IsInteger() || v.IsReal() {
-			a.vals = append(a.vals, v)
+		if a.exact.add(v) {
 			return true
 		}
 	case AggApproxMedian, AggApproxPercentile:
@@ -953,9 +979,9 @@ func (a *aggAcc) resultValue(spec AggSpec) classad.Value {
 	case AggUser:
 		return a.user.Result()
 	case AggMedian:
-		return exactQuantile(a.vals, 0, true)
+		return a.exact.quantile(0, true)
 	case AggPercentile:
-		return exactQuantile(a.vals, spec.Param, false)
+		return a.exact.quantile(spec.Param, false)
 	case AggApproxMedian:
 		return a.sketch.quantile(0.5)
 	case AggApproxPercentile:

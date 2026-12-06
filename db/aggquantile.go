@@ -24,97 +24,197 @@ func quantileNumber(v classad.Value) (float64, bool) {
 	return 0, false
 }
 
-// exactQuantile answers AggMedian (median=true) or AggPercentile(p) over vals, every one an
-// integer or a real. The value ranked floor(p*n) keeps its own type; a median of an even count is
-// the mean of the middle two, a real, as statistics.median gives it. Undefined for no values.
-//
-// The order is numeric, ties broken by the values' kinds so equal numbers of different kinds sort
-// the same way every time; a NaN sorts first, as sort.Float64s puts it.
-func exactQuantile(vals []classad.Value, p float64, median bool) classad.Value {
-	n := len(vals)
+// exactNums is the exact distribution aggregates' state: every number of the group, UNBOXED -- the
+// integer, or a real's bits, and which it was -- so a kept value costs nine bytes rather than a
+// classad.Value's, and an integer keeps its exact order and type.
+type exactNums struct {
+	bits []uint64 // int64, or math.Float64bits of a real
+	real []bool
+}
+
+// add keeps v when it is an integer or a real, and reports whether it did.
+func (e *exactNums) add(v classad.Value) bool {
+	switch {
+	case v.IsInteger():
+		i, err := v.IntValue()
+		if err != nil {
+			return false
+		}
+		e.bits = append(e.bits, uint64(i))
+		e.real = append(e.real, false)
+	case v.IsReal():
+		f, err := v.RealValue()
+		if err != nil {
+			return false
+		}
+		e.bits = append(e.bits, math.Float64bits(f))
+		e.real = append(e.real, true)
+	default:
+		return false
+	}
+	return true
+}
+
+func (e *exactNums) Len() int { return len(e.bits) }
+
+func (e *exactNums) Swap(i, j int) {
+	e.bits[i], e.bits[j] = e.bits[j], e.bits[i]
+	e.real[i], e.real[j] = e.real[j], e.real[i]
+}
+
+// Less orders numerically and exactly: two integers as integers, a real against an integer by
+// value with an integral real compared as an integer, a NaN first (as sort.Float64s puts it), and
+// equal values with the integer first, so ties sort the same way every time.
+func (e *exactNums) Less(i, j int) bool {
+	return cmpExact(e.bits[i], e.real[i], e.bits[j], e.real[j]) < 0
+}
+
+func cmpExact(a uint64, ar bool, b uint64, br bool) int {
+	switch {
+	case !ar && !br:
+		return cmpInt(int64(a), int64(b))
+	case ar && br:
+		x, y := math.Float64frombits(a), math.Float64frombits(b)
+		switch {
+		case math.IsNaN(x) || math.IsNaN(y):
+			return boolCmp(!math.IsNaN(x), !math.IsNaN(y))
+		case x < y:
+			return -1
+		case x > y:
+			return 1
+		}
+		return 0
+	case ar:
+		return -cmpExact(b, br, a, ar)
+	}
+	// a is an integer, b a real.
+	i, f := int64(a), math.Float64frombits(b)
+	switch {
+	case math.IsNaN(f):
+		return 1
+	case float64(i) < f:
+		return -1
+	case float64(i) > f:
+		return 1
+	}
+	// Equal as floats: f is integral. Compare exactly where it fits an int64.
+	if f >= -9.223372036854775e18 && f < 9.223372036854775e18 {
+		if c := cmpInt(i, int64(f)); c != 0 {
+			return c
+		}
+	}
+	return -1 // equal: the integer first
+}
+
+func cmpInt(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func boolCmp(a, b bool) int { // false (a NaN) before true
+	switch {
+	case a == b:
+		return 0
+	case !a:
+		return -1
+	}
+	return 1
+}
+
+func (e *exactNums) value(k int) classad.Value {
+	if e.real[k] {
+		return classad.NewRealValue(math.Float64frombits(e.bits[k]))
+	}
+	return classad.NewIntValue(int64(e.bits[k]))
+}
+
+func (e *exactNums) number(k int) float64 {
+	if e.real[k] {
+		return math.Float64frombits(e.bits[k])
+	}
+	return float64(int64(e.bits[k]))
+}
+
+// quantile answers AggMedian (median=true) or AggPercentile(p). The value ranked quantileRank
+// keeps its own type; a median of an even count is the mean of the middle two, a real, as
+// statistics.median gives it. Undefined for no values. It sorts the kept numbers in place.
+func (e *exactNums) quantile(p float64, median bool) classad.Value {
+	n := e.Len()
 	if n == 0 {
 		return classad.NewUndefinedValue()
 	}
-	nums := make([]float64, n)
-	for i, v := range vals {
-		nums[i], _ = quantileNumber(v)
-	}
-	idx := make([]int, n)
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.SliceStable(idx, func(a, b int) bool {
-		x, y := nums[idx[a]], nums[idx[b]]
-		switch {
-		case math.IsNaN(x) || math.IsNaN(y):
-			return math.IsNaN(x) && !math.IsNaN(y)
-		case x != y:
-			return x < y
-		}
-		return vals[idx[a]].IsInteger() && !vals[idx[b]].IsInteger()
-	})
+	sort.Stable(e)
 	if median {
 		if n%2 == 1 {
-			return vals[idx[n/2]]
+			return e.value(n / 2)
 		}
-		return classad.NewRealValue((nums[idx[n/2-1]] + nums[idx[n/2]]) / 2)
+		return classad.NewRealValue((e.number(n/2-1) + e.number(n/2)) / 2)
 	}
-	return vals[idx[quantileRank(p, n)]]
+	return e.value(quantileRank(p, n))
 }
 
-// quantileRank is floor(p*n) clamped to [0, n-1].
+// quantileRank is floor(p*n) clamped to [0, n-1]. A product within a billionth (relatively) of an
+// integer is that integer: p is a decimal fraction spelled in binary, so 0.29*100 computes as
+// 28.999999999999996 and means 29.
 func quantileRank(p float64, n int) int {
-	r := int(math.Floor(p * float64(n)))
-	if r < 0 {
-		r = 0
+	x := p * float64(n)
+	r := math.Floor(x)
+	if near := math.Round(x); math.Abs(x-near) <= 1e-9*math.Max(1, math.Abs(x)) {
+		r = near
 	}
-	if r > n-1 {
-		r = n - 1
+	rank := int(r)
+	if rank < 0 {
+		rank = 0
 	}
-	return r
+	if rank > n-1 {
+		rank = n - 1
+	}
+	return rank
 }
 
-// moments is AggStddev's state: the count, sum and sum of squares, each sum compensated
-// (Neumaier) so the answer does not depend on how the values were added up beyond the last bits.
-// Two states merge by adding their fields.
+// moments is AggStddev's state: the count, the mean and the sum of squared deviations from it
+// (Welford). Two states merge by Chan's rule. Unlike (n, Σx, Σx²) it does not cancel for values
+// far from zero: offset+{0,1,2} at offset 1.7e9 keeps its deviation.
 type moments struct {
-	n             int64
-	sum, sumC     float64
-	sumSq, sumSqC float64
+	n    int64
+	mean float64
+	m2   float64
 }
 
 func (m *moments) add(x float64) {
 	m.n++
-	m.sum, m.sumC = neumaier(m.sum, m.sumC, x)
-	m.sumSq, m.sumSqC = neumaier(m.sumSq, m.sumSqC, x*x)
+	d := x - m.mean
+	m.mean += d / float64(m.n)
+	m.m2 += d * (x - m.mean)
 }
 
 func (m *moments) merge(o moments) {
-	m.n += o.n
-	m.sum, m.sumC = neumaier(m.sum, m.sumC+o.sumC, o.sum)
-	m.sumSq, m.sumSqC = neumaier(m.sumSq, m.sumSqC+o.sumSqC, o.sumSq)
-}
-
-// neumaier adds x to the compensated sum (s, c).
-func neumaier(s, c, x float64) (float64, float64) {
-	t := s + x
-	if math.Abs(s) >= math.Abs(x) {
-		c += (s - t) + x
-	} else {
-		c += (x - t) + s
+	if o.n == 0 {
+		return
 	}
-	return t, c
+	if m.n == 0 {
+		*m = o
+		return
+	}
+	n := m.n + o.n
+	d := o.mean - m.mean
+	m.mean += d * float64(o.n) / float64(n)
+	m.m2 += o.m2 + d*d*float64(m.n)*float64(o.n)/float64(n)
+	m.n = n
 }
 
 func (m *moments) stddev() classad.Value {
 	if m.n < 2 {
 		return classad.NewUndefinedValue()
 	}
-	n := float64(m.n)
-	sum, sq := m.sum+m.sumC, m.sumSq+m.sumSqC
-	v := (sq - sum*sum/n) / (n - 1)
+	v := m.m2 / float64(m.n-1)
 	if v < 0 {
-		v = 0 // cancellation in a constant column
+		v = 0
 	}
 	return classad.NewRealValue(math.Sqrt(v))
 }
@@ -145,7 +245,9 @@ const (
 	// ranked floor(p*n), unless the store folded (see above).
 	ApproxQuantileRelErr = 0.01
 	quantileMaxBins      = 4096
-	quantileMinIndexable = 1e-12
+	// quantileMinIndexable is the smallest positive normal float64: every magnitude at or above it
+	// has a bucket, so the relative-error bound holds down to it, and only subnormals count as 0.
+	quantileMinIndexable = 2.2250738585072014e-308
 )
 
 var (
@@ -237,6 +339,13 @@ func (q *quantileSketch) add(x float64) {
 }
 
 // merge folds o into q. The result does not depend on the order of merges (see THE SKETCH).
+//
+// NOTHING CALLS IT YET. The reduce engine is single-pass: aggregateValues folds one row sequence,
+// and the vectorized columnar pass feeds it rows in sequence rather than combining per-window
+// partial states. dbrpc carries rendered result cells, not accumulator states, so a federation hub
+// cannot combine spokes' sketches either. merge is the combine a partial-state path will need, and
+// the order-independence the sketch was chosen for is the property such a path depends on;
+// TestQuantileSketchMergeIsOrderFree pins it for that caller. moments.merge is in the same state.
 func (q *quantileSketch) merge(o *quantileSketch) {
 	if o == nil {
 		return
