@@ -61,8 +61,9 @@ func EvalAd(src string) (encoded string, parsed bool) {
 }
 
 // EvalAdOld is EvalAd for the OLD-ClassAd wire format (the newline-separated, unbracketed
-// syntax daemons advertise): it parses src via ClassAdParser::SetOldClassAd(true), whose
-// string literals get no escape processing, and returns the canonical encoding of the
+// syntax daemons advertise): it reads src line by line as HTCondor's old-ad readers do
+// (ClassAd::InsertLongFormAttrValue per line, each value parsed with SetOldClassAd(true), whose
+// string literals get no escape processing), and returns the canonical encoding of the
 // evaluated ad. This is the reference the Go engine's ParseOld is compared against.
 func EvalAdOld(src string) (encoded string, parsed bool) {
 	cppMu.Lock()

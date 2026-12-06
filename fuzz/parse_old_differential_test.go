@@ -7,7 +7,8 @@
 // (Lexer::tokenizeStringOld), was never differentially tested. That blind spot is how the
 // OSIssue = "\S" divergence shipped: C++ accepted it, Go's ParseOld rejected it, and the
 // error dropped the whole ad. This target parses each input with BOTH old-ClassAd parsers
-// (classad.ParseOld vs libclassad SetOldClassAd(true)) and fails on disagreement.
+// (classad.ParseOld vs libclassad's line reader, InsertLongFormAttrValue with SetOldClassAd(true))
+// and fails on disagreement.
 //
 // Run:
 //
@@ -35,8 +36,8 @@ var oldStringSeeds = []string{
 	`x\\y`,            // double backslash in the middle
 	`tab\there`,       // a recognized C escape, kept literal in old mode
 	``,                // empty string
-	`\`,               // a lone trailing backslash (escapes the closing quote in C++)
-	`\\`,              // backslash-backslash before the quote
+	`\`,               // a lone trailing backslash: `\"` ending the line ends the string with a backslash
+	`\\`,              // backslash-backslash before the quote, likewise
 }
 
 // knownOldParseDelta reports whether an old-ClassAd parse-level disagreement is an
@@ -87,12 +88,6 @@ func FuzzParseOldClassAdDifferential(f *testing.F) {
 		// representable on the wire and only exercises the line-based old->new conversion's
 		// structural recovery, not string-escape lexing; skip it.
 		if strings.ContainsAny(s, "\n\r") {
-			t.Skip()
-		}
-		// A block-comment marker in the content trips the line-based conversion's comment
-		// handling (both engines' convertOldToNewFormat), again a structural artifact rather
-		// than string lexing.
-		if strings.Contains(s, "/*") || strings.Contains(s, "*/") {
 			t.Skip()
 		}
 		// Wrap the fuzzer bytes as one old-ClassAd string-valued attribute, so what varies is
