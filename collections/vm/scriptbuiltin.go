@@ -165,11 +165,92 @@ func applyFunc(ev *classad.Evaluator, f funcInfo, args []classad.Value) (classad
 	if f.fn != nil {
 		return produced(f.fn(ev, args))
 	}
+	if f.script && f.name == "split" {
+		if v, work, ok := scriptSplit(args); ok {
+			return v, work
+		}
+	}
 	v := classad.ApplyFunction(ev, f.name, args)
 	if !f.script {
 		return v, 0
 	}
 	return produced(v, inputsWork(args))
+}
+
+// defaultSplitDelims is split's delimiter set when none is given: comma plus whitespace.
+const defaultSplitDelims = ", \t\r\n\v\f"
+
+// scriptSplit is classad's split in a script, with the value cap checked as the tokens are counted:
+// the list's footprint grows by each token's as the string is scanned, and a list that would pass
+// maxScriptValueBytes ends the run before any of it is built. Checking the finished list instead let
+// one split of an 8 MiB string allocate hundreds of MiB of elements first. ok=false for arguments
+// that are not one or two strings, which classad answers (an ERROR) as before.
+//
+// The tokens are classad's (splitTokens restates splitDelimited), and the list is built only once
+// it is known to fit, with its exact length.
+func scriptSplit(args []classad.Value) (classad.Value, int, bool) {
+	if len(args) < 1 || len(args) > 2 {
+		return classad.Value{}, 0, false
+	}
+	str, err := args[0].StringValue()
+	if err != nil {
+		return classad.Value{}, 0, false
+	}
+	delim := defaultSplitDelims
+	if len(args) == 2 {
+		if delim, err = args[1].StringValue(); err != nil {
+			return classad.Value{}, 0, false
+		}
+	}
+	n, size := 0, int64(8) // a list's footprint: eight, plus each element's
+	if !splitTokens(str, delim, func(tok string) bool {
+		n++
+		size += 8 + int64(len(tok))
+		return size <= maxScriptValueBytes
+	}) {
+		return classad.NewErrorValue(), workOverCap, true
+	}
+	out := make([]classad.Value, 0, n)
+	splitTokens(str, delim, func(tok string) bool {
+		out = append(out, classad.NewStringValue(tok))
+		return true
+	})
+	return classad.NewListValue(out), inputsWork(args), true
+}
+
+// splitTokens hands emit each token classad's split makes of str, in order, stopping when emit
+// returns false; it reports whether it reached the end. A byte is a delimiter if it is in delim, a
+// soft one if it is whitespace and a hard one otherwise. A run of content is one token, and a run of
+// delimiters makes (hard delimiters in the run - 1) empty ones.
+func splitTokens(str, delim string, emit func(string) bool) bool {
+	isDelim := func(b byte) bool { return strings.IndexByte(delim, b) >= 0 }
+	for i := 0; i < len(str); {
+		if !isDelim(str[i]) {
+			start := i
+			for i < len(str) && !isDelim(str[i]) {
+				i++
+			}
+			if !emit(str[start:i]) {
+				return false
+			}
+			continue
+		}
+		hard := 0
+		for i < len(str) && isDelim(str[i]) {
+			switch str[i] {
+			case ' ', '\t', '\n', '\v', '\f', '\r':
+			default:
+				hard++
+			}
+			i++
+		}
+		for k := 0; k < hard-1; k++ {
+			if !emit("") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // listElems materializes a list value's elements. ok=false for anything that is not a list.
