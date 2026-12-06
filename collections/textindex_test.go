@@ -418,12 +418,14 @@ func TestTextIndexDifferential(t *testing.T) {
 				for j := range terms {
 					terms[j] = term()
 				}
-				q := strings.ReplaceAll(strings.Join(terms, " "), `"`, `\"`)
+				// %q escapes a quote and a backslash exactly as a ClassAd string literal does,
+				// and the vocabulary holds nothing else that needs it.
+				q := strings.Join(terms, " ")
 				var expr string
 				if rng.IntN(4) == 0 {
-					expr = fmt.Sprintf(`textMatchAll("%s")`, q)
+					expr = fmt.Sprintf(`textMatchAll(%q)`, q)
 				} else {
-					expr = fmt.Sprintf(`textMatch(%s, "%s")`, subjects[rng.IntN(len(subjects))], q)
+					expr = fmt.Sprintf(`textMatch(%s, %q)`, subjects[rng.IntN(len(subjects))], q)
 				}
 				vq, err := vm.Parse(expr)
 				if err != nil {
@@ -452,7 +454,7 @@ func TestTextIndexArchiveInterned(t *testing.T) {
 	}
 	defer a.Close()
 	for i := range 300 {
-		if err := a.Append(textAd(t, i)); err != nil {
+		if err = a.Append(textAd(t, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -462,9 +464,9 @@ func TestTextIndexArchiveInterned(t *testing.T) {
 		t.Fatalf("no sealed segment is served by a sidecar (%d segments)", total)
 	}
 	for _, tq := range textQueries {
-		q, err := vm.Parse(tq.expr)
-		if err != nil {
-			t.Fatal(err)
+		q, perr := vm.Parse(tq.expr)
+		if perr != nil {
+			t.Fatal(perr)
 		}
 		sigsEqual(t, tq.expr, collectQuery(t, c, tq.expr), scanMatches(t, c, q))
 	}
