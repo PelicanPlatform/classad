@@ -199,21 +199,27 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	var err error
 	// An unprivileged session aggregates with no key, so a sealed value is undefined to the WHERE
 	// clause, the groups, the aggregates and their filters rather than evaluated.
-	aggregate := a.AggregateColsStats
+	aggregate := a.AggregateColsStatsStop
 	if !sc.opts.IncludePrivate {
-		aggregate = a.AggregateColsStatsRedacted
+		aggregate = a.AggregateColsStatsRedactedStop
 	}
+	// The stop callback abandons a reduce whose client has gone away, leaving the groups it
+	// had so far; those are not the answer, so nothing is sent once it has fired.
+	stop := func() bool { return cancelled(ctx) }
 	if wantStats || sc.s.queryStatsOn() || ph != nil {
-		rows, err = aggregate(constraint, groupCols, aggs, &stats)
+		rows, err = aggregate(constraint, groupCols, aggs, &stats, stop)
 		obs.Scan = logScan(&stats)
 	} else {
-		rows, err = aggregate(constraint, groupCols, aggs, nil)
+		rows, err = aggregate(constraint, groupCols, aggs, nil, stop)
 	}
 	if err != nil {
 		write(respErr(reqID, aggErrMsg(err)))
 		return
 	}
 	obs.Rows = len(rows)
+	if cancelled(ctx) {
+		return
+	}
 	// One buffer across rows; see writeAggRows for why that is safe here. Timed as one
 	// PhaseEncode interval, net of the writes it encloses.
 	m := ph.Mark()

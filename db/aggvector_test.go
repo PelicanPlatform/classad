@@ -260,7 +260,7 @@ func TestGroupedFromVectorsDifferential(t *testing.T) {
 			compareVecAgg(t, "vector", got, want)
 
 			// The reference scan, driven alone.
-			ladder := f.arch.aggLadder(nil, false)
+			ladder := f.arch.aggLadder(nil, nil, false)
 			scan, ok, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: tc.constraint, GroupCols: tc.groups, Aggs: tc.aggs})
 			if err != nil || !ok {
 				t.Fatalf("scan: ok=%v err=%v", ok, err)
@@ -515,7 +515,7 @@ func TestGroupedFromVectorsNamesAreNames(t *testing.T) {
 		{[]GroupCol{{Attr: "Status"}}, []AggSpec{{Func: AggSum, Expr: "MY.Cpus + 1"}}},
 		{[]GroupCol{{Expr: "MY.Owner"}}, []AggSpec{{Func: AggCount, Arg: "*"}}},
 	} {
-		ladder := f.arch.aggLadder(nil, false)
+		ladder := f.arch.aggLadder(nil, nil, false)
 		scan, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "true", GroupCols: c.groups, Aggs: c.aggs})
 		if err != nil {
 			t.Fatal(err)
@@ -600,7 +600,7 @@ func TestScopedMyIsTheRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ladder := f.arch.aggLadder(nil, false)
+	ladder := f.arch.aggLadder(nil, nil, false)
 	scan, _, err := ladder[len(ladder)-1].Answer(AggRequest{Constraint: "true", Aggs: alone})
 	if err != nil {
 		t.Fatal(err)

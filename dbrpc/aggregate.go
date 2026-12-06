@@ -727,18 +727,19 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 		// a name resolving to an archive is reduced by the archive ladder, and its cost
 		// has nothing in common with the mutable one below.
 		obs.Op = "ArchiveAggregate"
-		// The archive ladder takes no stop callback, so this reduction runs to completion
-		// even once the client has gone -- unlike the mutable one below.
-		archAggregate := ref.arch.AggregateColsStats
+		archAggregate := ref.arch.AggregateColsStatsStop
 		if !includePrivate {
-			archAggregate = ref.arch.AggregateColsStatsRedacted // see the mutable branch below
+			archAggregate = ref.arch.AggregateColsStatsRedactedStop // see the mutable branch below
 		}
-		rows, aerr := archAggregate(constraint, groupCols, aggs, stats)
+		rows, aerr := archAggregate(constraint, groupCols, aggs, stats, func() bool { return cancelled(ctx) })
 		if aerr != nil {
 			write(respErr(reqID, aggErrMsg(aerr)))
 			return
 		}
 		obs.Rows = len(rows)
+		if cancelled(ctx) {
+			return // client gone mid-scan: nothing left to stream
+		}
 		// writeAggRows terminates the stream itself.
 		m := ph.Mark()
 		writeAggRows(reqID, rows, typed, write)

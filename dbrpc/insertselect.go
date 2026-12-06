@@ -244,8 +244,8 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 	if err != nil {
 		return // reduceForInsert already answered
 	}
-	// A mutable table's reduce stops early when the request is cancelled (its connection
-	// closed, the server shutting down) and returns the groups it had so far, with no error.
+	// The reduce stops early when the request is cancelled (its connection closed, the
+	// server shutting down) and returns the groups it had so far, with no error.
 	// Writing those would store a partial roll-up as if it were the answer, possibly into a
 	// store already closing; nothing is written instead.
 	if cerr := ctx.Err(); cerr != nil {
@@ -299,9 +299,9 @@ func (s *Server) reduceForInsert(ctx context.Context, reqID uint64, source, cons
 		var rows []db.AggRow
 		var err error
 		if includePrivate {
-			rows, err = ref.arch.AggregateColsStats(constraint, groups, aggs, nil)
+			rows, err = ref.arch.AggregateColsStatsStop(constraint, groups, aggs, nil, stop)
 		} else {
-			rows, err = ref.arch.AggregateColsStatsRedacted(constraint, groups, aggs, nil)
+			rows, err = ref.arch.AggregateColsStatsRedactedStop(constraint, groups, aggs, nil, stop)
 		}
 		if err != nil {
 			write(respErr(reqID, aggErrMsg(err)))
