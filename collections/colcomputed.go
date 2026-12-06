@@ -1190,21 +1190,6 @@ const (
 	computedBehindTotal    = 16
 )
 
-// blockAt returns the base block holding segment record index i, and i's offset within it.
-func (cs *colSegment) blockAt(i int) (*columnarBlock, int) {
-	base := 0
-	for _, b := range cs.blocks {
-		if b == nil {
-			return nil, 0
-		}
-		if i < base+b.n {
-			return b, i - base
-		}
-		base += b.n
-	}
-	return nil, 0
-}
-
 // computedBehind reports whether cs holds cells THIS build would compute into its columns but that
 // were left in the records -- the state a payload is in when the build that columnarized it could
 // not compute as much as this one can. Widening what a computed value may contain changes neither

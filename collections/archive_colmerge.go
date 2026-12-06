@@ -94,15 +94,6 @@ type colMergeSeams struct {
 	staged func(out *segment) bool
 }
 
-// published returns the source segment's published payload, bound to its records, for the passes that
-// read them (carryHeldSections); nil when there is none.
-func (src *colMergeSource) published() *colSegment {
-	if cn := src.seg.colNative.Load(); cn != nil {
-		return cn.seg
-	}
-	return nil
-}
-
 // colMergeStats is what one concatenated merge rebuilt: records transcoded into the merged dictionary,
 // records stored afresh under the merged codec, and sources whose cold tails were rekeyed.
 type colMergeStats struct {
@@ -123,6 +114,15 @@ type colMergeSource struct {
 	transcode bool
 	// recompress means the records are stored under another codec than the output's.
 	recompress bool
+}
+
+// published returns the source segment's published payload, bound to its records, for the passes that
+// read them (carryHeldSections); nil when there is none.
+func (src *colMergeSource) published() *colSegment {
+	if cn := src.seg.colNative.Load(); cn != nil {
+		return cn.seg
+	}
+	return nil
 }
 
 // concatColumnarRun builds the merge of run by concatenating the sources' columnar payloads and
