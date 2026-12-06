@@ -1727,6 +1727,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			if r.err != nil {
 				return respBad(reqID)
 			}
+			if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
+				return respErr(reqID, msg)
+			}
 			// Wire-native ingest: the ad arrived as text and is stored as wire bytes, so
 			// building an ast.ClassAd in between is pure overhead. NewClassAdOld declines
 			// where it cannot be faithful (an encrypted store, an ad shape that defers to
@@ -1766,6 +1769,11 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 				if r.err != nil {
 					return respBad(reqID)
 				}
+				if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
+					rejIdx = append(rejIdx, i)
+					rejMsg = append(rejMsg, msg)
+					continue
+				}
 				// As opNewAd: wire-native first, parse only where that declines -- which is
 				// also where a malformed ad is rejected, by index, without losing the batch.
 				if !st.tx.NewClassAdOld(key, adText) {
@@ -1795,6 +1803,12 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 	case opDestroyAd:
 		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key := r.str()
+			if r.err != nil {
+				return respBad(reqID)
+			}
+			if msg := systemKeyRefusal("DestroyClassAd", key); msg != "" {
+				return respErr(reqID, msg)
+			}
 			st.wrote = true
 			st.tx.DestroyClassAd(key)
 			st.record(s, WriteOp{Kind: WriteDestroyClassAd, Key: key})
@@ -1806,6 +1820,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			key, name, expr := r.str(), r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
+			}
+			if msg := systemKeyRefusal("SetAttribute", key); msg != "" {
+				return respErr(reqID, msg)
 			}
 			st.wrote = true
 			if err := st.tx.SetAttribute(key, name, expr); err != nil {
@@ -1820,6 +1837,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
+			}
+			if msg := systemKeyRefusal("DeleteAttribute", key); msg != "" {
+				return respErr(reqID, msg)
 			}
 			st.wrote = true
 			st.tx.DeleteAttribute(key, name)
