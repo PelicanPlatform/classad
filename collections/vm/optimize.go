@@ -95,12 +95,12 @@ func regUses(rp *RegProgram, in RegInstr, buf []int32) []int32 {
 		for _, b := range rp.nodeLocals[in.Imm] {
 			buf = append(buf, b.reg)
 		}
-	case RBinop, RCombineAnd, RCombineOr, RSubscript, RTernTrue, RTernFalse:
+	case RBinop, RCombineAnd, RCombineOr, RSubscript, RTernTrue, RTernFalse, RStrcatStep:
 		// A ternary arm's closer reads the condition (A) as well as the arm's value (B): which of
 		// the two it writes, and whether it writes at all, is decided by the condition.
 		buf = append(buf, in.A, in.B)
 	case RUnop, RMember, RStrListMember, RMove, RShortAnd, RShortOr, RJmpIfDefined, RBranchCond,
-		RShortSubscript, RTernBranch:
+		RShortSubscript, RTernBranch, RSelect:
 		buf = append(buf, in.A)
 	case RCallFunc, RMakeList:
 		buf = append(buf, rp.args[in.Args]...)
@@ -230,7 +230,7 @@ func copyProp(rp *RegProgram) {
 func substitute(rp *RegProgram, j int, from, to int32) {
 	in := &rp.code[j]
 	switch in.Op {
-	case RBinop, RCombineAnd, RCombineOr, RSubscript:
+	case RBinop, RCombineAnd, RCombineOr, RSubscript, RStrcatStep:
 		if in.A == from {
 			in.A = to
 		}
@@ -238,7 +238,7 @@ func substitute(rp *RegProgram, j int, from, to int32) {
 			in.B = to
 		}
 	case RUnop, RMember, RStrListMember, RMove, RShortAnd, RShortOr, RJmpIfDefined, RBranchCond,
-		RShortSubscript, RTernBranch:
+		RShortSubscript, RTernBranch, RSelect:
 		if in.A == from {
 			in.A = to
 		}

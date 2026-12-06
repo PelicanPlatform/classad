@@ -337,7 +337,8 @@ above the definition it names.
   twice, which calls a third twice, expands the third four times — so a script that expands more
   than 256 calls is refused rather than compiled.
 - A call inside a construct the compiler delegates to the tree-walking evaluator — a list or ad
-  literal, a select, a lazy built-in — is **refused**, for the same reason a
+  literal, a scope-dependent built-in such as `eval` (a select and `strcat` are compiled in a
+  script, §11.2 S6) — is **refused**, for the same reason a
   local read in that position is: the evaluator resolves a function name against the built-ins and
   the registry, where a script's own function does not appear, and would quietly answer `ERROR`.
 - A `def` may not shadow a built-in or a registered function, which is `classad.RegisterFunction`'s
@@ -355,7 +356,8 @@ check-arity-before-evaluating-arguments rule (`classad/evaluator.go:1814-1821`).
    scope-dependent or nondeterministic function has no defined meaning there
    (`collections/vm/vecexec.go:516-537`).
 
-**Script-only functions** — `attrs(<ad>)` returning a materialized list of attribute-name strings,
+**Script-only functions** (built: `attrs`, `sort`, `sqrt`; see §11.2 S6 for where they live and
+what they mean) — `attrs(<ad>)` returning a materialized list of attribute-name strings,
 and `exprof(MY.Attr)` returning an attribute's bound expression for splicing — are callable only in
 script position. They must be rejected inside a `defer`-quoted expression (§2.7), because such an
 expression is stored into an ad and later evaluated by a plain ClassAd evaluator that has never
@@ -570,7 +572,7 @@ nothing away.
 
 ```
 <name> = <expr>              # local assignment (strict, §2.5)
-<name> += <expr>             # sugar for <name> = <name> + <expr>
+<name> += <expr>             # <name> = <name> + <expr>, except list += list concatenates (§11.2 S7)
 MY.<Attr> = <expr>           # ad write, evaluated            [scalar context only]
 MY.<Attr> = defer <expr>     # ad write, expression stored    [scalar context only]
 self[<expr>] = <expr>        # dynamic ad write               [scalar context only]
@@ -1378,6 +1380,9 @@ The specific laws, in descending order of how much I would trust them to find re
 - **Desugaring equivalence.** `elif` chains versus nested `if`; `for x in L:` versus `while` over an
   index; `a += b` versus `a = a + b`; an inlined function versus a called one. Same results, same
   faults, same fault sites. Strong because the two forms share almost no path above the IR.
+  **One documented exception:** where `a` and `b` are both lists, `a += b` is their concatenation and
+  `a = a + b` is `ERROR` (§11.2 S7). A check of this law asserts the concatenation in that case; it
+  does not skip it (`TestAddAssignDesugaringLaw`).
 - **Determinism.** In deterministic mode the same `(script, records)` yields bit-identical results
   across runs.
 - **Budget monotonicity.** A script completing under element-step budget *N* completes identically
@@ -1616,6 +1621,9 @@ is worth more on its own than it looks (§11.1, last row).
 | §2.6 | Host-registered functions, with both guards: a built-in name is refused, and the registration must satisfy the strictness contract | `classad/udf.go:100`, `classad/vm_support.go:277-289` |
 | §6.8.12 | The *built-in half* of the regexp LICM case: a compile cache, measured at 7.2x–16.5x on the call | `classad/regexpcache.go` |
 | §5.2 | Native calls, `member`, `stringListMember` over a constant list, `ifThenElse`, and Elvis all execute in the **vector** path, where before them a function call forced the whole expression off it | `collections/vm/vecexec.go:346-372` |
+| §2.6 | In a script: `rec.Field` compiles to `OpSelect` (the evaluator's own select, `classad.Evaluator.ApplySelect`), and `strcat` to a chain of `OpStrcatStep` that keeps the short-circuit. Neither delegates, so both reach a registered function. An ordinary expression still delegates both | `collections/vm/compile.go` (`emitStrcat`, the `SelectExpr` case), `collections/vm/opcode.go` |
+| §2.6 | Script built-ins `attrs`, `sort`, `sqrt`, `append`, `concat`, compiled as strict calls carrying their implementation; `sqrt` vectorizes elementwise, the list-valued ones decline the batch | `collections/vm/scriptbuiltin.go` |
+| §4.3 | `+=` compiles to its own operator, `opAddAssign`: `+`, except list += list concatenates. Vectorizes as `+` | `collections/vm/scriptbuiltin.go` (`addAssign`), `collections/vm/script.go` (`AddAssign`) |
 
 That last row is the one with the most leverage and the least to show for itself in this document.
 `Query.Native()` gates every columnar accelerator, and before this work *any* function call in a
@@ -1712,6 +1720,137 @@ per-record read path is one atomic load and the whole check costs nothing when n
 Because `StrictFunction` consults it (`classad/vm_support.go:285-287`), a registered UDF
 **automatically** compiles to `OpCallFunc` and vectorizes elementwise with no further work — which is
 the concrete payoff of §2.6's rule that registrations are declared to the compiler.
+
+**S6 — Script built-ins live in the script compiler, not in ClassAd's built-in set.** `attrs`, `sort`
+and `sqrt` (and S7's `append` and `concat`) have no ClassAd spelling, and adding them to `functionArity` would fork the expression
+language from every other implementation of it and take three names away from
+`RegisterFunction`. So `lookupScriptBuiltin` answers only inside a script, and the names are
+**reserved**: `classad.RegisterFunction` refuses them (`classad.ScriptBuiltinName`), and no ClassAd
+built-in has one. Resolving at compile time against a registry that can grow would otherwise give
+one source two meanings over the life of a process -- the built-in for a script compiled before a
+same-named registration, the UDF for one compiled after. A script's own `def` still wins inside that
+script. A query constraint calling `sort` is still an unknown function, which is `ERROR`.
+
+**Charged for their work.** A call is one value operation (§11.2 S3's unit), but `sort` and `attrs`
+do n log n work and the `strcat` chain copies the accumulated string at every step, so a budget
+counting them as one step stopped being a proxy for time: twenty sorts of a 2^20-element list cost
+209 steps and 2 GiB. Each built-in now reports the work it did beyond its step -- n log n, or one
+step per eight bytes of string produced -- and the stack and register executors add it to the
+charge, identically. The vector executor declines a call that reports any, which never happens over
+vector elements, since an element is a scalar.
+
+**One cap on what a script builds, checked where values are produced.** A per-built-in cap was not a
+bound: `join("", s, s)` doubles a string past it in one step a trip, `split` makes a list of any
+length, and a length cap that counts a list's top level never sees `{L, L}` doubling the leaves.
+So the cap is on `classad.Value.Footprint` -- eight bytes a scalar plus a string's length, through
+nested lists, cached per list so a self-nested list is measured in time proportional to its distinct
+lists -- and it is applied to the result of every call (any built-in, ClassAd's included), strcat
+step, list literal and delegated subtree, in every executor: the only instructions that make a value
+rather than move or take one apart. Past 16 MiB the run ends as an exhausted budget does; the vector
+executor declines a call whose result is over it, and the per-record path then ends the run.
+
+**A registered function has no clock.** `ApplySelect` and a subscript of an ad read the CurrentTime
+magic when the ad lacks CurrentTime, which made `def f(s): return s.CurrentTime` a nondeterministic
+function that the purity gate admitted (and `s["CurrentTime"]` one on main already).
+`ScriptFunc.Call` evaluates with `Evaluator.DisableCurrentTime`, inherited by every evaluation it
+starts, so there a CurrentTime the ad does not define is `UNDEFINED`. It also recovers a cyclic
+argument ad to `ERROR` rather than letting the panic reach the scan.
+
+**Argument data the function returns untouched is the caller's to evaluate.** A list or an ad read
+from an argument holds expressions; returned as it is, the caller evaluates them under its own
+evaluator, exactly as it would reading the argument directly -- `f(N)[0]` is `N.L[0]`. The function
+computed nothing time-dependent. Materializing the result inside the call was tried and removed:
+on self-referential argument data (`[A = {A, A}]`) it is exponential, and one job ad wedged a scan
+worker.
+
+**Data from the ad is captured when a script builds it in.** `Footprint` measures a lazy list as its
+source, eight bytes an element, and an ad as its unparsed text -- what printing or sending it
+produces. A script that nested a lazy list of 64 references to a 1 KiB string in a list of its own and
+doubled it fourteen times built a GiB of evaluated data while measuring 8.8 MB. So every list a script
+builds -- a list literal here, `append`, `concat` and `+=` under S7 -- goes through
+`Evaluator.Capture`: lazy lists inside it, at any depth, are evaluated under the run's evaluator,
+the evaluation is charged (one step an element, one per 64 bytes of an ad's text) and bounded by the
+step budget and the value cap, and the result's footprint is then exact. A captured list is marked so
+it is never walked again. A lazy value merely passed through -- bound to a local, returned -- is not
+expanded. Self-referential data ends at the bound rather than hanging. The
+compiled call carries its implementation in `funcInfo.fn`, so all three executors dispatch it through
+`applyFunc` with no table of their own. A call inside a delegated subtree is refused, as a script
+function's is (§2.6).
+
+The semantics, each chosen to have an oracle or a one-line rule:
+
+- `attrs(ad)` orders names by `strings.ToLower` byte order. An ad does not keep one order -- a parsed
+  ad has the order written, an ad that crossed `dbrpc` the order serialized, and a nested ad is a
+  view whose attribute list is the order written, not sorted -- so the order is made a function of
+  the names. §2.5's promise, a materialized snapshot, holds: the result is a fresh list.
+- `sort(list)`: all numbers (int, real, bool as 0/1) by exact value, NaN first; or all strings by
+  `CompareStringsFold`; stable; anything else `ERROR`. The reference engine has no `sort`, so the
+  oracle is ClassAd's own `<=` on adjacent elements plus a permutation check
+  (`FuzzSortIsAnOrderedPermutation`).
+- `sqrt(x)` is `pow(x, 0.5)`, value for value, which gives it `classad.Eval` as its oracle.
+
+**A select and `strcat` compile natively in scripts only**, gated on `compiler.script`. In an
+expression both stay delegated, because making them native there flips `Native()` for queries that
+use them onto columnar paths whose vector executor would decline them per block -- a change to the
+query paths, not to the language, and not one this needed. `strcat`'s chain jumps on each
+**argument**, not on the accumulated value: an ad argument makes the answer `ERROR` without stopping
+the reference, which still evaluates (and can fail on) the arguments after it. Neither has a vector
+lowering: a select produces from an ad, which a `Vec` cannot hold, and `OpStrcatStep` declines the
+batch, which is exact because the per-record path is.
+
+**S7 — List growth is two functions and `+=`, and `+` is unchanged.** `list + list` is `ERROR` in the
+reference engine, so changing `+` would fork expression semantics (§2.1). A script grows a list with
+`append(list, v)` (`v` as a list literal's last element, so `append({a}, v)` is `{a, v}` and
+`classad.Eval` of the literal is its oracle), `concat(a, b)` (`ERROR` if either is, then `UNDEFINED` if
+either is, then `ERROR` unless both are lists), or `+=` on a list-valued local.
+
+`+=` cannot be decided by the compiler, because whether a local holds a list is known only per
+record. It compiles to one binary operator, `+=`, whose value is `concat(a, b)` when `a` is a list and
+`a + b` otherwise. Because `concat` answers as `+` does for every right operand that is not a list,
+the operator differs from `+` for exactly one pair of operand types: list and list. That is the
+exception §7.5's desugaring law now states.
+
+The vector executor treats `+=` as `+`, which is exact rather than a shortcut: a `Vec` has no state
+that holds a list, so a batch with a list-valued operand has declined before reaching the operator.
+Numeric `+=` therefore keeps the arithmetic kernel and predicated stores (`TestAddAssignVectorizes`,
+and a predicated and a loop shape in the batch-invariance law). It is an operator string rather than
+an opcode for the same reason: in every respect the compiler, the optimizer and the charge care
+about, it is a binary operator.
+
+**Each charges the elements it produces, and its result is held to the value cap** (S6's
+mechanism; the cap counts a nested list's leaves, so `append(append({}, L), L)` -- two elements at
+the top, twice the leaves -- is stopped too). Charged one step, `L += L` built a GiB in 125 steps and thirty thousand appends ran
+five seconds inside the budget. Growth by copying is still quadratic in the number of appends, and
+that is now visible in the charge rather than hidden from it.
+
+**Aggregate state is not amortized, by decision.** `db/scriptagg` calls `add` once per row with a
+fresh budget, so an aggregate whose state collects every value copies the whole state per row: O(n²)
+over a group (40k rows measured at 5.4 s and 24.6 GiB). Appending in place would need proof that the
+engine holds the only reference to the state across the call -- an ownership analysis over the
+compiled function (the state parameter read once, consumed by the append, never aliased into another
+local or the result) plus a mutable list representation in `classad.Value`, which is immutable and
+shared freely today. That is neither contained nor parity-safe enough to add here, so list-growing
+state is documented as unsuitable for large groups, and medians and percentiles go to built-in
+aggregates.
+
+**S8 — ClassAd's own built-ins and operators are charged for their inputs in a script.** S6 charged the
+script built-ins, and that left the old ones: `sum`, `member`, `join`, `split`, the string functions,
+and `==`/`=?=` over long strings or lists all do O(n) work for one step, so a loop of `sum(L)` over a
+2^19-element list ran 1000 iterations in about 2 s on a million steps -- a full budget near a hundred
+CPU-minutes. In a script, every ClassAd call and operator also charges `inputWork` of its operands:
+a list's length plus one (`Value.ListLen`, which evaluates nothing), a string's length in 64-byte
+units. It is the stack and register executors' charge alike; ordinary expressions are untouched
+(`funcInfo.script`, `Program.script`).
+
+The vector executor bills the same amount per lane (`VecScratch.chargeLane`): a string lane's length
+for an operator or a call, and for the fused list-column loops each record's length from the
+column's bounds, all only for live lanes, so the batch charge equals the per-record sum
+(`TestInputChargeOnTheVectorPath`, `TestInputChargeOnFusedListColumns`). Declining instead was the
+first version, and it put ordinary script shapes on the per-record path at ten times the cost -- a
+78-byte path compared with `==`, `size(L) > 2` over a list column -- where the same constraints as
+plain expressions stayed vector. Exactness against the per-record BUDGET is kept by declining only
+when a record's input charges could pass it: more than half its share, or with the loop's
+instruction bound or the program's on top more than all of it.
 
 ### 11.3 Corrections — prose above that is now false
 

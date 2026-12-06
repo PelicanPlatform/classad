@@ -88,6 +88,15 @@ func loopShapes() []loopShape {
 				}).
 				Result(mustExpr(t, "acc"))
 		}},
+		// The same accumulation written with `+=`, which on numbers is `+`.
+		{"accumulate with +=", func(t *testing.T, s *Script) *Script {
+			return s.Let("x", mustExpr(t, "0")).Let("acc", mustExpr(t, "0")).
+				While(mustExpr(t, "x < A"), func(b *Script) {
+					b.AddAssign("acc", mustExpr(t, "x"))
+					b.AddAssign("x", mustExpr(t, "1"))
+				}).
+				Result(mustExpr(t, "acc"))
+		}},
 		// A loop nobody enters.
 		{"never runs", func(t *testing.T, s *Script) *Script {
 			return s.Let("x", mustExpr(t, "0")).

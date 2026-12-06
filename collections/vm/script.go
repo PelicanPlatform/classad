@@ -23,9 +23,9 @@ import (
 // x, and a later `x` is the local. That is the Python rule, and it is the reason the decision has to
 // be made by the compiler: only the compiler knows what is bound at a given point.
 //
-// A DELEGATED CONSTRUCT READS LOCALS TOO. A conditional, a select or a lazy built-in is evaluated
-// by the tree-walking evaluator rather than compiled, and it runs with the script's locals overlaid
-// on the ad, so `result = x ? 2 : 3` reads the local x. The overlay answers only the bare names the
+// A DELEGATED CONSTRUCT READS LOCALS TOO. A built-in the compiler cannot call on values, such as
+// random, is evaluated by the tree-walking evaluator rather than compiled, and it runs with the
+// script's locals overlaid on the ad, so `result = random(x)` reads the local x. The overlay answers only the bare names the
 // compiler resolved to locals, so MY.x is the attribute there as everywhere. See compiler.delegate
 // and evalDelegated.
 //
@@ -135,7 +135,8 @@ func NewScript() *Script {
 		funcs:  map[string]*funcDef{},
 	}
 	s.c.inlineCall = s.expandCall
-	s.c.isScriptFunc = s.isScriptFunc
+	s.c.isScriptFunc = s.isScriptFuncOrBuiltin
+	s.c.script = true
 	return s
 }
 
@@ -215,6 +216,26 @@ func (s *Script) letNow(name string, expr ast.Expr) {
 	}
 	s.c.ins(OpStoreLocal, idx)
 	s.c.locals = s.byName
+}
+
+// AddAssign is `name += expr`: Let(name, name + expr), except that when name holds a list the value
+// is the concatenation of it and expr (see addAssign). As with Let, the name on the right is read
+// before the statement binds it, so on a first use it is the attribute.
+func (s *Script) AddAssign(name string, expr ast.Expr) *Script {
+	return s.Let(name, augmented(name, '+', expr))
+}
+
+// augmented is the right-hand side of `name op= expr`.
+func augmented(name string, op byte, expr ast.Expr) ast.Expr {
+	o := string(op)
+	if op == '+' {
+		o = opAddAssign
+	}
+	return &ast.BinaryOp{
+		Op:    o,
+		Left:  ast.NewAttributeReference(name, ast.NoScope),
+		Right: &ast.ParenExpr{Inner: expr},
+	}
 }
 
 // If runs then when cond is true and els when it is false. Either block may be nil.
@@ -422,6 +443,14 @@ func (s *Script) resultNow(expr ast.Expr) {
 // natively is delegated whole, so the tree-walker's own recursion limit governs it identically. A
 // script does not change that, because a statement's expression is still just an expression.
 func (s *Script) emitExpr(expr ast.Expr) {
+	// `+=` is compiled here rather than by the depth guard's delegation, whatever its depth: the
+	// tree-walker has no such operator. Its left operand is a bare name.
+	if b, ok := expr.(*ast.BinaryOp); ok && b.Op == opAddAssign {
+		s.c.emit(b.Left)
+		s.emitExpr(b.Right)
+		s.c.ins(OpBinop, s.c.addOp(opAddAssign))
+		return
+	}
 	if astHeight(expr) >= maxNativeDepth {
 		s.c.delegate(expr)
 		return
@@ -460,6 +489,7 @@ func (s *Script) compile(preset []int32) (*ScriptProgram, error) {
 		return nil, ErrNoResult
 	}
 	s.c.p.readAttrs = s.scriptReads()
+	s.c.p.script = true
 	s.c.p.vops = vopPrefix(s.c.p.code)
 	s.c.p.refSlots, s.c.p.nColSlots = colSlots(s.c.p.refs)
 	needInit := localsNeedingInit(s.c.p)

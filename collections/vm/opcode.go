@@ -241,6 +241,40 @@ const (
 	// The element count is the instruction's argument rather than a pool index, which is the one
 	// place in this instruction set where A is a literal number.
 	OpMakeList
+
+	// OpSelect pops a record and pushes ApplySelect(record, selAttrs[A]) -- `record.Attr`. Emitted
+	// only in a script, where it is what lets `rec.Field` read a LOCAL ad: delegated, the select
+	// would be evaluated against the ad, and in a registered function there is no ad at all. An
+	// ordinary expression still delegates every select it does not lower to OpLoadAlias.
+	//
+	// It is not a subscript with a constant key. A list record is projected element by element, and
+	// an attribute the record lacks resolves through the evaluator's scope, both of which a string
+	// subscript answers with ERROR or UNDEFINED respectively. ApplySelect is the evaluator's own
+	// select with the record already evaluated, so the two cannot drift.
+	OpSelect
+
+	// OpStrcatStep is one argument of a native strcat. It pops arg and acc, pushes strcat(acc, arg),
+	// and jumps to A when arg is UNDEFINED or ERROR; otherwise it falls through to the next
+	// argument's code. A strcat of n arguments is
+	//
+	//	push ""
+	//	<a0>  strcatStep END
+	//	<a1>  strcatStep END
+	//	...
+	//	<an-1> strcatStep END
+	//	END:
+	//
+	// THE JUMP IS THE SHORT-CIRCUIT, and it is not an optimization. The reference evaluates strcat's
+	// arguments left to right and stops at the first UNDEFINED or ERROR one, so a later argument
+	// that would PANIC -- a cyclic reference -- is never reached: strcat(undefined, Cyc) is
+	// UNDEFINED, not ERROR. The decision is made on the ARGUMENT, not on the accumulated value,
+	// because those differ: an ad argument makes the result ERROR without stopping the evaluation,
+	// and the reference still evaluates (and may fail on) the arguments after it.
+	//
+	// Every path reaches END with exactly one value, the result, so the construct is a join of one
+	// value like Elvis's. strcat(acc, arg) over two values is the reference's own strcat applied
+	// eagerly: it concatenates the string forms, and the first UNDEFINED or ERROR wins.
+	OpStrcatStep
 )
 
 // Instr is one instruction: an opcode and a single integer argument whose

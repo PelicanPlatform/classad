@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/PelicanPlatform/classad/ast"
@@ -165,6 +166,12 @@ type listData struct {
 	scope *ClassAd
 	depth int
 	bind  *targetBinding
+	// footprint caches Value.Footprint plus one; zero means not yet computed. It is the one field
+	// written after construction, atomically, and it is a pure function of the fields above.
+	footprint atomic.Int64
+	// lazyInside caches whether a lazy list is anywhere in this one: 0 unknown, 1 none, 2 some
+	// (see captured). Written after construction, atomically, like footprint.
+	lazyInside atomic.Int32
 }
 
 // NewUndefinedValue creates an undefined value.
@@ -517,6 +524,10 @@ type Evaluator struct {
 	// now, when nonzero, is the value a CurrentTime reference the scope does not define
 	// takes, in place of reading the clock (see PinCurrentTime).
 	now int64
+	// noClock makes a CurrentTime the scope does not define UNDEFINED, an ordinary missing
+	// attribute, rather than the time (see DisableCurrentTime). Inherited by every evaluation
+	// this one starts.
+	noClock bool
 }
 
 // activeInline is the number of in-progress attribute evaluations an Evaluator holds
@@ -615,6 +626,7 @@ func (e *Evaluator) child(ad *ClassAd) *Evaluator {
 		nActive:    e.nActive,
 		activeMore: e.activeMore,
 		now:        e.now,
+		noClock:    e.noClock,
 	}
 }
 
@@ -776,9 +788,29 @@ func (e *Evaluator) evaluateCurrentTime(ref *ast.AttributeReference) Value {
 	return e.nowValue()
 }
 
+// DisableCurrentTime turns the CurrentTime magic off for this evaluator and for every evaluation it
+// starts -- a select into a nested ad, a subscript of one, a lazy list's elements materialized
+// through ListElements or a built-in -- so a CurrentTime that the ad being read does not define is
+// UNDEFINED, as any missing attribute is. An ad that does define CurrentTime still supplies it.
+//
+// It exists for a caller whose result must be a function of the values it was given: a registered
+// script function, whose evaluator has no scope of its own and would otherwise read the wall clock
+// through an argument ad that lacks CurrentTime. Pinning a time instead would be deterministic and
+// still wrong, since the time is not one of the function's arguments.
+func (e *Evaluator) DisableCurrentTime() { e.noClock = true }
+
+// ListElements materializes a list value's elements as part of this evaluation, exactly as a
+// list-consuming built-in does: a lazy list's elements are evaluated in the scope the list captured,
+// inheriting this evaluator's settings (DisableCurrentTime, the target binding). It is an error for
+// a value that is not a list.
+func (e *Evaluator) ListElements(v Value) ([]Value, error) { return v.listValueIn(e) }
+
 // nowValue is the value of a CurrentTime the scope does not define: the pinned time
 // (PinCurrentTime), or the clock.
 func (e *Evaluator) nowValue() Value {
+	if e.noClock {
+		return NewUndefinedValue()
+	}
 	if e.now != 0 {
 		return NewIntValue(e.now)
 	}
@@ -1200,10 +1232,22 @@ func (e *Evaluator) evaluateList(list *ast.ListLiteral) Value {
 }
 
 func (e *Evaluator) evaluateSelectExpr(sel *ast.SelectExpr) Value {
-	// Evaluate the record expression
-	recordVal := e.Evaluate(sel.Record)
+	return e.ApplySelect(e.Evaluate(sel.Record), sel.Attr)
+}
 
-	// Handle undefined and error
+// ApplySelect selects attr from an already-evaluated record value, returning the same value the
+// tree-walking evaluator produces for the equivalent *ast.SelectExpr. It is the select counterpart
+// of ApplySubscript, and evaluateSelectExpr is this function plus the evaluation of the record, so
+// the two cannot hold different ideas of what `.` means.
+//
+// It is NOT `record[attr]`, and the differences are the reason it exists: a list record is
+// projected element by element ({[A=1],[A=2]}.A is {1,2}, where a string subscript of a list is
+// ERROR), and an attribute the record lacks -- or an unscoped name inside the selected value --
+// resolves up e's scope chain, where a subscript evaluates in the record alone.
+//
+// e is the evaluator the record was evaluated with: its scope is what the record's scope is chained
+// to. A scope-less evaluator chains to nothing, so a missing attribute is UNDEFINED.
+func (e *Evaluator) ApplySelect(recordVal Value, attr string) Value {
 	if recordVal.IsUndefined() {
 		return NewUndefinedValue()
 	}
@@ -1217,10 +1261,10 @@ func (e *Evaluator) evaluateSelectExpr(sel *ast.SelectExpr) Value {
 	// the enclosing scope), {1,2,3}.A is {error,error,error} (a non-ad element
 	// selects to error), and {}.A is the empty list.
 	if recordVal.IsList() {
-		return e.projectList(recordVal, sel.Attr)
+		return e.projectList(recordVal, attr)
 	}
 
-	return e.selectAttr(recordVal, sel.Attr)
+	return e.selectAttr(recordVal, attr)
 }
 
 // projectList maps a select over a list's elements.
