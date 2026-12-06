@@ -1753,10 +1753,26 @@ executor declines a call whose result is over it, and the per-record path then e
 magic when the ad lacks CurrentTime, which made `def f(s): return s.CurrentTime` a nondeterministic
 function that the purity gate admitted (and `s["CurrentTime"]` one on main already).
 `ScriptFunc.Call` evaluates with `Evaluator.DisableCurrentTime`, inherited by every evaluation it
-starts, so there a CurrentTime the ad does not define is `UNDEFINED`. A list result is materialized
-with that evaluator before it is returned (`Evaluator.MaterializeLists`), so a lazy list taken from
-an argument does not read the clock later in the caller. It also recovers a cyclic argument ad to
-`ERROR` rather than letting the panic reach the scan. The
+starts, so there a CurrentTime the ad does not define is `UNDEFINED`. It also recovers a cyclic
+argument ad to `ERROR` rather than letting the panic reach the scan.
+
+**Argument data the function returns untouched is the caller's to evaluate.** A list or an ad read
+from an argument holds expressions; returned as it is, the caller evaluates them under its own
+evaluator, exactly as it would reading the argument directly -- `f(N)[0]` is `N.L[0]`. The function
+computed nothing time-dependent. Materializing the result inside the call was tried and removed:
+on self-referential argument data (`[A = {A, A}]`) it is exponential, and one job ad wedged a scan
+worker.
+
+**Data from the ad is captured when a script builds it in.** `Footprint` measures a lazy list as its
+source, eight bytes an element, and an ad as its unparsed text -- what printing or sending it
+produces. A script that nested a lazy list of 64 references to a 1 KiB string in a list of its own and
+doubled it fourteen times built a GiB of evaluated data while measuring 8.8 MB. So every list a script
+builds -- a list literal here, `append`, `concat` and `+=` under S7 -- goes through
+`Evaluator.Capture`: lazy lists inside it, at any depth, are evaluated under the run's evaluator,
+the evaluation is charged (one step an element, one per 64 bytes of an ad's text) and bounded by the
+step budget and the value cap, and the result's footprint is then exact. A captured list is marked so
+it is never walked again. A lazy value merely passed through -- bound to a local, returned -- is not
+expanded. Self-referential data ends at the bound rather than hanging. The
 compiled call carries its implementation in `funcInfo.fn`, so all three executors dispatch it through
 `applyFunc` with no table of their own. A call inside a delegated subtree is refused, as a script
 function's is (§2.6).

@@ -946,9 +946,11 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			for i, r := range srcs {
 				els[i] = regs[r]
 			}
-			regs[in.Dst] = classad.NewListValue(els)
-			if p.script && capWork(regs[in.Dst]) != 0 {
-				return classad.NewErrorValue(), false, faultPoint{site: -1}, budget + 1
+			var work int
+			var ok bool
+			regs[in.Dst], work = captured(ev, classad.NewListValue(els))
+			if steps, ok = chargeWork(steps, addWork(work, capWork(regs[in.Dst])), budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
 			}
 			ip++
 		case REvalNode:

@@ -2,6 +2,7 @@ package vm
 
 import (
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 )
@@ -62,20 +63,62 @@ func TestBuiltinGrowthIsCappedAtTheRealCap(t *testing.T) {
 	}
 }
 
-// TestRegisteredFunctionResultHasNoClock: a list the function returns -- read from its argument,
-// lazily, or holding such a list -- must not evaluate anything later under the caller's evaluator.
-func TestRegisteredFunctionResultHasNoClock(t *testing.T) {
-	arg := []classad.Value{adValue(t, `[L = {CurrentTime, 1}]`)}
-	for _, src := range []string{
-		"def f(s):\n    return s.L\n",
-		"def f(s):\n    return {s.L, 2}[0]\n",
-		"def f(s):\n    return {2, s.L}\n",
-	} {
-		got := compileFunc(t, src).Call(arg)
-		// Materialized here with a fresh, clock-on evaluator, as a caller would.
-		if s := stringOf(t, got); s != "{ undefined,1 }" && s != "{ 2,{ undefined,1 } }" {
-			t.Errorf("%q = %s, want the list with CurrentTime undefined", src, s)
+// TestRegisteredFunctionPassesArgumentDataThrough: the function body never reads the clock, and a
+// part of an argument it returns untouched is evaluated by the caller exactly as the caller would
+// evaluate it reading the argument directly -- f(N)[0] is N.L[0]. A list the function BUILDS holds
+// values, evaluated inside it with the clock off.
+func TestRegisteredFunctionPassesArgumentDataThrough(t *testing.T) {
+	ad := mustAd(t, `[L = {CurrentTime, 1}]`)
+	arg := []classad.Value{classad.NewClassAdValue(ad)}
+	if got := compileFunc(t, "def f(s):\n    return s.L[0]\n").Call(arg); !got.IsUndefined() {
+		t.Errorf("inside the function s.L[0] = %s, want undefined", got)
+	}
+	passed := compileFunc(t, "def f(s):\n    return s.L\n").Call(arg)
+	els, err := passed.ListValue()
+	if err != nil || len(els) != 2 {
+		t.Fatalf("f(N) = %s", passed)
+	}
+	direct, _ := ad.EvaluateAttr("L").ListValue()
+	a, errA := els[0].IntValue()
+	b, errB := direct[0].IntValue()
+	if errA != nil || errB != nil || a-b > 1 || b-a > 1 {
+		t.Errorf("f(N)[0] = %s and N.L[0] = %s, read by the same caller; they should be the same reading", els[0], direct[0])
+	}
+	built := compileFunc(t, "def f(s):\n    return {2, s.L}\n").Call(arg)
+	if s := stringOf(t, built); s != "{ 2,{ undefined,1 } }" {
+		t.Errorf("a list the function built = %s, want its argument data evaluated with the clock off", s)
+	}
+}
+
+// TestRegisteredFunctionReturnsSelfReferentialDataPromptly: returning part of a self-referential
+// argument evaluates nothing, so it costs nothing.
+func TestRegisteredFunctionReturnsSelfReferentialDataPromptly(t *testing.T) {
+	f := compileFunc(t, "def f(s):\n    return s.A\n")
+	done := make(chan classad.Value, 1)
+	go func() { done <- f.Call([]classad.Value{adValue(t, `[A = {A, A, A}]`)}) }()
+	select {
+	case v := <-done:
+		if !v.IsList() {
+			t.Errorf("f(N) = %s, want the list", v)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("returning a self-referential list from an argument did not return in 5 s")
+	}
+}
+
+// TestCapturingSelfReferentialDataIsBounded: a list the function builds around it captures it, and
+// that evaluation is bounded rather than exponential.
+func TestCapturingSelfReferentialDataIsBounded(t *testing.T) {
+	f := compileFunc(t, "def f(s):\n    return {s.A}\n")
+	done := make(chan classad.Value, 1)
+	go func() { done <- f.Call([]classad.Value{adValue(t, `[A = {A, A}]`)}) }()
+	select {
+	case v := <-done:
+		if !v.IsError() {
+			t.Errorf("capturing a self-referential list = type %v, want error", v.Type())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("capturing a self-referential list did not end in 30 s")
 	}
 }
 

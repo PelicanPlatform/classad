@@ -2,22 +2,30 @@ package classad
 
 import "math"
 
-// Footprint is a measure of how large a value is, in bytes: eight for any scalar, an ad included,
-// plus a string's length; and for a list, eight plus its elements' footprints, counted through nested
-// lists. A list that holds one list twice counts it twice, which is the point: that is how
-// large the value is when it is printed or sent, however little memory the sharing takes. It
-// saturates at math.MaxInt64.
+// Footprint is a measure of how large a value is, in bytes: eight for any scalar, plus a string's
+// length; eight plus the length of its unparsed text for an ad; and for a list, eight plus its
+// elements' footprints, counted through nested lists. A list that holds one list twice counts it
+// twice, which is the point: that is how large the value is when it is printed or sent, however
+// little memory the sharing takes. It saturates at math.MaxInt64.
 //
 // A list's footprint is computed once and cached on the list, so asking again is constant time and
 // a list built by nesting one list inside another many times is measured in time proportional to the
-// distinct lists, not to the leaves. A LAZY list -- one read from an ad, whose elements are
-// expressions not yet evaluated -- is measured without evaluating them, at eight bytes an element.
+// distinct lists, not to the leaves.
+//
+// A LAZY list -- one read from an ad, whose elements are expressions not yet evaluated -- is measured
+// without evaluating them, at eight bytes an element: what it holds is source text and a scope, and
+// what its elements evaluate to is not known until someone evaluates them. A caller that needs the
+// size of what a value will become uses Capture, which evaluates.
 func (v Value) Footprint() int64 {
 	switch v.valueType {
 	case StringValue:
 		return 8 + int64(len(v.strVal))
 	case ListValue:
 		return v.list().footprintOf()
+	case ClassAdValue:
+		if ad, err := v.ClassAdValue(); err == nil && ad != nil {
+			return satAdd(8, int64(len(ad.unparse(true))))
+		}
 	}
 	return 8
 }
@@ -34,10 +42,40 @@ func (ld *listData) footprintOf() int64 {
 			n = satAdd(n, e.Footprint())
 		}
 	}
+	ld.setFootprint(n)
+	return n
+}
+
+func (ld *listData) setFootprint(n int64) {
 	if n < math.MaxInt64 {
 		ld.footprint.Store(n + 1)
 	}
-	return n
+}
+
+// captured reports whether a list is known to hold no lazy list at any depth, computing and caching
+// the answer. A lazy list is not captured; an eager one is when every list element is.
+func (ld *listData) captured() bool {
+	switch ld.lazyInside.Load() {
+	case 1:
+		return true
+	case 2:
+		return false
+	}
+	ok := ld.exprs == nil
+	if ok {
+		for _, e := range ld.vals {
+			if e.valueType == ListValue && !e.list().captured() {
+				ok = false
+				break
+			}
+		}
+	}
+	if ok {
+		ld.lazyInside.Store(1)
+	} else {
+		ld.lazyInside.Store(2)
+	}
+	return ok
 }
 
 func satAdd(a, b int64) int64 {
@@ -54,51 +92,99 @@ func satMul(a, b int64) int64 {
 	return a * b
 }
 
-// MaterializeLists returns v with every lazy list in it -- at any depth of nesting -- replaced by an
-// eager one whose elements were evaluated as part of e's evaluation, inheriting e's settings
-// (DisableCurrentTime, the target binding). A value with no lazy list in it is returned as it is.
-// Lists shared within v are materialized once each.
+// Capture returns v with every lazy list in it, at any depth, replaced by an eager list whose
+// elements were evaluated as part of e's evaluation (inheriting DisableCurrentTime and the target
+// binding), together with the work that took. The result's Footprint is then the size of what it
+// holds, not of the source text it was read from.
 //
-// A caller handing a value out of an evaluation it controls uses it so the value cannot evaluate
-// anything later, under some other evaluator's settings.
-func (e *Evaluator) MaterializeLists(v Value) Value {
-	out, _ := e.materialize(v, map[*listData]materialized{})
-	return out
+// IT IS BOUNDED. work counts one unit for every element evaluated or visited and, for an ad, one per
+// 64 bytes of its text; ok is false, and the value is not to be used, as soon as work passes
+// maxWork or the captured value's footprint passes maxBytes. A self-referential list -- an ad with
+// `A = {A, A}` -- evaluates to a new lazy list at every level, so without the bound capturing one
+// would not end; with it, it ends at maxWork.
+//
+// A value already captured -- no lazy list anywhere in it -- costs nothing to capture again: the
+// answer is cached on each list. Lists shared within v are captured once each.
+func (e *Evaluator) Capture(v Value, maxWork, maxBytes int64) (out Value, work int64, ok bool) {
+	c := capturer{e: e, maxWork: maxWork, maxBytes: maxBytes, seen: map[*listData]Value{}}
+	out, fp := c.value(v)
+	if c.over {
+		return NewErrorValue(), c.work, false
+	}
+	if fp > maxBytes {
+		return NewErrorValue(), c.work, false
+	}
+	return out, c.work, true
 }
 
-type materialized struct {
-	v       Value
-	changed bool
+type capturer struct {
+	e                 *Evaluator
+	maxWork, maxBytes int64
+	work              int64
+	over              bool
+	seen              map[*listData]Value
 }
 
-func (e *Evaluator) materialize(v Value, seen map[*listData]materialized) (Value, bool) {
-	if v.valueType != ListValue {
-		return v, false
+func (c *capturer) charge(n int64) {
+	c.work = satAdd(c.work, n)
+	if c.work > c.maxWork {
+		c.over = true
+	}
+}
+
+// value captures one value, returning it and its footprint.
+func (c *capturer) value(v Value) (Value, int64) {
+	if c.over {
+		return v, 0
+	}
+	switch v.valueType {
+	case ClassAdValue:
+		fp := v.Footprint()
+		c.charge(fp / 64)
+		return v, fp
+	case ListValue:
+	default:
+		return v, v.Footprint()
 	}
 	ld := v.list()
-	if done, ok := seen[ld]; ok {
-		return done.v, done.changed
+	if ld.captured() {
+		return v, ld.footprintOf()
 	}
-	changed := ld.exprs != nil
-	els, err := v.listValueIn(e)
-	if err != nil {
-		return v, false // unreachable: v is a list
+	if done, ok := c.seen[ld]; ok {
+		return done, done.list().footprintOf()
 	}
-	out := els
+	var els []Value
+	if ld.exprs != nil {
+		c.charge(int64(len(ld.exprs)))
+		if c.over {
+			return v, 0
+		}
+		var err error
+		if els, err = v.listValueIn(c.e); err != nil {
+			c.over = true
+			return v, 0
+		}
+	} else {
+		c.charge(int64(len(ld.vals)))
+		els = append([]Value(nil), ld.vals...)
+	}
+	var fp int64 = 8
 	for i, el := range els {
-		m, c := e.materialize(el, seen)
-		if c {
-			if !changed {
-				out = append([]Value(nil), els...)
-				changed = true
-			}
-			out[i] = m
+		var efp int64
+		els[i], efp = c.value(el)
+		fp = satAdd(fp, efp)
+		if c.over {
+			return v, 0
+		}
+		if fp > c.maxBytes {
+			c.over = true
+			return v, 0
 		}
 	}
-	res := v
-	if changed {
-		res = NewListValue(out)
-	}
-	seen[ld] = materialized{res, changed}
-	return res, changed
+	out := NewListValue(els)
+	old := out.list()
+	old.setFootprint(fp)
+	old.lazyInside.Store(1)
+	c.seen[ld] = out
+	return out, fp
 }

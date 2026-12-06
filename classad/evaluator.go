@@ -169,6 +169,9 @@ type listData struct {
 	// footprint caches Value.Footprint plus one; zero means not yet computed. It is the one field
 	// written after construction, atomically, and it is a pure function of the fields above.
 	footprint atomic.Int64
+	// lazyInside caches whether a lazy list is anywhere in this one: 0 unknown, 1 none, 2 some
+	// (see captured). Written after construction, atomically, like footprint.
+	lazyInside atomic.Int32
 }
 
 // NewUndefinedValue creates an undefined value.
