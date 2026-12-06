@@ -109,9 +109,14 @@ func newPruneFixture(tb testing.TB, n int) *pruneFixture {
 			tb.Fatal(err)
 		}
 	}
-	set(37, "User", `"needle"`) // inside the prefix the index then covers: deltas it cannot post
+	// Inside the prefix the index then covers: deltas carrying User, which the index posts, and
+	// deltas of Wall alone, which inherit User from the record they amend -- needles among them --
+	// and which only the delta scope can admit.
+	set(37, "User", `"needle"`)
+	set(7, "Wall", "7777")
 	d.Reindex()
-	set(53, "Wall", "9999") // past it: the unindexed tail
+	// Past it: the unindexed tail.
+	set(53, "Wall", "9999")
 	set(41, "User", `"user07"`)
 	for i := 5; i < n; i += 101 {
 		if _, err := d.Delete(fmt.Sprint(i)); err != nil {

@@ -3,6 +3,7 @@ package collections
 import (
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -418,12 +419,25 @@ const exprRowsMaxIndexFrac = 1.0 / 8
 // through the index, which then reads nothing; a plan with no estimate (no index stats) is not
 // gated, as the scan's is not. The estimate walks every segment's index stats, so it is made once
 // per plan rather than once for the scan's gate and again for this one.
+//
+// The estimate is paid on a mutable table too, where the record scan's gate (overReadGate) skips
+// it, because the ungated read costs more than the estimate. On a 60,000-record table in 1,952
+// segments an unselective indexed COUNT(*) (`Owner != "own1"`, 2/3 of the records) took 4.9 ms
+// as a full walk with no estimate, 5.5 ms with the estimate declining the index (about 0.3 µs a
+// segment), and 7.9 ms read through the index ungated. In 16 segments the estimate is not
+// measurable.
 func (c *Collection) exprRowsReadPlan(qp queryPlan) readPlan {
 	m := qp.phases().Mark()
 	zs := c.readScope(qp)
 	pays := func(groups [][]usableProbe) bool {
 		frac, ok := c.planFracScoped(groups, zs)
 		return !ok || frac <= exprRowsMaxIndexFrac
+	}
+	switch ExprRowsRead(exprRowsReadPolicy.Load()) {
+	case ExprRowsReadFull:
+		return readPlan{}
+	case ExprRowsReadIndex:
+		pays = func([][]usableProbe) bool { return true }
 	}
 	var rp readPlan
 	if plan := qp.q.ProbePlan(); len(plan) > 1 {
@@ -449,6 +463,30 @@ func (c *Collection) exprRowsReadPlan(qp queryPlan) readPlan {
 		qp.phases().Record(PhaseIndexCatchUp, m)
 	}
 	return rp
+}
+
+// ExprRowsRead is how an EvalExprRows pass chooses between reading through the segment indexes and
+// walking every record (see SetExprRowsReadForTest).
+type ExprRowsRead int32
+
+const (
+	// ExprRowsReadPlanned reads through the index when the planner estimates it pays: the default.
+	ExprRowsReadPlanned ExprRowsRead = iota
+	// ExprRowsReadIndex reads through the index whenever the plan has a usable probe.
+	ExprRowsReadIndex
+	// ExprRowsReadFull never reads through the index.
+	ExprRowsReadFull
+)
+
+var exprRowsReadPolicy atomic.Int32
+
+// SetExprRowsReadForTest sets, process-wide, how every EvalExprRows pass reads, and returns a
+// function restoring the previous setting. It is for tests: every setting returns the same rows,
+// and a differential test drives each to compare the paths. Not for concurrent use with other
+// tests that set it.
+func SetExprRowsReadForTest(r ExprRowsRead) (restore func()) {
+	prev := exprRowsReadPolicy.Swap(int32(r))
+	return func() { exprRowsReadPolicy.Store(prev) }
 }
 
 // exprRowsCandidates is the candidate source for the windows walk of sh, visible at s0, under the

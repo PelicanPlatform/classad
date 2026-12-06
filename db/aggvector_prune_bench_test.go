@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -87,4 +88,63 @@ func newPruneBenchArchive(b *testing.B, n int) *ArchiveTable {
 	}
 	b.Logf("archive: %d records, %d segments", n, st.SegmentsTotal)
 	return a
+}
+
+// BenchmarkVectorRungMutableIndex is BenchmarkVectorRungSelectiveIndex on a mutable table, where
+// the planner's selectivity estimate (a walk over every segment's index stats) and the index
+// catch-up are paid per aggregate. The estimate's cost is per segment, so it is measured at two
+// segment sizes: 4 KiB (about 2,000 segments, 30 records each) and 1 MiB.
+func BenchmarkVectorRungMutableIndex(b *testing.B) {
+	for _, segSize := range []int{1 << 12, 1 << 20} {
+		b.Run(fmt.Sprintf("seg=%dKiB", segSize>>10), func(b *testing.B) { benchMutableIndex(b, segSize) })
+	}
+}
+
+func benchMutableIndex(b *testing.B, segSize int) {
+	d, err := OpenConfig(Config{Dir: b.TempDir(), CategoricalAttrs: []string{"User", "Owner"},
+		ValueAttrs: []string{"ClusterId"}, SegmentSize: segSize})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { d.Close() })
+	const n = 60000
+	tx := d.Begin()
+	for i := 0; i < n; i++ {
+		ad, err := classad.ParseOld(pruneAd(i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		tx.NewClassAd(fmt.Sprint(i), ad)
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	d.EnableSchemaScan(4000, 8)
+	d.Reindex()
+	preds := []struct{ name, constraint string }{
+		{"selective", `User == "needle"`},
+		{"unselective-indexed", `Owner != "own1"`},
+		{"unselective-unindexed", `Wall > 100`},
+	}
+	shapes := []pruneShape{
+		{name: "count", aggs: []AggSpec{{Func: AggCount, Arg: "*"}}},
+		{name: "expression", groups: []GroupCol{{Expr: "Cpus * 10"}}, aggs: []AggSpec{{Func: AggSum, Expr: "Wall * Cpus"}}},
+	}
+	for _, p := range preds {
+		for _, sh := range shapes {
+			b.Run(p.name+"/"+sh.name, func(b *testing.B) {
+				var st collections.ScanStats
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					st = collections.ScanStats{}
+					if _, err := d.AggregateColsStats(p.constraint, sh.groups, sh.aggs, &st, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(st.SegmentsTotal), "segs")
+				b.ReportMetric(float64(st.SegmentsScanned), "segs-scanned")
+				b.ReportMetric(float64(st.RecordsVisited), "records-visited")
+			})
+		}
+	}
 }
