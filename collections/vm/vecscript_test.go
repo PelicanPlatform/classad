@@ -60,6 +60,10 @@ var vecScriptShapes = []scriptShape{
 	{"error local", [][2]string{{"t", "A / B"}}, "t =?= error"},
 	// A local in a position that routes to the parity hook rather than to a fast loop.
 	{"hooked local", [][2]string{{"t", "S"}}, "t && true"},
+	// A script built-in that returns a scalar runs elementwise through the same call path a ClassAd
+	// built-in takes, so it stays on the vector path.
+	{"sqrt of a local", [][2]string{{"t", "A"}}, "sqrt(t)"},
+	{"sqrt in arithmetic", [][2]string{{"t", "B * B"}}, "sqrt(t) + A"},
 	// Many locals, so the per-local vectors are allocated and reused rather than being one slot.
 	{"five locals", [][2]string{{"a", "A"}, {"b", "B"}, {"c", "A + B"}, {"d", "A - B"}, {"e", "A * B"}},
 		"a + b + c + d + e"},

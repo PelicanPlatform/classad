@@ -146,6 +146,15 @@ const (
 	// RMakeList sets Dst to the list holding the values in the registers listed by args[Args], in
 	// element order. The register-form twin of OpMakeList, and eager for the reason stated there.
 	RMakeList
+
+	// RSelect sets Dst to ApplySelect(A, src.selAttrs[Imm]). The register-form twin of OpSelect.
+	RSelect
+
+	// RStrcatStep sets Dst to strcat(A, B) and jumps to T when B is UNDEFINED or ERROR, falling
+	// through otherwise. Every step of one strcat writes the same Dst, which is what makes the jump
+	// a join with nothing to move: the value is already where the instruction after the chain reads
+	// it. The register-form twin of OpStrcatStep.
+	RStrcatStep
 )
 
 // RegInstr is one register-form instruction. Dst, A and B are register numbers; Imm is an index into
@@ -235,6 +244,8 @@ func lowerWithInit(p *Program, needInit []bool) *RegProgram {
 		newIdx:   make([]int32, len(p.code)+1),
 		pending:  map[int][]*joinPoint{},
 		localReg: make([]int32, len(p.locals)),
+
+		strcatDst: map[int]int32{},
 	}
 	for i := range l.localReg {
 		l.localReg[i] = l.reg()
@@ -335,6 +346,12 @@ type lowerer struct {
 	// ternDst is the destination allocated by each open ternary, popped by the RTernFalse that
 	// closes it. Its own stack for the same reason, and because ternaries nest.
 	ternDst []int32
+
+	// strcatDst is the destination every step of one strcat writes, keyed by the stack-form index
+	// the chain's jumps land on. That index identifies the chain: it is the instruction after the
+	// chain's last step, and no two chains share a last step, so a strcat nested in another's
+	// argument has a key of its own.
+	strcatDst map[int]int32
 
 	// pending maps a stack-form jump target to the joins that land there, innermost last.
 	pending map[int][]*joinPoint
@@ -628,6 +645,26 @@ func (l *lowerer) one(ip int) {
 		l.subDst = l.subDst[:n-1]
 		l.emit(RegInstr{Op: RSubscript, Dst: d, A: a, B: b})
 		l.push(d)
+	case OpSelect:
+		a := l.pop()
+		d := l.reg()
+		l.emit(RegInstr{Op: RSelect, Dst: d, A: a, Imm: in.A})
+		l.push(d)
+	case OpStrcatStep:
+		// All of one strcat's steps write one destination, so whichever step jumps to the end, the
+		// value is in the register the code after the chain reads -- the fall-through from the last
+		// step included -- and the jump needs no move. The accumulator of every step after the
+		// first IS that destination.
+		b := l.pop()
+		a := l.pop()
+		d, ok := l.strcatDst[int(in.A)]
+		if !ok {
+			d = l.reg()
+			l.strcatDst[int(in.A)] = d
+		}
+		j := l.emit(RegInstr{Op: RStrcatStep, Dst: d, A: a, B: b, T: in.A})
+		l.jumps = append(l.jumps, j)
+		l.push(d)
 	case OpTernBranch:
 		// The condition stays on the stack for the rest of the construct, exactly as a logical
 		// operator's left operand stays for its combine. The destination allocated here is written
@@ -867,7 +904,16 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			regs[in.Dst] = ev.ResolveRefNode(p.refs[in.Imm].node)
 			ip++
 		case RBinop:
-			regs[in.Dst] = ev.ApplyBinaryOp(p.ops[in.Imm], regs[in.A], regs[in.B])
+			var work int
+			var ok bool
+			l, r := regs[in.A], regs[in.B]
+			regs[in.Dst], work = applyBinop(ev, p.ops[in.Imm], l, r)
+			if p.script {
+				work = addWork(work, addWork(inputWork(l), inputWork(r)))
+			}
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			ip++
 		case RCombineAnd:
 			regs[in.Dst] = ev.ApplyBinaryOp("&&", regs[in.A], regs[in.B])
@@ -891,7 +937,12 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			for i, r := range srcs {
 				args[i] = regs[r]
 			}
-			regs[in.Dst] = classad.ApplyFunction(ev, f.name, args)
+			var work int
+			var ok bool
+			regs[in.Dst], work = applyFunc(ev, f, args)
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			ip++
 		case RMakeList:
 			srcs := rp.args[in.Args]
@@ -899,10 +950,18 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 			for i, r := range srcs {
 				els[i] = regs[r]
 			}
-			regs[in.Dst] = classad.NewListValue(els)
+			var work int
+			var ok bool
+			regs[in.Dst], work = captured(ev, classad.NewListValue(els))
+			if steps, ok = chargeWork(steps, addWork(work, capWork(regs[in.Dst])), budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
 			ip++
 		case REvalNode:
 			regs[in.Dst] = evalDelegated(ev, p.nodes[in.Imm], rp.nodeLocals[in.Imm], regs)
+			if p.script && capWork(regs[in.Dst]) != 0 {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, budget + 1
+			}
 			ip++
 		case RMove:
 			regs[in.Dst] = regs[in.A]
@@ -984,6 +1043,22 @@ func execReg(rp *RegProgram, ev *classad.Evaluator, regs []classad.Value, budget
 		case RSubscript:
 			regs[in.Dst] = ev.ApplySubscript(regs[in.A], regs[in.B])
 			ip++
+		case RSelect:
+			regs[in.Dst] = ev.ApplySelect(regs[in.A], p.selAttrs[in.Imm])
+			ip++
+		case RStrcatStep:
+			arg := regs[in.B]
+			var work int
+			var ok bool
+			regs[in.Dst], work = strcatStep(ev, regs[in.A], arg)
+			if steps, ok = chargeWork(steps, work, budget); !ok {
+				return classad.NewErrorValue(), false, faultPoint{site: -1}, steps
+			}
+			if arg.IsUndefined() || arg.IsError() {
+				ip = int(in.T)
+			} else {
+				ip++
+			}
 		default:
 			regs[in.Dst] = classad.NewErrorValue()
 			ip++

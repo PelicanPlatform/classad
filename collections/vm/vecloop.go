@@ -112,7 +112,7 @@ func (s *VecScratch) stepLoop(vops []int32, ct condTargets, ip int, perRecord in
 	r := &s.loops[len(s.loops)-1]
 	r.trips++
 	// Termination. Every live record is on this same trip, so this IS a per-record trip limit.
-	if r.trips*r.iterCost > perRecord {
+	if r.trips*r.iterCost+s.maxLaneWork > perRecord {
 		return 0, false
 	}
 	// Worth-it. A trip costs full width however few records are still going, so a loop that has run

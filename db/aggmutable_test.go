@@ -143,11 +143,22 @@ func TestDBAggregateColsStatsStats(t *testing.T) {
 		t.Errorf("a columnar-served aggregate reported a record scan: %+v", fast)
 	}
 
-	// MAX over a string column is not a shape the columnar accelerator covers, so this falls
-	// through to the projected scan and the stats must show the work.
-	var slow collections.ScanStats
+	// MAX over a string column is not a shape the attribute-reading columnar rungs cover, so
+	// the vectorized rung serves it, and its stats must show the work it did.
+	var vec collections.ScanStats
 	if _, err := d.AggregateColsStats("RequestMemory > 4096", []GroupCol{{Attr: "JobStatus"}},
-		[]AggSpec{{Func: AggMax, Arg: "Owner"}}, &slow, nil); err != nil {
+		[]AggSpec{{Func: AggMax, Arg: "Owner"}}, &vec, nil); err != nil {
+		t.Fatal(err)
+	}
+	if vec.Tier != collections.TierVector || vec.ExprBlocksVector+vec.ExprRowRecords == 0 {
+		t.Errorf("the vectorized rung reported no work: %+v", vec)
+	}
+
+	// The scan, driven on its own, must show its work.
+	var slow collections.ScanStats
+	if _, _, err := d.aggLadder(&slow, nil, false)[len(d.aggLadder(nil, nil, false))-1].Answer(AggRequest{
+		Constraint: "RequestMemory > 4096", GroupCols: []GroupCol{{Attr: "JobStatus"}},
+		Aggs: []AggSpec{{Func: AggMax, Arg: "Owner"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if slow.RecordsVisited == 0 {

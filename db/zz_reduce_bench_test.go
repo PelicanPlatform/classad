@@ -23,7 +23,7 @@ func benchReduce(b *testing.B, groups, perGroup int, aggs []AggSpec) {
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		out, err := aggregateValues(valueSeq(rows), []string{"Owner", "v"},
-			groupCols, aggs, []int{0}, aggArgCols(aggs), nil, 1<<20)
+			groupCols, aggs, []int{0}, aggArgCols(aggs), nil, 1<<20, nil)
 		if err != nil {
 			b.Fatal(err)
 		}

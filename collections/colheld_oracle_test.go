@@ -389,3 +389,99 @@ func heldNumStatsByScan(t *testing.T, a *Archive, q *vm.Query) int {
 	}
 	return n
 }
+
+// TestHeldAttrBitsSharesTheSchemaPass: a non-schema attribute's held bitmap (heldAttrBits) is exactly
+// the records whose remnant holds it, on segments with a held section and without. On one without, the
+// first ask also learns the schema fields' set in the same remnant pass, so the heldAt that follows reads
+// nothing more; on one with, it learns nothing about schema fields, which the section answers.
+func TestHeldAttrBitsSharesTheSchemaPass(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	s := remDictShape{name: "archive", archive: true, rowGroup: 2000}
+	for _, off := range []bool{false, true} {
+		var st remDictStore
+		if off {
+			st = buildHeldOffStore(t, s, 1, 1500, remDictAd)
+		} else {
+			st = buildRemDictStore(t, s, 1, 1500, remDictAd, nil)
+		}
+		c := st.c
+		stats, ok := c.intern.LookupID("Stats")
+		if !ok {
+			t.Fatal("no Stats")
+		}
+		segs := heldStoreSegments(c)
+		cells := 0
+		for _, cs := range segs {
+			if cs.isSchemaField(stats) {
+				t.Fatal("Stats is a schema field; the test needs one that is not")
+			}
+			// The oracle: Stats's records, by walking the stored remnants.
+			want := map[int]bool{}
+			seg, d := cs.arena, cs.arena.dict.Load()
+			gk := 0
+			for _, blk := range cs.blocks {
+				for k := 0; k < blk.n; k++ {
+					raw, err := decompressRec(seg.data, cs.offAt(gk), seg.codec, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e, expanded, err := blk.expandRemnant(raw, k, c.sharedColCache(), nil); err != nil {
+						t.Fatal(err)
+					} else if expanded {
+						raw = e
+					}
+					wire.Ad(raw).ForEachRaw(func(id uint32, name string, _ []byte) bool {
+						if name == "" && d != nil {
+							name = string(d.name(id))
+						} else if name == "" {
+							name, _ = c.intern.Name(id)
+						}
+						if strings.EqualFold(name, "Stats") {
+							want[gk] = true
+						}
+						return true
+					})
+					gk++
+				}
+			}
+			before := heldIndexBuilds.Load()
+			hb, ok := cs.heldAttrBits(stats, nil)
+			if !ok {
+				t.Fatal("the remnants could not be read")
+			}
+			for i := range cs.offsLen() {
+				if bitSet(hb, i) != want[i] {
+					t.Fatalf("off=%v: record %d holds Stats=%v, heldAttrBits says %v", off, i, want[i], !want[i])
+				}
+			}
+			cells += len(want)
+			if got := heldIndexBuilds.Load() - before; got != 1 {
+				t.Fatalf("off=%v: the first ask made %d remnant passes", off, got)
+			}
+			if cs.heldIdx.built.Load() == cs.heldBitmaps {
+				t.Fatalf("off=%v: the schema fields' set built=%v on a segment with a held section=%v",
+					off, cs.heldIdx.built.Load(), cs.heldBitmaps)
+			}
+			// heldAt now reads nothing more: from the section, or from the set the shared pass learned.
+			before = heldIndexBuilds.Load()
+			for _, blk := range cs.blocks {
+				for _, f := range cs.schema().fields {
+					blk.heldAt(0, f.id)
+				}
+			}
+			if got := heldIndexBuilds.Load() - before; got != 0 {
+				t.Fatalf("off=%v: heldAt after the shared pass made %d remnant passes", off, got)
+			}
+		}
+		if cells == 0 {
+			t.Fatal("no record holds Stats")
+		}
+		if !off {
+			continue
+		}
+		// The set the shared pass learned is the one a pass of its own learns.
+		requireHeldAnswersMatchOracle(t, "shared pass", c)
+	}
+}

@@ -612,3 +612,42 @@ func TestUnknownAggregateNameFailsTheQuery(t *testing.T) {
 		t.Fatalf("got %v, want ErrNoSuchAggregate", err)
 	}
 }
+
+// medianSrc is an exact median whose state is every value seen, grown with append and merged with
+// concat. It is here for the merge laws, not as the way to compute a median: every add copies the
+// state, so a group of n rows costs O(n^2), and a large group wants a built-in aggregate.
+const medianSrc = `
+def init():
+    return {}
+
+def add(s, v):
+    if isInteger(v) || isReal(v):
+        return append(s, v)
+    return s
+
+def merge(a, b):
+    return concat(a, b)
+
+def result(s):
+    n = size(s)
+    if n == 0:
+        return undefined
+    t = sort(s)
+    if n % 2 == 1:
+        return t[n / 2]
+    return (t[n / 2 - 1] + t[n / 2]) / 2.0
+`
+
+// TestScriptMedianObeysTheMergeLaws: the merge is concatenation, which is not commutative on the
+// state, and the answer is still order independent because result sorts. CheckAggregate is what
+// says so rather than this comment.
+func TestScriptMedianObeysTheMergeLaws(t *testing.T) {
+	a := mustAggregate(t, medianSrc, scriptagg.Spec{})
+	if err := db.CheckAggregate(a, samples()); err != nil {
+		t.Fatalf("CheckAggregate: %v", err)
+	}
+	// 4, 1, 2.5, 9, 7: the numbers in samples(), whose median is 4.
+	if got := fold(a, samples()).Result(); !sameNumber(got, classad.NewIntValue(4)) {
+		t.Errorf("median = %s, want 4", got)
+	}
+}

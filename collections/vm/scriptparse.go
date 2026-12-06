@@ -669,11 +669,10 @@ func (p *scriptParser) assignment(ln scriptLine) (stmt, error) {
 		// the right is read BEFORE this statement binds anything, so on a first use it is the
 		// attribute. That falls out of emitting the right-hand side before the binding, which is
 		// what Let already does, so the sugar needs nothing of its own.
-		rhs = &ast.BinaryOp{
-			Op:    string(op.aug),
-			Left:  ast.NewAttributeReference(name, ast.NoScope),
-			Right: &ast.ParenExpr{Inner: rhs},
-		}
+		//
+		// `+=` is the one that is not quite sugar: on a list it concatenates, where `+` is ERROR.
+		// It compiles to its own operator, and addAssign says exactly where the two differ.
+		rhs = augmented(name, op.aug, rhs)
 	}
 	return &letStmt{stmtAt: stmtAt{ln.off}, name: name, expr: rhs}, nil
 }

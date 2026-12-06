@@ -162,8 +162,9 @@ func phaseCases() []phaseCase {
 			_, err := c.ArchiveAggregate(ctx, "history", "JobStatus == 4", []string{"Owner"}, []AggSpec{{Func: db.AggCount, Arg: "*"}})
 			return err
 		}},
-		{"aggregate: archive, scan rung", []collections.Phase{collections.PhaseDeclined, collections.PhaseParse, collections.PhasePlan, collections.PhaseRecords, collections.PhaseAggregate, collections.PhaseEncode}, func(ctx context.Context, c *Client) error {
-			// Grouped by an expression, which no column holds: the columnar rungs decline.
+		{"aggregate: archive, vector rung", []collections.Phase{collections.PhaseDeclined, collections.PhaseAggregate, collections.PhaseEncode}, func(ctx context.Context, c *Client) error {
+			// Grouped by an expression-valued attribute, which no column holds: the attribute
+			// rungs decline and the vectorized rung evaluates it.
 			_, err := c.ArchiveAggregate(ctx, "history", "JobStatus == 4", []string{"Requirements"}, []AggSpec{{Func: db.AggSum, Arg: "RemoteWallClockTime"}})
 			return err
 		}},

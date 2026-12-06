@@ -150,6 +150,12 @@ func validAggName(name string) bool {
 
 // RegisterAggregate registers agg under name, for use as AggSpec{Func: AggUser, UserFunc: name}.
 //
+// A name may be a built-in distribution aggregate's -- MEDIAN, PERCENTILE, APPROX_MEDIAN,
+// APPROX_PERCENTILE, STDDEV. Which one a query means is the front end's choice, since the request
+// names AggUser or the built-in selector explicitly; the SQL front end gives a registered aggregate
+// precedence, so a site aggregate registered before these were built in keeps its meaning, and the
+// built-in applies where nothing is registered under the name.
+//
 // It fails rather than overwriting, so that what an aggregate means cannot depend on package
 // initialization order. A caller that MEANS to install over whatever is there says so, with
 // ReplaceAggregate.

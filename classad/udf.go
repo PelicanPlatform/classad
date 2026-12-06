@@ -3,6 +3,7 @@ package classad
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 )
@@ -44,6 +45,10 @@ import (
 var (
 	// ErrBuiltinName means the name is already a built-in, which a UDF may not shadow.
 	ErrBuiltinName = errors.New("classad: name is a built-in")
+
+	// ErrScriptBuiltinName means the name is reserved for a ClassAd Script built-in (see
+	// ScriptBuiltinName), which a UDF may not take.
+	ErrScriptBuiltinName = errors.New("classad: name is reserved for a ClassAd Script built-in")
 	// ErrFunctionExists means the name is already registered as a UDF.
 	ErrFunctionExists = errors.New("classad: function already registered")
 	// ErrBadFunction means the registration itself is malformed: a nil function, a name no
@@ -115,6 +120,9 @@ func RegisterFunction(name string, minArgs, maxArgs int, fn Func) error {
 	if _, isBuiltin := functionArity[folded]; isBuiltin {
 		return fmt.Errorf("RegisterFunction(%q): %w", name, ErrBuiltinName)
 	}
+	if scriptBuiltinNames[folded] {
+		return fmt.Errorf("RegisterFunction(%q): %w", name, ErrScriptBuiltinName)
+	}
 	entry := udfEntry{name: name, arity: funcArity{min: minArgs, max: maxArgs}, fn: fn}
 	for {
 		cur := udfs.Load()
@@ -174,6 +182,31 @@ func KnownFunctionName(name string) bool {
 func BuiltinFunctionName(name string) bool {
 	_, isBuiltin := functionArity[strings.ToLower(name)]
 	return isBuiltin
+}
+
+// scriptBuiltinNames are the functions ClassAd Script defines beyond the ClassAd built-ins
+// (collections/vm, scriptbuiltin.go), folded. They are not ClassAd functions -- an expression outside
+// a script that calls one gets an unknown function -- but the script compiler resolves them when a
+// script compiles, so a UDF registered under one of these names later would give the same script
+// source two meanings over the life of a process: the built-in before the registration, the UDF
+// after. Reserving them here, where registration is decided, is what keeps one meaning per name.
+// The script compiler's test asserts this list and its own table are the same.
+var scriptBuiltinNames = map[string]bool{
+	"append": true, "attrs": true, "concat": true, "sort": true, "sqrt": true,
+}
+
+// ScriptBuiltinName reports whether name (case-insensitive) is reserved for a ClassAd Script
+// built-in, which RegisterFunction refuses with ErrScriptBuiltinName.
+func ScriptBuiltinName(name string) bool { return scriptBuiltinNames[strings.ToLower(name)] }
+
+// ScriptBuiltinNames returns the reserved script built-in names, sorted.
+func ScriptBuiltinNames() []string {
+	out := make([]string, 0, len(scriptBuiltinNames))
+	for n := range scriptBuiltinNames {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // RegisteredFunctions returns the registered names, as registered, for diagnostics. The order is

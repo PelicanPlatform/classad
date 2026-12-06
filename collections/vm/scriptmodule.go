@@ -237,10 +237,14 @@ func (f *ScriptFunc) Program() *Program { return f.sp.Program() }
 //     and a registered function that hung would hang a scan over every record in a store rather
 //     than fail one expression. There is no way to report "did not finish" through a Value, and
 //     ERROR is the answer that propagates like any other failure.
-func (f *ScriptFunc) Call(args []classad.Value) classad.Value {
+//   - A CYCLE IN AN ARGUMENT is ERROR. An argument ad can be cyclic, and reading one of its
+//     attributes -- a select, a subscript -- is then a cycle the evaluator reports by panicking.
+//     The same read in an expression is ERROR, and a panic here would unwind into the scan.
+func (f *ScriptFunc) Call(args []classad.Value) (result classad.Value) {
 	if len(args) != len(f.paramRegs) {
 		return classad.NewErrorValue()
 	}
+	defer classad.RecoverCyclic(&result)
 	regs := make([]classad.Value, f.sp.rp.nregs)
 	for i, r := range f.paramRegs {
 		regs[r] = args[i]
@@ -249,7 +253,22 @@ func (f *ScriptFunc) Call(args []classad.Value) classad.Value {
 	// program has no reference load and no delegated subtree: the evaluator is reached for operators
 	// and for strict built-in calls over values, neither of which consults a scope. It is allocated
 	// per call rather than shared, because an Evaluator carries per-evaluation state.
-	result, _, _, _ := execReg(f.sp.rp, classad.NewEvaluator(nil), regs, f.budget)
+	//
+	// THE CLOCK IS OFF. An argument ad that lacks CurrentTime would otherwise answer the wall clock
+	// for `s.CurrentTime`, `s["CurrentTime"]` or an attribute of s written over it, and the function
+	// would stop being a function of its arguments. With it off, a CurrentTime the ad does not
+	// define is a missing attribute, UNDEFINED.
+	//
+	// A RESULT THAT CARRIES UNEVALUATED PARTS OF AN ARGUMENT IS RETURNED AS IT IS. A list or an ad
+	// read from an argument ad holds expressions, and whoever evaluates them later does so under
+	// their own evaluator: `f(N)[0]`, with f returning s.L, is evaluated by the caller exactly as
+	// `N.L[0]` would be, clock and all. The function computed nothing time-dependent -- inside it,
+	// s.L[0] is UNDEFINED -- it handed back part of what it was given. Evaluating the result here
+	// instead would be unbounded on self-referential argument data ([A = {A, A}] doubles at every
+	// level), which is a scan worker wedged by one ad.
+	ev := classad.NewEvaluator(nil)
+	ev.DisableCurrentTime()
+	result, _, _, _ = execReg(f.sp.rp, ev, regs, f.budget)
 	return result
 }
 

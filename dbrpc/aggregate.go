@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -35,6 +36,13 @@ const (
 	// rides the extended opcodes for the same reason AggCountDistinct does, so a server that
 	// does not know it refuses rather than answering the column with something else.
 	AggApproxCountDistinct = db.AggApproxCountDistinct
+	// The distribution aggregates (see db.AggMedian). They ride only the expression opcodes,
+	// which carry AggSpec.Param, and are refused against a server without FeatQuantiles.
+	AggMedian           = db.AggMedian
+	AggPercentile       = db.AggPercentile
+	AggApproxMedian     = db.AggApproxMedian
+	AggApproxPercentile = db.AggApproxPercentile
+	AggStddev           = db.AggStddev
 )
 
 // Aggregate runs a server-side GROUP BY: the server buckets the constraint match
@@ -55,6 +63,14 @@ func (c *Client) Aggregate(ctx context.Context, constraint string, groupBy []str
 
 // AggregateTable is Aggregate on the named table.
 func (c *Client) AggregateTable(ctx context.Context, table, constraint string, groupBy []string, aggs []AggSpec) ([]AggRow, error) {
+	// An expression argument rides only the expression frame, which is the bucketed one.
+	if hasAggExpr(aggs) {
+		groups := make([]GroupCol, len(groupBy))
+		for i, g := range groupBy {
+			groups[i] = GroupCol{Attr: g}
+		}
+		return c.AggregateBucketedTable(ctx, table, constraint, groups, aggs)
+	}
 	form := aggSpecFormFor(aggs)
 	if err := c.refuseUnservableAggregate(aggs, form); err != nil {
 		return nil, err
@@ -148,8 +164,14 @@ func (c *Client) AggregateBucketed(ctx context.Context, constraint string, group
 
 // AggregateBucketedTable is AggregateBucketed on the named table.
 func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint string, groups []GroupCol, aggs []AggSpec) ([]AggRow, error) {
-	groupExpr := hasGroupExpr(groups)
+	// The expression frame carries a group expression too, so a request with an expression
+	// argument writes every group's expression field, empty or not.
+	aggExpr := hasAggExpr(aggs)
+	groupExpr := hasGroupExpr(groups) || aggExpr
 	if err := c.refuseUnservableGroupExpr(groups); err != nil {
+		return nil, err
+	}
+	if err := c.refuseUnservableAggExpr(aggs); err != nil {
 		return nil, err
 	}
 	form := aggSpecFormFor(aggs)
@@ -163,9 +185,14 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 	if typed {
 		form = aggSpecNamed
 	}
+	if aggExpr {
+		form = aggSpecExpr
+	}
 	build := func(id uint64) []byte {
 		o := opAggregateBucketed
 		switch {
+		case aggExpr:
+			o = opAggregateExpr // the group-expression frame, each spec carrying an expression
 		case groupExpr:
 			o = opAggregateGroupExpr // the typed frame, each group entry carrying an expression
 		case typed:
@@ -213,6 +240,9 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 				// caller can fall back to client-side bucketing -- but NOT for a filtered
 				// or named request, where dropping the filters or the aggregate's name
 				// would change the answer.
+				if aggExpr {
+					return nil, ErrAggExprUnsupported
+				}
 				if groupExpr {
 					return nil, ErrGroupExprUnsupported
 				}
@@ -234,6 +264,51 @@ func (c *Client) AggregateBucketedTable(ctx context.Context, table, constraint s
 // and the server is too old to know the opcodes that carry one. A caller may group
 // client-side instead; retrying as a group by Attr would answer a different question.
 var ErrGroupExprUnsupported = errors.New("dbrpc: server does not support grouping by an expression")
+
+// ErrAggExprUnsupported is returned when an aggregate's argument is an expression
+// (AggSpec.Expr) and the server is too old to know the opcodes that carry one. Retrying with
+// Arg alone would aggregate a different value; there is no fallback.
+var ErrAggExprUnsupported = errors.New("dbrpc: server does not support an expression as an aggregate argument")
+
+// hasAggExpr reports whether any aggregate needs the expression frame: an argument expression,
+// or a distribution aggregate (db.AggMedian and after), which only that frame refuses on a server
+// that does not know it.
+func hasAggExpr(aggs []AggSpec) bool {
+	for _, a := range aggs {
+		if a.Expr != "" || a.Func >= db.AggMedian && a.Func <= db.AggStddev {
+			return true
+		}
+	}
+	return false
+}
+
+// hasQuantile reports whether any aggregate is a distribution aggregate.
+func hasQuantile(aggs []AggSpec) bool {
+	for _, a := range aggs {
+		if a.Func >= db.AggMedian && a.Func <= db.AggStddev {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrQuantileUnsupported is returned when a request asks for MEDIAN, PERCENTILE, their
+// approximate forms or STDDEV and the server advertised its features without FeatQuantiles.
+var ErrQuantileUnsupported = errors.New("dbrpc: server does not support MEDIAN/PERCENTILE/STDDEV aggregates")
+
+// refuseUnservableAggExpr stops an expression-argument request to a server that advertised its
+// features without FeatAggExpr. A silent server is probed, and refuses with the same error.
+func (c *Client) refuseUnservableAggExpr(aggs []AggSpec) error {
+	if hasQuantile(aggs) && c.Supports(FeatQuantiles) == SupportNo {
+		return fmt.Errorf("%w: the server advertised its features and this was not among them",
+			ErrQuantileUnsupported)
+	}
+	if hasAggExpr(aggs) && c.Supports(FeatAggExpr) == SupportNo {
+		return fmt.Errorf("%w: the server advertised its features and this was not among them",
+			ErrAggExprUnsupported)
+	}
+	return nil
+}
 
 // hasGroupExpr reports whether any group column groups by an expression.
 func hasGroupExpr(groups []GroupCol) bool {
@@ -311,6 +386,12 @@ func (s *Server) streamAggregateGroupExpr(ctx context.Context, reqID uint64, r *
 	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecNamed, true, true, write, qlog)
 }
 
+// streamAggregateExpr is streamAggregateGroupExpr whose specs also carry an argument
+// expression (opAggregateExpr).
+func (s *Server) streamAggregateExpr(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
+	s.streamAggregateWidths(ctx, reqID, r, includePrivate, aggSpecExpr, true, true, write, qlog)
+}
+
 func (s *Server) streamAggregateWidths(ctx context.Context, reqID uint64, r *reader, includePrivate bool, form aggSpecForm, typed, groupExpr bool, write func([]byte), qlog func(QueryLog)) {
 	table := r.str()
 	constraint := r.str()
@@ -344,6 +425,11 @@ const (
 	aggSpecBase     aggSpecForm = iota // [func u8][arg]            -- opAggregate, opArchiveAggregate
 	aggSpecFiltered                    // [func u8][arg][filter]    -- the *Filtered opcodes
 	aggSpecNamed                       // [func u8][arg][filter][name] -- the *Named opcodes
+	// [func u8][arg][filter][name][expr][nParam u8]{[param f64]} -- the *Expr opcodes. expr is
+	// the argument expression (AggSpec.Expr), empty for an attribute argument. The parameters
+	// are reserved for an aggregate taking a second, constant argument; a server that knows of
+	// none refuses a nonzero count rather than ignoring it.
+	aggSpecExpr
 )
 
 // readAggSpecs reads the [nAgg]{[func u8][arg]} tail shared by the aggregate opcodes,
@@ -377,6 +463,37 @@ func readAggSpecs(r *reader, reqID uint64, write func([]byte), form aggSpecForm)
 		if aggs[i].Func == db.AggUser && aggs[i].UserFunc == "" {
 			write(respBad(reqID))
 			return nil, false
+		}
+		// A distribution aggregate rides only the expression frames, which carry PERCENTILE's
+		// fraction; on an older frame it would be answered as PERCENTILE(x, 0), the minimum.
+		if form < aggSpecExpr && aggs[i].Func >= db.AggMedian && aggs[i].Func <= db.AggStddev {
+			write(respErr(reqID, fmt.Sprintf("aggregate function %d rides only the expression opcodes", aggs[i].Func)))
+			return nil, false
+		}
+		if form >= aggSpecExpr {
+			aggs[i].Expr = r.str()
+			// The older frames answer an unknown function "undefined"; this one refuses it, so a
+			// function added later on this opcode cannot be silently misread by this server. A
+			// list-valued aggregate needs a bound this frame has no field for.
+			if aggs[i].Func > db.AggStddev || aggs[i].Func == db.AggList {
+				write(respErr(reqID, fmt.Sprintf("unknown aggregate function %d", aggs[i].Func)))
+				return nil, false
+			}
+			// A function taking a constant second argument carries exactly one parameter, and
+			// every other function none.
+			n := int(r.u8())
+			want := 0
+			if aggs[i].Func.TakesParam() {
+				want = 1
+			}
+			if n != want {
+				write(respErr(reqID, fmt.Sprintf("aggregate function %d takes %d parameter(s), not %d",
+					aggs[i].Func, want, n)))
+				return nil, false
+			}
+			if want == 1 {
+				aggs[i].Param = math.Float64frombits(r.u64())
+			}
 		}
 	}
 	if r.err != nil {
@@ -492,6 +609,14 @@ func putAggSpecs(b []byte, aggs []AggSpec, form aggSpecForm) []byte {
 		if form >= aggSpecNamed {
 			b = putStr(b, a.UserFunc)
 		}
+		if form >= aggSpecExpr {
+			b = putStr(b, a.Expr)
+			if a.Func.TakesParam() {
+				b = putU64(putU8(b, 1), math.Float64bits(a.Param))
+			} else {
+				b = putU8(b, 0)
+			}
+		}
 	}
 	return b
 }
@@ -558,8 +683,11 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 		if refusePrivateGroups(reqID, groupCols, write) {
 			return
 		}
+		if refusePrivateAggExprs(reqID, aggs, write) {
+			return
+		}
 		for _, a := range aggs {
-			if a.Arg != "*" && classad.IsPrivateAttribute(a.Arg) {
+			if a.Arg != "*" && a.Expr == "" && privateName(a.Arg) {
 				write(respErr(reqID, "cannot aggregate private attribute "+a.Arg))
 				return
 			}
@@ -657,6 +785,35 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 	ph.Record(collections.PhaseEncode, m)
 }
 
+// privateName reports whether an attribute NAME is private, or -- for a name a reader might send
+// spelled as a scoped reference, `MY.ClaimId` -- reads one when parsed as an expression. A name is
+// read as a name everywhere, so the second test only makes the check stricter.
+func privateName(name string) bool {
+	if classad.IsPrivateAttribute(name) {
+		return true
+	}
+	ref, _ := db.PrivateConstraintRef(name)
+	return ref != ""
+}
+
+// refusePrivateAggExprs refuses, for an unprivileged reader, an aggregate argument expression
+// reading a private attribute, with the authorization walker a filter is checked with.
+func refusePrivateAggExprs(reqID uint64, aggs []AggSpec, write func([]byte)) bool {
+	for _, a := range aggs {
+		if a.Expr == "" {
+			continue
+		}
+		if ref, dynamic := db.PrivateConstraintRef(a.Expr); ref != "" {
+			write(respErr(reqID, "cannot aggregate private attribute "+ref))
+			return true
+		} else if dynamic {
+			write(respErr(reqID, "cannot use a dynamic attribute reference in an aggregate argument"))
+			return true
+		}
+	}
+	return false
+}
+
 // refusePrivateGroups refuses, for an unprivileged reader, a group column naming a private
 // attribute or an expression reading one. An expression is checked with the authorization
 // walker, as a filter is, so a scoped or dynamic reference does not slip past it.
@@ -672,7 +829,7 @@ func refusePrivateGroups(reqID uint64, groupCols []GroupCol, write func([]byte))
 			}
 			continue
 		}
-		if classad.IsPrivateAttribute(g.Attr) {
+		if privateName(g.Attr) {
 			write(respErr(reqID, "cannot group by private attribute "+g.Attr))
 			return true
 		}

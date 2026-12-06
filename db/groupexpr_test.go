@@ -213,8 +213,8 @@ func TestGroupExprSkipsAttributeRungs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Tier != collections.TierScan {
-			t.Errorf("archive %q: answered by %v, want the record scan", constraint, st.Tier)
+		if st.Tier != collections.TierScan && st.Tier != collections.TierVector {
+			t.Errorf("archive %q: answered by %v, want the vectorized rung or the record scan", constraint, st.Tier)
 		}
 		for _, r := range rows {
 			if !strings.HasSuffix(r.Group[0], "00") {

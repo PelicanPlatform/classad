@@ -40,7 +40,7 @@ func stackSuccs(p *Program, ip int, buf []int) []int {
 	buf = buf[:0]
 	in := p.code[ip]
 	switch in.Op {
-	case OpShortAnd, OpShortOr, OpJmpIfNotUndef, OpShortSubscript:
+	case OpShortAnd, OpShortOr, OpJmpIfNotUndef, OpShortSubscript, OpStrcatStep:
 		// Conditional: taken to A, or fall through.
 		return append(buf, int(in.A), ip+1)
 	case OpJmp, OpJmpVoid:
@@ -205,6 +205,9 @@ func regSuccs(rp *RegProgram, ip int, buf []int) []int {
 		return append(buf, ip+1, int(t.onFalse), int(t.onUndef), int(t.onError))
 	case RShortAnd, RShortOr, RJmpIfDefined, RShortSubscript:
 		// Defines Dst and jumps, or falls through without defining it.
+		return append(buf, int(in.T), ip+1)
+	case RStrcatStep:
+		// Defines Dst on both paths, and jumps or falls through.
 		return append(buf, int(in.T), ip+1)
 	case RTernBranch:
 		return append(buf, ip+1, int(rp.conds[in.Imm].onFalse), int(in.T))
