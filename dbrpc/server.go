@@ -1101,9 +1101,9 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 		write(respErr(reqID, err.Error()))
 		return
 	}
-	daemon := sc.opts.Privileged
+	seesSystem := sc.opts.authz().seesSystemKeys()
 	for ev := range seq {
-		if !daemon && db.IsSystemKey(ev.Key) {
+		if !seesSystem && db.IsSystemKey(ev.Key) {
 			continue
 		}
 		b := putU8(respHead(reqID, stStream), byte(ev.Kind))
