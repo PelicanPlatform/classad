@@ -312,7 +312,7 @@ func TestConvertOldToNewFormat(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := convertOldToNewFormat(tt.input)
+			result, _ := convertOldToNewFormat(tt.input)
 			if result != tt.expected {
 				t.Errorf("convertOldToNewFormat() = %q, expected %q", result, tt.expected)
 			}
@@ -338,7 +338,9 @@ func TestParseOldCommentsRespectStrings(t *testing.T) {
 		{"escaped quote then marker", "A = \"a\\\"/* b\"\nB = 2", map[string]string{"A": `"a\"/* b"`, "B": "2"}},
 		{"trailing block comment", "A = 1 /* note */\nB = 2", map[string]string{"A": "1", "B": "2"}},
 		{"trailing line comment", "A = 1 // note\nB = 2", map[string]string{"A": "1", "B": "2"}},
-		{"block across lines", "A = 1 /* starts\nstill comment\nends */ B = 2\nC = 3", map[string]string{"A": "1", "B": "2", "C": "3"}},
+		{"unclosed block after code ends with its line", "A = 1 /* open\nB = 2", map[string]string{"A": "1", "B": "2"}},
+		{"block comment on lines of its own", "A = 1\n/* starts\nstill comment */\nC = 3", map[string]string{"A": "1", "C": "3"}},
+		{"carriage return before the newline", "A = \"x\"\r\nB = 2\r", map[string]string{"A": `"x"`, "B": "2"}},
 		{"block between tokens", "A = 1 /* c */ + 2\nB = 2", map[string]string{"A": "(1 + 2)", "B": "2"}},
 		{"hash line", "# comment\nA = 1", map[string]string{"A": "1"}},
 		{"leading block", "/* header */\nA = \"x\"", map[string]string{"A": `"x"`}},
@@ -381,5 +383,25 @@ func TestParseOldStringEndingInBackslash(t *testing.T) {
 	}
 	if len(ad.Attributes) != 3 {
 		t.Errorf("read %d attributes, want 3: %v", len(ad.Attributes), ad)
+	}
+}
+
+// TestParseOldRefusesWhatCppRefuses: lines the C++ reader refuses are refused -- a string literal not
+// closed by the end of its line (whatever follows the backslash-quote), a block comment opened on a
+// line of its own and never closed, and the remains of a block comment that ran past the line it
+// opened after code.
+func TestParseOldRefusesWhatCppRefuses(t *testing.T) {
+	for _, input := range []string{
+		"A = \"back\\\" \nB = 2",
+		"A = \"back\\\"\t\nB = 2",
+		"A = \"open\nB = 2",
+		"A = \"x\\\" // c\nB = 2",
+		"/* c\nA = 1",
+		"A = 1 /* c */ /* d\nB = 2 */\nC = 3",
+		"/**/ /* d\nA = 1",
+	} {
+		if ad, err := ParseOldClassAd(input); err == nil {
+			t.Errorf("ParseOldClassAd(%q) = %v, want an error", input, ad)
+		}
 	}
 }

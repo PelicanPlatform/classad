@@ -124,12 +124,12 @@ func TestReaderParserReadError(t *testing.T) {
 
 func TestConvertOldToNewFormatBranches(t *testing.T) {
 	// Semicolon already present
-	out := convertOldToNewFormat("Foo = 1;\n// comment")
+	out, _ := convertOldToNewFormat("Foo = 1;\n// comment")
 	if !strings.Contains(out, "Foo = 1;\n") {
 		t.Fatalf("expected semicolon branch to preserve suffix, got %q", out)
 	}
 	// Non-assignment line preserved
-	out = convertOldToNewFormat("Req = A\n  && B")
+	out, _ = convertOldToNewFormat("Req = A\n  && B")
 	if !strings.Contains(out, "  && B\n") {
 		t.Fatalf("expected non-assignment line to be kept, got %q", out)
 	}
