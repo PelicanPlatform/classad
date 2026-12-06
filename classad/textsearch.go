@@ -326,7 +326,7 @@ func (e *Evaluator) evaluateTextMatchAll(args []ast.Expr) Value {
 }
 
 // TextFieldsOf returns the fields textMatchAll searches in ad: the values of its non-private
-// attributes whose value is a string literal, in the ad's attribute order.
+// attributes whose value is a bare string literal (not parenthesized), in the ad's attribute order.
 func TextFieldsOf(ad *ClassAd) []string {
 	if ad == nil {
 		return nil
@@ -336,7 +336,8 @@ func TextFieldsOf(ad *ClassAd) []string {
 		if a == nil || IsPrivateAttribute(a.Name) {
 			continue
 		}
-		if s, ok := unwrapParens(a.Value).(*ast.StringLiteral); ok {
+		// A bare literal only: a parenthesized string is an expression, as the index sees it.
+		if s, ok := a.Value.(*ast.StringLiteral); ok {
 			fields = append(fields, s.Value)
 		}
 	}

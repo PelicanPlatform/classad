@@ -235,7 +235,9 @@ func (si *segIndex) indexTextRecord(o uint32, ad wire.Ad, spec *indexSpec, dict 
 			if classad.IsPrivateAttribute(name) {
 				return
 			}
-			if sealed(name) {
+			// Sealed by today's policy, or stored sealed under an earlier one: either way the
+			// evaluator may see plaintext the index cannot.
+			if sealed(name) || wire.IsEncryptedNode(node) {
 				tp.exc.Add(o)
 				return
 			}
@@ -250,7 +252,7 @@ func (si *segIndex) indexTextRecord(o uint32, ad wire.Ad, spec *indexSpec, dict 
 		if !ok {
 			continue // absent: no field, and the evaluator finds none either
 		}
-		if sealed(ts.names[i]) {
+		if sealed(ts.names[i]) || wire.IsEncryptedNode(node) {
 			tp.exc.Add(o)
 			continue
 		}
