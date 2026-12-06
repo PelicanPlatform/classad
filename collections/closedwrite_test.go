@@ -131,12 +131,12 @@ func TestWriteRacingCloseLosesNothingReported(t *testing.T) {
 				for i := 0; i < 200; i++ {
 					k := fmt.Sprintf("g%d-%d", g, i)
 					if g%3 == 0 {
-						if err := c.Put([]byte(k), ad); err == nil {
+						if perr := c.Put([]byte(k), ad); perr == nil {
 							mu.Lock()
 							done[k] = true
 							mu.Unlock()
-						} else if !errors.Is(err, ErrClosed) {
-							t.Errorf("put: %v", err)
+						} else if !errors.Is(perr, ErrClosed) {
+							t.Errorf("put: %v", perr)
 						}
 						continue
 					}
