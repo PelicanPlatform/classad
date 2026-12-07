@@ -320,6 +320,12 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
+		if !errors.Is(err, ErrFrameTooLarge) {
+			// Only a size refusal promises that nothing was written. Any other write error may
+			// have left part of a message on the stream, and the next request's frames would be
+			// read as its continuation: close, and the read loop fails every pending call.
+			_ = c.conn.Close() //nolint:errcheck // the write error is the report
+		}
 		return nil, st, err
 	}
 	return p, st, nil

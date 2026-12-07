@@ -221,7 +221,7 @@ func TestQueryValuesWideRowsArriveWhole(t *testing.T) {
 	}
 }
 
-// TestValueRowTooLargeFailsTheRequest: a single row larger than any frame the transport carries
+// TestValueRowTooLargeFailsTheRequest: a single row larger than any message the transport carries
 // cannot be split, so the read must FAIL -- an error that says why -- rather than come back short
 // and clean. And only that read: the connection, and every other request on it, carry on.
 func TestValueRowTooLargeFailsTheRequest(t *testing.T) {
@@ -244,7 +244,7 @@ func TestValueRowTooLargeFailsTheRequest(t *testing.T) {
 	}
 	big := classad.New()
 	big.InsertAttr("ClusterId", int64(small))
-	big.InsertAttrString("Blob", strings.Repeat("b", stream.MaxMessageSize+1024))
+	big.InsertAttrString("Blob", strings.Repeat("b", maxCedarMessage+1024))
 	if perr := tbl.Put("big.0", big); perr != nil {
 		t.Fatal(perr)
 	}
@@ -368,7 +368,7 @@ func TestWatchEventTooLargeEndsTheWatch(t *testing.T) {
 		}
 	}
 	put("before", 10)
-	put("big", stream.MaxMessageSize+1024)
+	put("big", maxCedarMessage+1024)
 	put("after", 10)
 
 	var got []string
@@ -399,15 +399,15 @@ func TestWatchEventTooLargeEndsTheWatch(t *testing.T) {
 	}
 }
 
-// TestCedarConnRefusesOversizeWithoutWriting: cedarConn turns a frame over the CEDAR limit into
-// ErrFrameTooLarge before CEDAR sees it, and the stream is untouched -- the next frame arrives
-// intact. The server's choice between failing one request and closing the connection rests on
+// TestCedarConnRefusesOversizeWithoutWriting: cedarConn turns a message over maxCedarMessage into
+// ErrFrameTooLarge before CEDAR sees any of it, and the stream is untouched -- the next message
+// arrives intact. The server's choice between failing one request and closing the connection rests on
 // exactly this.
 func TestCedarConnRefusesOversizeWithoutWriting(t *testing.T) {
 	a, b := cedarPipe()
 	defer a.Close()
 	defer b.Close()
-	if err := a.WriteMsg(make([]byte, maxCedarFrame+1)); !errors.Is(err, ErrFrameTooLarge) {
+	if err := a.WriteMsg(make([]byte, maxCedarMessage+1)); !errors.Is(err, ErrFrameTooLarge) {
 		t.Fatalf("oversize write: %v, want ErrFrameTooLarge", err)
 	}
 	got := make(chan []byte, 1)
@@ -415,10 +415,10 @@ func TestCedarConnRefusesOversizeWithoutWriting(t *testing.T) {
 		m, _ := b.ReadMsg()
 		got <- m
 	}()
-	full := make([]byte, maxCedarFrame)
+	full := make([]byte, maxCedarMessage)
 	full[0], full[len(full)-1] = 'a', 'z'
 	if err := a.WriteMsg(full); err != nil {
-		t.Fatalf("a frame at the limit: %v", err)
+		t.Fatalf("a message at the limit: %v", err)
 	}
 	select {
 	case m := <-got:
