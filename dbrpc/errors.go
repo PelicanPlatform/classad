@@ -104,8 +104,8 @@ func (e *ServerError) Is(target error) bool {
 
 // ErrFrameTooLarge reports a frame larger than the transport will carry. A MsgConn returns an
 // error wrapping it from WriteMsg when it refused a frame for its size WITHOUT writing any of
-// it, so the connection is still usable; cedarConn does, for a frame over the CEDAR stream's
-// MaxMessageSize. The server answers such a refusal of one of its reply frames by failing that
+// it, so the connection is still usable; cedarConn does, for a message over maxCedarMessage
+// (sixteen CEDAR frames). The server answers such a refusal of one of its reply frames by failing that
 // one request, and the client sees it as a *ServerError that matches ErrFrameTooLarge. A
 // client's own request frame refused the same way comes back from the call wrapping it.
 //

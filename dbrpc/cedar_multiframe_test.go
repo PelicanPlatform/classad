@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +59,14 @@ func TestCedarConnCarriesAMessageAcrossFrames(t *testing.T) {
 			defer a.Close()
 			defer b.Close()
 
-			var want [][]byte
+			// The first write is one byte over a frame, so the stream's first encrypted frame -- the
+			// only one that also carries the 16-byte IV -- is a full one: a split even one byte later
+			// puts it over CEDAR's on-wire limit.
+			first := make([]byte, maxCedarFrame+1)
+			if _, err := rand.Read(first); err != nil {
+				t.Fatal(err)
+			}
+			want := [][]byte{first}
 			for i, n := range sizes {
 				m := make([]byte, n)
 				if _, err := rand.Read(m); err != nil {
@@ -81,6 +90,7 @@ func TestCedarConnCarriesAMessageAcrossFrames(t *testing.T) {
 			for i, w := range want {
 				got, err := b.ReadMsg()
 				if err != nil {
+					_ = b.Close() // unblocks a writer stuck on the pipe, so errc is answered
 					t.Fatalf("message %d (%d bytes): %v (writer: %v)", i, len(w), err, <-errc)
 				}
 				if !bytes.Equal(got, w) {
@@ -225,5 +235,78 @@ func TestValueRowAcrossFramesArrives(t *testing.T) {
 	}
 	if n := f.meter.refused.Load(); n != 0 {
 		t.Fatalf("the transport refused %d frames", n)
+	}
+}
+
+// failingWrites wraps a client transport: while fail is set, WriteMsg returns err without writing.
+type failingWrites struct {
+	MsgConn
+	fail   atomic.Bool
+	err    error
+	closed atomic.Bool
+}
+
+func (f *failingWrites) WriteMsg(b []byte) error {
+	if f.fail.Load() {
+		return f.err
+	}
+	return f.MsgConn.WriteMsg(b)
+}
+
+func (f *failingWrites) Close() error {
+	f.closed.Store(true)
+	return f.MsgConn.Close()
+}
+
+// TestClientClosesOnAPartialWrite: a request write that fails for any reason but a size refusal
+// may have put part of a message on the stream, so the client closes the connection and later
+// calls fail, rather than send frames the server would read as that message's continuation. A
+// size refusal wrote nothing, and the connection carries on.
+func TestClientClosesOnAPartialWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantClose bool
+	}{
+		{"size refusal", fmt.Errorf("%w: test", ErrFrameTooLarge), false},
+		{"socket error", errors.New("broken pipe"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cat, err := db.OpenCatalog(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, cerr := cat.CreateTable("jobs"); cerr != nil {
+				t.Fatal(cerr)
+			}
+			s := NewServerCatalog(cat)
+			cconn, sconn := cedarPipe()
+			go func() { _ = s.ServeConnOpts(sconn, ServeOptions{}) }()
+			fw := &failingWrites{MsgConn: cconn, err: tc.err}
+			c := NewClient(fw)
+			t.Cleanup(func() { c.Close(); s.Close(); cat.Close() })
+			count := func() error {
+				_, aerr := c.AggregateTable(context.Background(), "jobs", "true", nil, []AggSpec{{Func: AggCount, Arg: "*"}})
+				return aerr
+			}
+			if berr := count(); berr != nil {
+				t.Fatalf("before: %v", berr)
+			}
+			fw.fail.Store(true)
+			if ferr := count(); !errors.Is(ferr, tc.err) {
+				t.Fatalf("the failing write: %v, want %v", ferr, tc.err)
+			}
+			fw.fail.Store(false)
+			if got := fw.closed.Load(); got != tc.wantClose {
+				t.Fatalf("closed the connection: %v, want %v", got, tc.wantClose)
+			}
+			err = count()
+			if tc.wantClose && err == nil {
+				t.Fatal("a call after the connection was closed succeeded")
+			}
+			if !tc.wantClose && err != nil {
+				t.Fatalf("a call after a size refusal: %v", err)
+			}
+		})
 	}
 }

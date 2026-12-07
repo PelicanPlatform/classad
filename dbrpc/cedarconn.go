@@ -28,8 +28,7 @@ const cedarFrameOverhead = 32
 // maxCedarFrame is the most plaintext cedarConn puts in one CEDAR frame.
 const maxCedarFrame = stream.MaxMessageSize - cedarFrameOverhead
 
-// maxCedarMessage is the largest dbrpc message cedarConn sends or accepts: sixteen frames, the
-// bound golang-cedar puts on a message reassembled from frames (stream.MaxTotalMessageSize).
+// maxCedarMessage is the largest dbrpc message cedarConn sends or accepts: sixteen frames.
 // Batched frames stop at maxBatchFrameBytes, under one frame. Only a single item too large for any
 // one frame -- a watch event or a row carrying one ad of several MiB -- is sent across frames.
 const maxCedarMessage = 16 * maxCedarFrame
@@ -46,7 +45,8 @@ const maxCedarMessage = 16 * maxCedarFrame
 // or its framing is), and CEDAR's own refusal is an unwrapped fmt error whose wording is not an
 // API. Checking first makes the promise ErrFrameTooLarge carries -- none of the message went out
 // -- true by construction. A socket error partway through a multi-frame message is the second
-// kind: the stream is unusable, and the caller closes it.
+// kind: part of the message may be on the stream, and both the server (serverConn.send) and the
+// client (Client.sendIDTimed) close the connection on it.
 //
 // The per-frame bound assumes encryption's overhead whether or not the stream encrypts, so an
 // unencrypted stream leaves unused the last 32 bytes below MaxMessageSize that CEDAR would take.
