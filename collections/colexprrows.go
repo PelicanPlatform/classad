@@ -3,6 +3,9 @@ package collections
 import (
 	"math"
 	"strings"
+	"sync/atomic"
+
+	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/vm"
@@ -30,6 +33,15 @@ import (
 // that block's matching records one record at a time, from the record reassembled exactly as the
 // reference scan projects it; every other expression of the block stays vectorized. A window
 // with no columnar block (the active segment) is evaluated record by record throughout.
+//
+// INDEX PRUNING. The read is planned as the record scan's is (exprRowsReadPlan), and where that plan
+// reads through the segment indexes and is selective (exprRowsMaxIndexFrac), so does this pass: a
+// segment whose index proves it holds no candidate (categorical postings, a bloom or min/max miss)
+// is skipped before its columns are opened, and in the rest only the candidates -- plus the delta
+// records and the unindexed tail the index cannot speak for -- are visible to the constraint. The
+// columnar count and grouped passes decline a constraint an index can prune (indexCanPrune), so a
+// selective indexed predicate is exactly what reaches this pass, and without the index it would
+// visit every record of every segment, which the record scan it displaced never touched.
 //
 // SPARSE ATTRIBUTES. An attribute outside the block's schema -- on fewer records than the schema's
 // presence floor, or outside its hot set -- lives in each record's cold tail, and a vector load of
@@ -185,6 +197,11 @@ func readsPrivate(attrs []string) bool {
 func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.Value) bool) {
 	c := er.c
 	sides := c.newEvalSides(q, er.redact)
+	// Where the read goes through an index (exprRowsReadPlan), a window is walked only for the
+	// records that index cannot rule out, and a window it rules out entirely is skipped before its
+	// columns are touched.
+	rp := c.exprRowsReadPlan(c.newQueryPlan(q, nil, er.stats, er.redact))
+	ct := q.ReadsCurrentTime()
 	cs := &colScope{bc: st.cache, c: c}
 	resolver := cs.resolve
 	src := &blockVecSource{c: c, bc: st.cache, tailOK: true, tailWant: er.tailWant}
@@ -215,11 +232,27 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 			return
 		}
 		s0, wins := sh.snapshot()
+		walk := make([]segWindow, 0, len(wins))
 		for _, w := range wins {
+			if sides.excludes(c, w) {
+				er.stats.segments(1, 1)
+				continue
+			}
+			walk = append(walk, w)
+		}
+		cands, none := c.exprRowsCandidates(sh, s0, walk, rp, ct)
+		if none {
+			// The plan is impossible on its face (an unsatisfiable conjunction, or every disjunct
+			// one): no window can hold a match.
+			er.stats.segments(len(walk), len(walk))
+			walk = walk[:0]
+		}
+		for _, w := range walk {
 			if stopped {
 				break
 			}
-			if sides.excludes(c, w) {
+			wc := er.windowCandidates(w, cands)
+			if wc.none(w.used) {
 				er.stats.segments(1, 1)
 				continue
 			}
@@ -228,7 +261,7 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 			qq, m, fallbackM := sd.q, sd.m, sd.rm
 			seg := w.seg.colblk.Load()
 			if seg == nil || seg.schema() == nil {
-				er.rowWindow(w, s0, fallbackM, row, emit)
+				er.rowWindow(w, s0, wc, fallbackM, row, emit)
 				continue
 			}
 			src.setSegment(seg, c)
@@ -240,6 +273,10 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 					break
 				}
 				n := blk.n
+				if !wc.anyIn(seg, base, n) {
+					base += n
+					continue
+				}
 				if len(prunePreds) > 0 && !blockMayMatch(blk, pruneIdxs, prunePreds) {
 					base += n
 					continue
@@ -257,7 +294,7 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 					if gk >= seg.offsLen() {
 						break
 					}
-					if w.visible(seg.offAt(gk), s0) {
+					if off := seg.offAt(gk); w.visible(off, s0) && wc.has(off) {
 						live[k/64] |= 1 << uint(k%64)
 						nLive++
 						er.stats.visit()
@@ -364,6 +401,169 @@ func (er *exprRows) run(q *vm.Query, st *schemaScanState, yield func([]classad.V
 	}
 }
 
+// exprRowsMaxIndexFrac is the estimated share of the store's records above which an EvalExprRows
+// pass walks every record rather than an index's candidates. It is far below the record scan's gate
+// (maxPushdownFrac) because this pass's full walk is not a record scan: it decides the constraint a
+// column block at a time, and a candidate filter turns that into a per-record test of membership.
+// Measured on 60,000 records in 1,920 segments, candidates spread evenly over every segment (so no
+// segment skipped), COUNT(*) and an expression SUM: the candidate walk won at 1/40 and 1/10 of the
+// records, lost at 1/5 (13.5 ms against 11.9) and lost by half at 1/3 and 2/3 (6.0 ms against 4.0).
+// Where a value clusters in a few segments, as a user's jobs do in a history, the candidate walk
+// skips whole segments and wins by far more.
+const exprRowsMaxIndexFrac = 1.0 / 8
+
+// exprRowsReadPlan plans an EvalExprRows pass's read as planReadQuery plans the record scan's --
+// the same index probes, a disjunction read through the union of its groups' candidates, the
+// indexes caught up over the unsealed tail before an indexed read -- but gated at
+// exprRowsMaxIndexFrac rather than the scan's maxPushdownFrac. An unsatisfiable plan always reads
+// through the index, which then reads nothing; a plan with no estimate (no index stats) is not
+// gated, as the scan's is not. The estimate walks every segment's index stats, so it is made once
+// per plan rather than once for the scan's gate and again for this one.
+//
+// The estimate is paid on a mutable table too, where the record scan's gate (overReadGate) skips
+// it, because the ungated read costs more than the estimate. On a 60,000-record table in 1,952
+// segments an unselective indexed COUNT(*) (`Owner != "own1"`, 2/3 of the records) took 4.9 ms
+// as a full walk with no estimate, 5.5 ms with the estimate declining the index (about 0.3 µs a
+// segment), and 7.9 ms read through the index ungated. In 16 segments the estimate is not
+// measurable.
+func (c *Collection) exprRowsReadPlan(qp queryPlan) readPlan {
+	m := qp.phases().Mark()
+	zs := c.readScope(qp)
+	pays := func(groups [][]usableProbe) bool {
+		frac, ok := c.planFracScoped(groups, zs)
+		return !ok || frac <= exprRowsMaxIndexFrac
+	}
+	switch ExprRowsRead(exprRowsReadPolicy.Load()) {
+	case ExprRowsReadFull:
+		return readPlan{}
+	case ExprRowsReadIndex:
+		pays = func([][]usableProbe) bool { return true }
+	}
+	var rp readPlan
+	if plan := qp.q.ProbePlan(); len(plan) > 1 {
+		for _, g := range plan {
+			c.demand.record(g.Probes)
+		}
+		if groups, prunable := c.planIndexGroups(plan); prunable {
+			if live, none := liveGroups(groups); none || pays(live) {
+				rp = readPlan{plan: plan, groups: groups}
+			}
+		}
+	}
+	if !rp.disjunctive() {
+		c.demand.record(qp.probes)
+		if usable := c.planIndex(qp.probes); len(usable) > 0 && (unsatisfiable(usable) || pays([][]usableProbe{usable})) {
+			rp = readPlan{usable: usable}
+		}
+	}
+	qp.phases().Record(PhasePlan, m)
+	if rp.disjunctive() || (len(rp.usable) > 0 && !unsatisfiable(rp.usable)) {
+		m = qp.phases().Mark()
+		c.catchUpIndexes()
+		qp.phases().Record(PhaseIndexCatchUp, m)
+	}
+	return rp
+}
+
+// ExprRowsRead is how an EvalExprRows pass chooses between reading through the segment indexes and
+// walking every record (see SetExprRowsReadForTest).
+type ExprRowsRead int32
+
+const (
+	// ExprRowsReadPlanned reads through the index when the planner estimates it pays: the default.
+	ExprRowsReadPlanned ExprRowsRead = iota
+	// ExprRowsReadIndex reads through the index whenever the plan has a usable probe.
+	ExprRowsReadIndex
+	// ExprRowsReadFull never reads through the index.
+	ExprRowsReadFull
+)
+
+var exprRowsReadPolicy atomic.Int32
+
+// SetExprRowsReadForTest sets, process-wide, how every EvalExprRows pass reads, and returns a
+// function restoring the previous setting. It is for tests: every setting returns the same rows,
+// and a differential test drives each to compare the paths. Not for concurrent use with other
+// tests that set it.
+func SetExprRowsReadForTest(r ExprRowsRead) (restore func()) {
+	prev := exprRowsReadPolicy.Swap(int32(r))
+	return func() { exprRowsReadPolicy.Store(prev) }
+}
+
+// exprRowsCandidates is the candidate source for the windows walk of sh, visible at s0, under the
+// read plan rp, as the record scan builds it (scanShardIndexed, scanShardIndexedGroups); nil when
+// rp reads through no index. none reports a plan no record can satisfy.
+func (c *Collection) exprRowsCandidates(sh *shard, s0 uint64, walk []segWindow, rp readPlan, ct bool) (src candidateSource, none bool) {
+	switch {
+	case rp.disjunctive():
+		groups, none := liveGroups(rp.groups)
+		if none {
+			return nil, true
+		}
+		return c.newGroupCandidates(sh, s0, walk, groups, ct), false
+	case len(rp.usable) > 0:
+		if unsatisfiable(rp.usable) {
+			return nil, true
+		}
+		return conjCandidates{usable: rp.usable, ds: c.newDeltaScope(sh, s0, walk, rp.usable, ct), ct: ct}, false
+	}
+	return nil, false
+}
+
+// windowCands is one window's index verdict for an EvalExprRows pass: every record (all), or the
+// candidates of the index's covered prefix (set; nil for none) plus every record at or past upto,
+// which the index does not cover. A candidate is a superset of the matches: the constraint is still
+// evaluated for each.
+type windowCands struct {
+	all  bool
+	set  *roaring.Bitmap
+	upto uint32
+}
+
+// windowCandidates asks src for w's candidates (forEachCandidateRef's per-window step), recording
+// the segment's index verdict in the pass's stats.
+func (er *exprRows) windowCandidates(w segWindow, src candidateSource) windowCands {
+	if src == nil {
+		return windowCands{all: true}
+	}
+	si := src.index(w)
+	if si == nil {
+		er.stats.indexSegment(0, false, true)
+		return windowCands{all: true}
+	}
+	ph := er.stats.phases()
+	m := ph.Mark()
+	set := src.prefix(w, si, er.stats)
+	ph.Record(PhaseIndexProbe, m)
+	if set != nil && set.IsEmpty() {
+		set = nil
+	}
+	return windowCands{set: set, upto: si.coveredUpto()}
+}
+
+// none reports that the window, of used bytes, holds no candidate.
+func (wc windowCands) none(used int) bool {
+	return !wc.all && wc.set == nil && int(wc.upto) >= used
+}
+
+// has reports whether the record at off is a candidate.
+func (wc windowCands) has(off uint32) bool {
+	return wc.all || off >= wc.upto || (wc.set != nil && wc.set.Contains(off))
+}
+
+// anyIn reports whether any of the n records of seg from index base is a candidate, so a block
+// holding none is passed over before its columns are read.
+func (wc windowCands) anyIn(seg *colSegment, base, n int) bool {
+	if wc.all {
+		return true
+	}
+	for k := base; k < base+n && k < seg.offsLen(); k++ {
+		if wc.has(seg.offAt(k)) {
+			return true
+		}
+	}
+	return false
+}
+
 // vecExpr evaluates expression j over the block as a vector and boxes the matching records'
 // elements into out. Records whose value a vector could not hold are marked in need, and come back
 // to the per-record path. ok=false when the executor declined the expression for this block.
@@ -416,7 +616,8 @@ func cellValue(v *vm.Vec, k int) classad.Value {
 
 // rowWindow evaluates a window with no columnar block record by record: the constraint the
 // ordinary way, then every expression over the record's projection.
-func (er *exprRows) rowWindow(w segWindow, s0 uint64, m *rowMatch, row []classad.Value, emit func([]classad.Value) bool) {
+func (er *exprRows) rowWindow(w segWindow, s0 uint64, wc windowCands, m *rowMatch, row []classad.Value,
+	emit func([]classad.Value) bool) {
 	for off := 0; off < w.used; {
 		o := uint32(off)
 		if end, ok := w.dmg.skip(o); ok {
@@ -427,7 +628,7 @@ func (er *exprRows) rowWindow(w segWindow, s0 uint64, m *rowMatch, row []classad
 		if total == 0 {
 			break
 		}
-		if !recIsMarker(w.data, o) && w.visible(o, s0) {
+		if !recIsMarker(w.data, o) && w.visible(o, s0) && wc.has(o) {
 			er.stats.visit()
 			er.stats.reassembled()
 			if ww, matched := m.match(w, o); matched {
