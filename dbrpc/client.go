@@ -189,8 +189,9 @@ func (c *Client) failAll(err error) {
 	defer c.mu.Unlock()
 	if c.closeErr == nil {
 		// Wrap the transport cause as ErrConnClosed so callers classify with
-		// errors.Is (reconnect-and-replay) while retaining the specific I/O error.
-		c.closeErr = fmt.Errorf("%w: %v", ErrConnClosed, err)
+		// errors.Is (reconnect-and-replay), and wrap the cause too, so errors.Is and
+		// errors.As also reach the specific I/O error.
+		c.closeErr = fmt.Errorf("%w: %w", ErrConnClosed, err)
 	}
 	for id, p := range c.pending {
 		p.broken = c.closeErr

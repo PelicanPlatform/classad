@@ -48,9 +48,10 @@ import (
 //
 // Callers classify with errors.Is / errors.As rather than matching message text.
 
-// ErrConnClosed reports that the dbrpc connection is no longer usable. It wraps the
-// underlying transport cause, so errors.Is(err, ErrConnClosed) identifies the class
-// while errors.Unwrap reaches the specific I/O error.
+// ErrConnClosed reports that the dbrpc connection is no longer usable. The error a
+// call returns wraps both it and the underlying transport cause, so
+// errors.Is(err, ErrConnClosed) identifies the class while errors.Is and errors.As
+// also reach the specific I/O error.
 var ErrConnClosed = errors.New("dbrpc: connection closed")
 
 // ErrStreamIncomplete reports a streamed reply that ended short of its answer: the server
