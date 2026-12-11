@@ -104,6 +104,22 @@ var textQueries = []struct {
 	{`textMatch(HoldReason, "-memory")`, false}, // no positive term: no probe
 	{`!textMatch(HoldReason, "memory")`, false},
 	{`textMatch(HoldReason, "memory") || textMatchAll("refused")`, true},
+	// Suffix and substring terms, answered by scanning each segment's token dictionary.
+	{`textMatch(HoldReason, "*mory")`, true},
+	{`textMatch(HoldReason, "*EMOR*")`, true},
+	{`textMatch(HoldReason, "*xceed* *uota")`, true},
+	{`textMatch(HoldReason, "*2340.chtc*")`, true},
+	{`textMatch(HoldReason, "*ot1_1@e23*")`, true},
+	{`textMatch(HoldReason, "\"*one over mem*\"")`, true},
+	{`textMatch(HoldReason, "\"*one mem*\"")`, true},
+	{`textMatch(HoldReason, "*ist")`, true}, // the list exceptions
+	{`textMatch(HoldReason, "*zzz*")`, true},
+	{`textMatch({Cmd, Args}, "*lice -*ast*")`, true},
+	{`textMatch({Cmd, Args}, "*ata_3 *sv")`, true},
+	{`textMatchAll("*lic* *emor*")`, true},
+	{`textMatchAll("*cretwor*")`, true},         // a private attribute: never found
+	{`textMatch(HoldReason, "-*emor*")`, false}, // no positive term: no probe
+	{`textMatch(HoldReason, "* *-*")`, false},
 }
 
 func textPlan(t *testing.T, c *Collection, expr string) QueryExplain {
@@ -401,13 +417,31 @@ func TestTextIndexDifferential(t *testing.T) {
 			c.Reindex()
 			term := func() string {
 				w := strings.ToLower(words[rng.IntN(len(words))])
-				switch rng.IntN(6) {
+				// A substring of w, possibly empty.
+				sub := func() string {
+					i := rng.IntN(len(w))
+					return w[i : i+rng.IntN(len(w)-i+1)]
+				}
+				switch rng.IntN(11) {
 				case 0:
 					return w[:1+rng.IntN(len(w))] + "*"
 				case 1:
 					return `"` + w + " " + strings.ToLower(words[rng.IntN(len(words))]) + `"`
 				case 2:
 					return "-" + w
+				case 3:
+					return "*" + sub() + "*"
+				case 4:
+					return "*" + w[rng.IntN(len(w)):]
+				case 5:
+					return "-*" + sub() + "*"
+				case 6:
+					// A phrase spanning a separator, as *ap2140@uw* does.
+					v := strings.ToLower(words[rng.IntN(len(words))])
+					return "*" + w[rng.IntN(len(w)):] + []string{"@", "-", "/", "."}[rng.IntN(4)] + v[:1+rng.IntN(len(v))] + "*"
+				case 7:
+					v := strings.ToLower(words[rng.IntN(len(words))])
+					return `"*` + sub() + " " + v + `"`
 				}
 				return w
 			}

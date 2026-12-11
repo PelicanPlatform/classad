@@ -786,17 +786,35 @@ These are not in the HTCondor reference language; they back full-text search in 
   literal (expressions are not evaluated), leaving out private attributes.
 
 A word is a run of letters and digits, compared case-insensitively (`run_42.sh` is `run`, `42`,
-`sh`). Every term of the query must match: `word`, `prefix*`, `"a phrase"` (adjacent, within one
-string), and `-term` (must not match). A query with no term that must match is false.
+`sh`), and only its first 64 bytes count. Every term of the query must match:
+
+- `word` - the word appears.
+- `prefix*` - some word begins with `prefix`.
+- `*suffix` - some word ends with `suffix`.
+- `*part*` - some word contains `part`.
+- `"a phrase"` - the words appear adjacent, within one string. The first may begin with `*` (it
+  matches a word ending with it) and the last may end with `*` (a word beginning with it); the
+  words between match exactly.
+- `-term` - the term must not match.
+
+Punctuation in a term separates words, so an unquoted term of several words is a phrase:
+`*ap2140@uw*` means `"*ap2140 uw*"`, a word ending in `ap2140` followed by a word beginning with
+`uw`. A `*` applies to the word nearest it. A term with no word (`*`, `*-*`) is ignored, and a
+query with no term that must match is false.
 
 ```go
 ad, _ := classad.Parse(`[
     HoldReason = "Job has gone over memory limit";
     a = textMatch(HoldReason, "memory -disk");       // true
     b = textMatch(HoldReason, "\"over memory\"");    // true
-    c = textMatchAll("mem*")                         // true
+    c = textMatchAll("mem*");                        // true
+    d = textMatch(HoldReason, "*emor* *imit");       // true
+    e = textMatch(HoldReason, "\"*one over mem*\"")  // true
 ]`)
 ```
+
+A server without the `*suffix` and `*part*` forms reads `*part*` as `part*` and `*suffix` as
+`suffix`; `textMatch("xmoralesx", "*morales*")` is true only on a server with them.
 
 ### Time Functions
 

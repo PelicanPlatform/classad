@@ -89,6 +89,10 @@ func TestTextIndexRegressDeltaSealed(t *testing.T) {
 		`textMatch({Cmd, Args}, "foo bar")`,
 		`textMatchAll("foo bar")`,
 		`textMatch(Cmd, "foo")`,
+		`textMatch({Cmd, Args}, "*oo *a*")`,
+		`textMatchAll("*o* *ar")`,
+		`textMatch(Cmd, "*o*")`,
+		`textMatch(Cmd, "*oo -*ar*")`,
 	} {
 		q, _ := vm.Parse(expr)
 		want := scanMatches(t, c, q)
@@ -120,12 +124,13 @@ func TestTextIndexRegressSealedNarrowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Reindex()
-	expr := `textMatchAll("hello")`
-	q, _ := vm.Parse(expr)
-	want := scanMatches(t, c, q)
-	got := collectQuery(t, c, expr)
-	t.Logf("got %d want %d plan=%s", len(got), len(want), textPlan(t, c, expr).Plan)
-	sigsEqual(t, expr, got, want)
+	for _, expr := range []string{`textMatchAll("hello")`, `textMatchAll("*ell*")`, `textMatchAll("*orld")`} {
+		q, _ := vm.Parse(expr)
+		want := scanMatches(t, c, q)
+		got := collectQuery(t, c, expr)
+		t.Logf("got %d want %d plan=%s", len(got), len(want), textPlan(t, c, expr).Plan)
+		sigsEqual(t, expr, got, want)
+	}
 }
 
 func TestTextIndexRegressRedacted(t *testing.T) {
@@ -228,6 +233,10 @@ func TestTextIndexRegressDelta(t *testing.T) {
 				`textMatch({Cmd, Args}, "foo bar")`,
 				`textMatchAll("foo bar")`,
 				`textMatch(Cmd, "foo")`,
+				`textMatch({Cmd, Args}, "*oo *a*")`,
+				`textMatchAll("*o* *ar")`,
+				`textMatch(Cmd, "*o*")`,
+				`textMatch(Cmd, "*oo -*ar*")`,
 			} {
 				q, _ := vm.Parse(expr)
 				want := scanMatches(t, c, q)
@@ -269,12 +278,13 @@ func TestTextIndexRegressParenLiteral(t *testing.T) {
 				}
 			}
 			c.Reindex()
-			expr := `textMatchAll("hello")`
-			q, _ := vm.Parse(expr)
-			want := scanMatches(t, c, q)
-			got := collectQuery(t, c, expr)
-			t.Logf("got %d want %d plan=%s", len(got), len(want), textPlan(t, c, expr).Plan)
-			sigsEqual(t, expr, got, want)
+			for _, expr := range []string{`textMatchAll("hello")`, `textMatchAll("*ell*")`, `textMatchAll("*llo")`} {
+				q, _ := vm.Parse(expr)
+				want := scanMatches(t, c, q)
+				got := collectQuery(t, c, expr)
+				t.Logf("got %d want %d plan=%s", len(got), len(want), textPlan(t, c, expr).Plan)
+				sigsEqual(t, expr, got, want)
+			}
 		})
 	}
 }

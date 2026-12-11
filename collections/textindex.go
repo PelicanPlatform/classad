@@ -1,11 +1,13 @@
 package collections
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
@@ -194,16 +196,41 @@ func (s *indexSpec) hasText(key string) bool {
 
 // --- per-segment postings --------------------------------------------------------------------
 
-// textPostings is one text index's postings in one segment: token -> records holding it.
+// textPostings is one text index's postings in one segment: token -> records holding it. It is
+// immutable once finished: extending a segment's index builds new postings.
 type textPostings struct {
 	spec   textSpec
 	post   map[string]*roaring.Bitmap
 	exc    *roaring.Bitmap // records with a listed attribute the index cannot read (set index only)
 	sorted []string        // post's keys, ascending; filled by finish (prefix search)
+
+	// blob is sorted laid end to end, and ends[i] where sorted[i] ends in it: the layout of a
+	// sidecar text block, which suffix and substring requirements search (textBlobScan). Built on
+	// the first such query, since most never ask one.
+	blobOnce sync.Once
+	blob     []byte
+	ends     []uint32
 }
 
 func newTextPostings(ts textSpec) *textPostings {
 	return &textPostings{spec: ts, post: map[string]*roaring.Bitmap{}, exc: roaring.New()}
+}
+
+// tokenBlob returns blob and ends, building them on first use.
+func (tp *textPostings) tokenBlob() ([]byte, []uint32) {
+	tp.blobOnce.Do(func() {
+		n := 0
+		for _, t := range tp.sorted {
+			n += len(t)
+		}
+		tp.blob = make([]byte, 0, n)
+		tp.ends = make([]uint32, len(tp.sorted))
+		for i, t := range tp.sorted {
+			tp.blob = append(tp.blob, t...)
+			tp.ends[i] = uint32(len(tp.blob))
+		}
+	})
+	return tp.blob, tp.ends
 }
 
 func (tp *textPostings) finish() {
@@ -293,10 +320,12 @@ func forEachTextAttr(ad wire.Ad, dict *segDictHandle, intern *wire.InternTable, 
 // textUsable is the planned form of a full-text probe: the text indexes whose union answers it,
 // and what every match must contain.
 type textUsable struct {
-	keys     []string
-	exact    []string
-	prefixes []string
-	label    string // for explain: "textMatch(Cmd+Args)" / "textMatchAll"
+	keys       []string
+	exact      []string
+	prefixes   []string
+	suffixes   []string
+	substrings []string
+	label      string // for explain: "textMatch(Cmd+Args)" / "textMatchAll"
 }
 
 // textProbeLabel renders a text probe for explain and reasons.
@@ -318,7 +347,13 @@ func (s *indexSpec) textUsableFor(p vm.Probe) (usableProbe, bool) {
 	if p.Text == nil || len(s.texts) == 0 {
 		return usableProbe{}, false
 	}
-	tu := &textUsable{exact: p.Text.Exact, prefixes: p.Text.Prefixes, label: textProbeLabel(p)}
+	tu := &textUsable{exact: p.Text.Exact, prefixes: p.Text.Prefixes, suffixes: p.Text.Suffixes,
+		substrings: p.Text.Substrings, label: textProbeLabel(p)}
+	if len(textRequirements(tu)) == 0 {
+		// Nothing to look up: the intersection of no requirements would admit only the
+		// exceptions, not every record.
+		return usableProbe{}, false
+	}
 	if p.Text.All {
 		if !s.hasText(TextIndexAll) {
 			return usableProbe{}, false
@@ -370,61 +405,49 @@ func (si *segIndex) textOffsets(tu *textUsable) *roaring.Bitmap {
 		}
 		tps = append(tps, tp)
 	}
-	reqs := textRequirements(tu)
-	slices.SortStableFunc(reqs, func(a, b textReq) int {
-		return cmpFloat64(si.textReqCount(tps, a), si.textReqCount(tps, b))
+	acc := textIntersect(textRequirements(tu), func(r textReq) textHit {
+		var bms []*roaring.Bitmap
+		var card float64
+		for _, tp := range tps {
+			tp.forEachPosting(r, func(bm *roaring.Bitmap) {
+				bms = append(bms, bm)
+				card += float64(bm.GetCardinality())
+			})
+		}
+		return textHit{n: len(bms), at: func(i int) *roaring.Bitmap { return bms[i] }, card: card}
 	})
-	var acc *roaring.Bitmap
-	for _, r := range reqs {
-		bm := si.textReqOffsets(tps, r)
-		if acc == nil {
-			acc = bm
-		} else {
-			acc.And(bm)
-		}
-		if acc.IsEmpty() {
-			break
-		}
-	}
-	if acc == nil {
-		acc = roaring.New()
-	}
 	for _, tp := range tps {
 		acc.Or(tp.exc)
 	}
 	return acc
 }
 
-func (si *segIndex) textReqOffsets(tps []*textPostings, r textReq) *roaring.Bitmap {
-	var bms []*roaring.Bitmap
-	for _, tp := range tps {
-		if !r.prefix {
-			if bm := tp.post[r.tok]; bm != nil {
-				bms = append(bms, bm)
-			}
-			continue
+// forEachPosting calls fn with the posting of every token r admits: one token's, a prefix run's
+// (a binary search of the sorted tokens), or for a suffix or substring every matching token's,
+// found by searching the whole dictionary.
+func (tp *textPostings) forEachPosting(r textReq, fn func(*roaring.Bitmap)) {
+	switch r.kind {
+	case textExact:
+		if bm := tp.post[r.tok]; bm != nil {
+			fn(bm)
 		}
+	case textPrefix:
 		from, to := sortedPrefixSpan(tp.sorted, r.tok)
 		for i := from; i < to; i++ {
-			bms = append(bms, tp.post[tp.sorted[i]])
+			fn(tp.post[tp.sorted[i]])
 		}
+	default:
+		blob, ends := tp.tokenBlob()
+		textBlobScan(blob, len(ends), func(i int) int { return int(ends[i]) }, r, func(i int) {
+			fn(tp.post[tp.sorted[i]])
+		})
 	}
-	return unionPostings(len(bms), func(i int) *roaring.Bitmap { return bms[i] })
 }
 
 func (si *segIndex) textReqCount(tps []*textPostings, r textReq) float64 {
 	var n float64
 	for _, tp := range tps {
-		if !r.prefix {
-			if bm := tp.post[r.tok]; bm != nil {
-				n += float64(bm.GetCardinality())
-			}
-			continue
-		}
-		from, to := sortedPrefixSpan(tp.sorted, r.tok)
-		for i := from; i < to; i++ {
-			n += float64(tp.post[tp.sorted[i]].GetCardinality())
-		}
+		tp.forEachPosting(r, func(bm *roaring.Bitmap) { n += float64(bm.GetCardinality()) })
 	}
 	return n
 }
@@ -446,32 +469,145 @@ func (si *segIndex) textEstimate(up usableProbe) float64 {
 
 // --- shared --------------------------------------------------------------------------------------
 
-// textReq is one necessary condition of a text probe: a token that must appear, or a prefix some
-// token must begin with.
+// textReq is one necessary condition of a text probe: a token that must appear, or a prefix,
+// suffix or substring some token must begin with, end with, or contain.
 type textReq struct {
-	tok    string
-	prefix bool
+	tok  string
+	kind textReqKind
 }
 
+type textReqKind uint8
+
+const (
+	textExact textReqKind = iota
+	textPrefix
+	textSuffix
+	textSubstring
+)
+
+// scans reports whether r is answered by walking a segment's whole token dictionary: the sorted
+// order finds a token or a prefix run by binary search, but says nothing about how a token ends.
+// A walk costs time proportional to the dictionary, not to the postings it finds.
+func (r textReq) scans() bool { return r.kind == textSuffix || r.kind == textSubstring }
+
+// textBlobScan calls fn, in ascending order, with the index of every one of n tokens that ends
+// with, or contains, a suffix or substring requirement's text. The tokens are laid end to end in
+// blob, token i ending at end(i) and beginning where token i-1 ends.
+//
+// It searches the whole blob with bytes.Index rather than token by token. An occurrence belongs to
+// the token it starts in, and the first occurrence at or after a token's start decides that token:
+// a substring is in it exactly when that occurrence ends inside it (a later one would end later
+// still), and a suffix is checked on the token directly. The search then resumes at the next
+// token's start, so an occurrence that runs across a boundary never matches.
+func textBlobScan(blob []byte, n int, end func(i int) int, r textReq, fn func(i int)) {
+	if r.tok == "" {
+		for i := range n {
+			fn(i) // every token ends with, and contains, the empty string
+		}
+		return
+	}
+	pat := []byte(r.tok)
+	lo := 0 // the first token not yet decided
+	for pos := 0; pos < len(blob); {
+		j := bytes.Index(blob[pos:], pat)
+		if j < 0 {
+			return
+		}
+		at := pos + j
+		i := lo + sort.Search(n-lo, func(k int) bool { return end(lo+k) > at })
+		if i >= n {
+			return // a corrupt block: nothing past the last token
+		}
+		start, hi := 0, end(i)
+		if i > 0 {
+			start = end(i - 1)
+		}
+		var ok bool
+		if r.kind == textSubstring {
+			ok = at+len(pat) <= hi
+		} else {
+			ok = bytes.HasSuffix(blob[start:hi], pat)
+		}
+		if ok {
+			fn(i)
+		}
+		pos, lo = hi, i+1
+	}
+}
+
+// textRequirements lists a probe's requirements, the lookups before the dictionary scans.
 func textRequirements(tu *textUsable) []textReq {
-	out := make([]textReq, 0, len(tu.exact)+len(tu.prefixes))
+	out := make([]textReq, 0, len(tu.exact)+len(tu.prefixes)+len(tu.suffixes)+len(tu.substrings))
 	for _, t := range tu.exact {
 		out = append(out, textReq{tok: t})
 	}
 	for _, p := range tu.prefixes {
-		out = append(out, textReq{tok: p, prefix: true})
+		out = append(out, textReq{tok: p, kind: textPrefix})
+	}
+	for _, p := range tu.suffixes {
+		out = append(out, textReq{tok: p, kind: textSuffix})
+	}
+	for _, p := range tu.substrings {
+		out = append(out, textReq{tok: p, kind: textSubstring})
 	}
 	return out
+}
+
+// textHit is the postings one requirement admits in a segment: n of them, the i'th read by at
+// (lazily, so a requirement the intersection never reaches reads none), card records in all.
+type textHit struct {
+	n    int
+	at   func(i int) *roaring.Bitmap
+	card float64
+}
+
+// textIntersect ANDs the records each requirement admits, most selective first. postings is asked
+// once per requirement, so a dictionary scan is paid once whatever the ordering, and reqs lists the
+// lookups first (textRequirements), so a lookup with no posting answers before any scan is paid.
+func textIntersect(reqs []textReq, postings func(textReq) textHit) *roaring.Bitmap {
+	hits := make([]textHit, 0, len(reqs))
+	for _, r := range reqs {
+		h := postings(r)
+		if h.n == 0 {
+			return roaring.New() // no token satisfies it: nothing here matches
+		}
+		hits = append(hits, h)
+	}
+	slices.SortStableFunc(hits, func(a, b textHit) int { return cmpFloat64(a.card, b.card) })
+	var acc *roaring.Bitmap
+	for _, h := range hits {
+		bm := unionPostings(h.n, h.at)
+		if acc == nil {
+			acc = bm
+		} else {
+			acc.And(bm)
+		}
+		if acc.IsEmpty() {
+			break
+		}
+	}
+	if acc == nil {
+		acc = roaring.New()
+	}
+	return acc
 }
 
 // textEstimateFrom estimates a text probe's candidates as its most selective requirement's
 // posting count plus the exceptions. It is 0 -- which lets a segment be skipped -- only when some
 // requirement has no posting at all and no record is exceptional, which is a proof, not a guess.
+//
+// A suffix or substring requirement is counted by scanning the dictionary (textReq.scans), so the
+// lookups are counted first and the scans are skipped once a lookup has proved the segment empty.
 func textEstimateFrom(reqs []textReq, exc float64, count func(textReq) float64) float64 {
 	best := math.MaxFloat64
-	for _, r := range reqs {
-		if n := count(r); n < best {
-			best = n
+	for _, scans := range []bool{false, true} {
+		for _, r := range reqs {
+			if r.scans() != scans || best == 0 {
+				continue
+			}
+			if n := count(r); n < best {
+				best = n
+			}
 		}
 	}
 	if best == math.MaxFloat64 {
@@ -644,11 +780,12 @@ func (si *mmapSegIndex) textLowerBound(blk uint32, t string) int {
 	return sort.Search(int(n), func(i int) bool { return cmpStrBytes(t, si.textTok(blk, i)) <= 0 })
 }
 
-// textSpan returns the token run [from, to) a requirement matches: one token, or a prefix run.
+// textSpan returns the token run [from, to) an exact or prefix requirement matches: one token, or a
+// prefix run.
 func (si *mmapSegIndex) textSpan(blk uint32, r textReq) (from, to int) {
 	n, _, _, _, _ := si.textBases(blk)
 	from = si.textLowerBound(blk, r.tok)
-	if !r.prefix {
+	if r.kind != textPrefix {
 		if from < int(n) && cmpStrBytes(r.tok, si.textTok(blk, from)) == 0 {
 			return from, from + 1
 		}
@@ -661,31 +798,36 @@ func (si *mmapSegIndex) textSpan(blk uint32, r textReq) (from, to int) {
 	return from, to
 }
 
+// textForEach calls fn with the index of every token of block blk that r admits.
+func (si *mmapSegIndex) textForEach(blk uint32, r textReq, fn func(i int)) {
+	if r.scans() {
+		si.textScan(blk, r, fn)
+		return
+	}
+	from, to := si.textSpan(blk, r)
+	for i := from; i < to; i++ {
+		fn(i)
+	}
+}
+
+// textScan calls fn with the index of every token of block blk that a suffix or substring
+// requirement admits, searching the block's blob in place (textBlobScan).
+func (si *mmapSegIndex) textScan(blk uint32, r textReq, fn func(i int)) {
+	n, keyOffBase, _, _, blobBase := si.textBases(blk)
+	if n == 0 {
+		return
+	}
+	end := func(i int) int { return int(le32(si.data, keyOffBase+4*uint32(i+1))) }
+	textBlobScan(si.data[blobBase:blobBase+le32(si.data, keyOffBase+4*n)], int(n), end, r, fn)
+}
+
 func (si *mmapSegIndex) textReqCount(blks []uint32, r textReq) float64 {
 	var c float64
 	for _, blk := range blks {
 		_, _, _, cntBase, _ := si.textBases(blk)
-		from, to := si.textSpan(blk, r)
-		for i := from; i < to; i++ {
-			c += float64(le32(si.data, cntBase+4*uint32(i)))
-		}
+		si.textForEach(blk, r, func(i int) { c += float64(le32(si.data, cntBase+4*uint32(i))) })
 	}
 	return c
-}
-
-func (si *mmapSegIndex) textReqOffsets(blks []uint32, r textReq) *roaring.Bitmap {
-	type ref struct{ blk, i uint32 }
-	var refs []ref
-	for _, blk := range blks {
-		from, to := si.textSpan(blk, r)
-		for i := from; i < to; i++ {
-			refs = append(refs, ref{blk, uint32(i)})
-		}
-	}
-	return unionPostings(len(refs), func(i int) *roaring.Bitmap {
-		_, _, bmOffBase, _, _ := si.textBases(refs[i].blk)
-		return si.bitmapAt(le32(si.data, bmOffBase+4*refs[i].i))
-	})
 }
 
 func (si *mmapSegIndex) textBlocks(tu *textUsable) ([]uint32, bool) {
@@ -705,25 +847,18 @@ func (si *mmapSegIndex) textOffsets(tu *textUsable) *roaring.Bitmap {
 	if !ok {
 		return si.allOffsets()
 	}
-	reqs := textRequirements(tu)
-	slices.SortStableFunc(reqs, func(a, b textReq) int {
-		return cmpFloat64(si.textReqCount(blks, a), si.textReqCount(blks, b))
+	acc := textIntersect(textRequirements(tu), func(r textReq) textHit {
+		var offs []uint32 // each admitted token's bitmap offset
+		var card float64
+		for _, blk := range blks {
+			_, _, bmOffBase, cntBase, _ := si.textBases(blk)
+			si.textForEach(blk, r, func(i int) {
+				offs = append(offs, le32(si.data, bmOffBase+4*uint32(i)))
+				card += float64(le32(si.data, cntBase+4*uint32(i)))
+			})
+		}
+		return textHit{n: len(offs), at: func(i int) *roaring.Bitmap { return si.bitmapAt(offs[i]) }, card: card}
 	})
-	var acc *roaring.Bitmap
-	for _, r := range reqs {
-		bm := si.textReqOffsets(blks, r)
-		if acc == nil {
-			acc = bm
-		} else {
-			acc.And(bm)
-		}
-		if acc.IsEmpty() {
-			break
-		}
-	}
-	if acc == nil {
-		acc = roaring.New()
-	}
 	for _, blk := range blks {
 		acc.Or(si.bitmapAt(le32(si.data, blk)))
 	}

@@ -23,11 +23,25 @@ import (
 //
 //	word      the token appears in some field
 //	word*     some token in some field begins with word
-//	"a b c"   the tokens appear consecutively in one field (a phrase); the last may end in *
+//	*word     some token in some field ends with word
+//	*word*    some token in some field contains word
+//	"a b c"   the tokens appear consecutively in one field (a phrase); the first may begin with *
+//	          (it matches a token ending with it) and the last may end with * (a token beginning
+//	          with it); the tokens between must match exactly
 //	-term     the term must NOT match (any of the forms above)
 //
-// A bare word that tokenizes into several tokens is a phrase: run_42 means "run 42". A query with no
-// positive term matches nothing, so every match carries at least one token an index can look up.
+// A bare word that tokenizes into several tokens is a phrase: run_42 means "run 42", and
+// *ap2140@uw* means "*ap2140 uw*" -- a token ending in ap2140 followed by a token beginning with uw,
+// which is how a substring spanning punctuation is searched. A * applies to the token nearest it
+// whatever separators lie between (*.edu is *edu), and a * between words is a separator. A term
+// with no token -- *, **, *-* -- is dropped, so a query of nothing else has no positive term.
+//
+// A query with no positive term matches nothing, so every match carries at least one requirement
+// an index can look up: a token, or a prefix, suffix or substring of one.
+//
+// A query word is a token too, cut at TextMaxTokenLen like the text it is matched against, so
+// *word cannot find the end of a token longer than that: only its first TextMaxTokenLen bytes are
+// kept.
 
 // TextMaxTokenLen is the longest token, in bytes, that full-text search distinguishes.
 const TextMaxTokenLen = 64
@@ -120,6 +134,9 @@ type TextTerm struct {
 	Tokens []string
 	// Prefix makes the LAST token match any token beginning with it.
 	Prefix bool
+	// Suffix makes the FIRST token match any token ending with it. With a single token and Prefix
+	// also set, the token matches any token containing it.
+	Suffix bool
 	// Negate makes the term a must-not.
 	Negate bool
 }
@@ -166,11 +183,12 @@ func ParseTextQuery(q string) TextQuery {
 			raw = q[start:i]
 		}
 		prefix := strings.HasSuffix(strings.TrimRight(raw, " \t\r\n"), "*")
+		suffix := strings.HasPrefix(strings.TrimLeft(raw, " \t\r\n"), "*")
 		toks := TextTokens(raw)
 		if len(toks) == 0 {
 			continue
 		}
-		out.Terms = append(out.Terms, TextTerm{Tokens: toks, Prefix: prefix, Negate: neg})
+		out.Terms = append(out.Terms, TextTerm{Tokens: toks, Prefix: prefix, Suffix: suffix, Negate: neg})
 	}
 	return out
 }
@@ -188,23 +206,55 @@ func (q TextQuery) HasPositive() bool {
 	return false
 }
 
-// Required returns what every matching document must contain: tokens that must appear exactly,
-// and prefixes some token must begin with. These are necessary conditions -- a phrase also needs
-// its tokens adjacent, and negated terms are left out -- which is what a candidate index needs.
+// Required returns the tokens every matching document must contain exactly, and the prefixes some
+// token of it must begin with. It leaves out the suffix and substring requirements of *word and
+// *word* terms, which it predates; Requirements reports every kind.
 func (q TextQuery) Required() (exact, prefixes []string) {
+	r := q.Requirements()
+	return r.Exact, r.Prefixes
+}
+
+// TextRequirements are what every document matching a query must contain. They are necessary
+// conditions -- a phrase also needs its tokens adjacent, and negated terms are left out -- which
+// is what a candidate index needs.
+type TextRequirements struct {
+	// Exact are tokens that must appear.
+	Exact []string
+	// Prefixes, Suffixes and Substrings each need some token beginning with, ending with, or
+	// containing them.
+	Prefixes   []string
+	Suffixes   []string
+	Substrings []string
+}
+
+// Empty reports whether there is no requirement at all.
+func (r TextRequirements) Empty() bool {
+	return len(r.Exact) == 0 && len(r.Prefixes) == 0 && len(r.Suffixes) == 0 && len(r.Substrings) == 0
+}
+
+// Requirements returns what every matching document must contain.
+func (q TextQuery) Requirements() TextRequirements {
+	var r TextRequirements
 	for _, t := range q.Terms {
 		if t.Negate {
 			continue
 		}
+		last := len(t.Tokens) - 1
 		for i, tok := range t.Tokens {
-			if t.Prefix && i == len(t.Tokens)-1 {
-				prefixes = append(prefixes, tok)
-			} else {
-				exact = append(exact, tok)
+			suffix, prefix := t.Suffix && i == 0, t.Prefix && i == last
+			switch {
+			case suffix && prefix:
+				r.Substrings = append(r.Substrings, tok)
+			case suffix:
+				r.Suffixes = append(r.Suffixes, tok)
+			case prefix:
+				r.Prefixes = append(r.Prefixes, tok)
+			default:
+				r.Exact = append(r.Exact, tok)
 			}
 		}
 	}
-	return exact, prefixes
+	return r
 }
 
 // Match reports whether a document made of the given fields satisfies the query. A phrase must
@@ -239,13 +289,7 @@ func termMatches(t TextTerm, fields [][]string) bool {
 		for i := 0; i+n <= len(f); i++ {
 			ok := true
 			for j := 0; j < n; j++ {
-				want, have := t.Tokens[j], f[i+j]
-				if t.Prefix && j == n-1 {
-					if !strings.HasPrefix(have, want) {
-						ok = false
-						break
-					}
-				} else if have != want {
+				if !textTokenMatches(t.Tokens[j], f[i+j], t.Suffix && j == 0, t.Prefix && j == n-1) {
 					ok = false
 					break
 				}
@@ -256,6 +300,20 @@ func termMatches(t TextTerm, fields [][]string) bool {
 		}
 	}
 	return false
+}
+
+// textTokenMatches reports whether the document token have satisfies the query token want: equal,
+// or with suffix and prefix, ending with it, beginning with it, or (both) containing it.
+func textTokenMatches(want, have string, suffix, prefix bool) bool {
+	switch {
+	case suffix && prefix:
+		return strings.Contains(have, want)
+	case suffix:
+		return strings.HasSuffix(have, want)
+	case prefix:
+		return strings.HasPrefix(have, want)
+	}
+	return have == want
 }
 
 // builtinTextMatch implements textMatch(subject, query). subject is a string or a list whose string
