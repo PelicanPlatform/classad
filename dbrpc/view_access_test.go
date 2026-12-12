@@ -55,3 +55,25 @@ func TestTableAccessViewReadsCheckBase(t *testing.T) {
 		t.Fatalf("Watch through a view: %q, want %q", msg, want)
 	}
 }
+
+// TestTableAccessDeleteWhereNeedsSelect: DeleteWhere with a constraint reads the rows it tests,
+// so it needs SELECT as well as DELETE; with no constraint it needs DELETE alone.
+func TestTableAccessDeleteWhereNeedsSelect(t *testing.T) {
+	f := newAccessFixture(t)
+	c := f.serve(t, ServeOptions{TableAccess: f.rules.get})
+	ctx := context.Background()
+	_, err := c.DeleteWhereTable(ctx, "hidden", `Owner == "alice"`)
+	wantNotReadable(t, "DeleteWhere with a constraint", err, "hidden")
+	d, _ := f.cat.Table("hidden")
+	if n := len(d.Keys()); n != 2 {
+		t.Fatalf("a refused DeleteWhere removed rows: %d left", n)
+	}
+	for _, all := range []string{"true", " TRUE "} {
+		if _, err := c.DeleteWhereTable(ctx, "hidden", all); err != nil {
+			t.Fatalf("DeleteWhere %q with DELETE and no SELECT: %v", all, err)
+		}
+	}
+	if n := len(d.Keys()); n != 0 {
+		t.Fatalf("DeleteWhere true left %d rows", n)
+	}
+}

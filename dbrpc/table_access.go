@@ -165,6 +165,18 @@ func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, rea
 		_ = r.str()
 		src := r.str()
 		return []string{src}, true, r.err == nil
+	case opDeleteWhere:
+		// A constraint is evaluated over the rows, and how many it removed is an answer about
+		// them, so DeleteWhere with one needs SELECT, as a PostgreSQL DELETE whose WHERE reads
+		// the table does. With none (the literal true) it reads nothing and needs only DELETE.
+		t, c := r.str(), r.str()
+		if r.err != nil {
+			return nil, true, false
+		}
+		if unconstrained(c) {
+			return nil, false, true
+		}
+		return []string{t}, true, true
 	case opCreateView:
 		// A view is a standing read of its base table: creating one needs SELECT there, as
 		// reading through it does (withViewBases). The view's own name is a definition
@@ -196,6 +208,12 @@ func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, rea
 		return t, true, ok
 	}
 	return nil, false, false
+}
+
+// unconstrained reports whether constraint selects every row without reading any: the literal
+// true, which is what a DELETE with no WHERE sends.
+func unconstrained(constraint string) bool {
+	return strings.EqualFold(strings.TrimSpace(constraint), "true")
 }
 
 // joinReadTargets is every arm of the join request at r.
