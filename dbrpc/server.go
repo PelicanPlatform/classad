@@ -161,6 +161,17 @@ type serverTxn struct {
 	// so Commit can refuse to apply writes to a table that stopped being writable after
 	// they were buffered (ServeOptions.TableWritable).
 	wrote bool
+	// touched records, per key, what the transaction did to it (touchWrite, touchDestroy), for
+	// the per-key write kinds Commit decides (refuseCommitAccess). Non-nil only when the
+	// connection that began it had a TableAccess; recording otherwise is cost for nothing.
+	touched map[string]uint8
+	// priv says the transaction reads with the key: begun for a session served private
+	// attributes on its table. See gateAccess for what happens when that is revoked.
+	priv bool
+	// virtual marks a transaction over a virtual table's rows, materialized at Begin; release
+	// frees them when the transaction ends. Nothing may be written through it.
+	virtual bool
+	release func()
 
 	// conn owns this transaction; when that connection closes, its still-open
 	// transactions are aborted (a client that drops mid-transaction -- e.g. a
@@ -288,6 +299,41 @@ type ServeOptions struct {
 	// not block. It may change its answer over time: a Commit re-checks it, so writes
 	// buffered while a table was writable do not land after it stops being so.
 	TableWritable func(table string) bool
+
+	// TableAccess, if non-nil, decides per table what this connection may do there; see
+	// TableAccess. Nil is the historical behaviour: every table may be read and written, and
+	// private attributes are served per IncludePrivate.
+	//
+	// Reads: every opcode that reads a table needs Select on it -- each arm of a join, both
+	// tables of a match, the source of an INSERT ... SELECT, the table of a transaction read --
+	// or is refused with an error the client sees as ErrTableNotReadable. ListTables, ListViews
+	// and ArchiveList list only what may be read.
+	//
+	// Private attributes are served to a request when IncludePrivate is set, or when every
+	// table it reads has Decrypt. That is decided per request, and it is also what decides
+	// whether a constraint may name a private attribute.
+	//
+	// Writes: a transaction's ad writes need Insert for a key the table does not hold, Update
+	// for one it does, and Delete for DestroyClassAd, decided per key at Commit; DeleteWhere
+	// needs Delete, ArchiveAppend Insert, and INSERT ... SELECT / InsertRows Insert plus Update
+	// (their rows replace any row with the same primary key). A refusal is the one
+	// TableWritable gives, ErrTableReadOnly. Table definition and data removal (create, drop,
+	// truncate, rotate, retention, primary key) are not decided here; TableWritable and the
+	// levels decide them as before.
+	//
+	// A watch ends with the error `access to table "<T>" changed` at its next event once
+	// TableAccess(T).Version differs from what it was when the watch opened.
+	//
+	// Called on every request that names a table, concurrently; it must be safe for that and
+	// cheap (a lock-free snapshot read). TableWritable is still checked as well.
+	TableAccess func(table string) TableAccess
+
+	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
+	// names, matched case-insensitively, shadow catalog tables of the same name for reads and
+	// are listed by ListTables. Every write, definition, admin action, watch or snapshot naming
+	// one is refused as a write to a read-only table. TableAccess is not consulted for them:
+	// Names is what decides whether this connection sees one.
+	Virtual VirtualTables
 
 	// QueryLog, if set, is called once per streamed query with a summary of what
 	// the client asked for and what it cost. It is an opt-in query log for
@@ -910,88 +956,98 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 			return
 		}
 	}
-	priv := sc.opts.IncludePrivate
+	// The handlers run on s and are served private attributes per priv: the connection's own
+	// server and IncludePrivate, unless TableAccess or Virtual decide otherwise for this request.
+	s, priv := sc.s, sc.opts.IncludePrivate
+	if sc.opts.TableAccess != nil || sc.opts.Virtual != nil {
+		g, ok := sc.gateAccess(reqID, o, body, write)
+		defer g.release()
+		if !ok {
+			return
+		}
+		s, priv = g.s, g.priv
+	}
 	switch o {
 	case opQuery:
-		sc.s.streamQuery(ctx, reqID, body, priv, write, qlog)
+		s.streamQuery(ctx, reqID, body, priv, write, qlog)
 	case opQueryAsOf:
-		sc.s.streamQueryAsOf(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryAsOf(ctx, reqID, body, priv, write, qlog)
 	case opQueryRaw:
-		sc.s.streamQueryRaw(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRaw(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProj:
-		sc.s.streamQueryRawProject(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProject(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjSeq:
-		sc.s.streamQueryRawProjectSeq(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectSeq(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefs:
-		sc.s.streamQueryRawProjectRefs(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectRefs(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefsStats:
-		sc.s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, write, qlog)
 	case opTopK:
-		sc.s.streamTopK(ctx, reqID, body, priv, write, qlog)
+		s.streamTopK(ctx, reqID, body, priv, write, qlog)
 	case opTopKStats:
-		sc.s.streamTopKStats(ctx, reqID, body, priv, write, qlog)
+		s.streamTopKStats(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWire:
-		sc.s.streamQueryRawWire(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawWire(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWireOpts:
-		sc.s.streamQueryRawWireOpts(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawWireOpts(ctx, reqID, body, priv, write, qlog)
 	case opJoin:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChain:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChainWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinAgg:
-		sc.s.streamJoinAggregate(ctx, reqID, body, priv, write, qlog)
+		s.streamJoinAggregate(ctx, reqID, body, priv, write, qlog)
 	case opJoinExplain:
-		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(s.explainJoin(reqID, body, priv, joinOpLayout(o)))
 	case opJoinChainExplain:
-		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(s.explainJoin(reqID, body, priv, joinOpLayout(o)))
 	// The banded opcodes lead with their layout, so the byte is read here and a value this
 	// build does not define is refused before any of it is interpreted as a plan.
 	case opJoinBand:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoin(ctx, reqID, body, priv, l, write, qlog)
+			s.streamJoin(ctx, reqID, body, priv, l, write, qlog)
 		} else {
 			write(respBad(reqID))
 		}
 	case opJoinBandWire:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoinWire(ctx, reqID, body, priv, l, write, qlog)
+			s.streamJoinWire(ctx, reqID, body, priv, l, write, qlog)
 		} else {
 			write(respBad(reqID))
 		}
 	case opJoinBandExplain:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			write(sc.s.explainJoin(reqID, body, priv, l))
+			write(s.explainJoin(reqID, body, priv, l))
 		} else {
 			write(respBad(reqID))
 		}
 	case opQueryValues:
-		sc.s.streamQueryValues(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryValues(ctx, reqID, body, priv, write, qlog)
 	case opMatchSorted:
-		sc.s.streamMatchSorted(ctx, reqID, body, priv, write)
+		s.streamMatchSorted(ctx, reqID, body, priv, write)
 	case opOrdered:
-		sc.s.streamOrdered(ctx, reqID, body, priv, write)
+		s.streamOrdered(ctx, reqID, body, priv, write)
 	case opAggregate:
-		sc.s.streamAggregate(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregate(ctx, reqID, body, priv, write, qlog)
 	case opAggregateFiltered:
-		sc.s.streamAggregateFiltered(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateFiltered(ctx, reqID, body, priv, write, qlog)
 	case opAggregateBucketed:
-		sc.s.streamAggregateBucketed(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateBucketed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateNamed:
-		sc.s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateTyped:
-		sc.s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opAggregateGroupExpr:
-		sc.s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
 	case opAggregateExpr:
-		sc.s.streamAggregateExpr(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateExpr(ctx, reqID, body, priv, write, qlog)
 	case opTopKRows:
-		sc.s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
+		s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
 	case opMatchTables:
-		sc.s.streamMatchTables(ctx, reqID, body, priv, write)
+		s.streamMatchTables(ctx, reqID, body, priv, write)
 	case opWatch:
 		sc.streamWatch(ctx, reqID, body, false, write)
 	case opWatchWire:
@@ -999,42 +1055,42 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 	case opSnapshot:
 		sc.streamSnapshot(ctx, reqID, body, write)
 	case opArchiveQuery:
-		sc.streamArchiveQuery(ctx, reqID, body, write, qlog)
+		sc.streamArchiveQuery(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregate:
-		sc.streamArchiveAggregate(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregate(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateFiltered:
-		sc.streamArchiveAggregateFiltered(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateFiltered(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateStats:
-		sc.streamArchiveAggregateStats(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateStats(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateNamed:
-		sc.streamArchiveAggregateNamed(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateTyped:
-		sc.streamArchiveAggregateTyped(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateGroupExpr:
-		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateExpr:
-		sc.streamArchiveAggregateExpr(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateExpr(ctx, reqID, body, priv, write, qlog)
 	case opPrimaryKey:
-		sc.s.servePrimaryKey(reqID, body, write)
+		s.servePrimaryKey(reqID, body, write)
 	case opSetPrimaryKey:
-		sc.s.serveSetPrimaryKey(reqID, body, write)
+		s.serveSetPrimaryKey(reqID, body, write)
 	case opInsertSelect:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, false)
+		s.serveInsertSelect(ctx, reqID, body, priv, write, false)
 	case opInsertSelectExpr:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, true)
+		s.serveInsertSelect(ctx, reqID, body, priv, write, true)
 	case opInsertRows:
-		sc.s.serveInsertRows(ctx, reqID, body, priv, write)
+		s.serveInsertRows(ctx, reqID, body, priv, write)
 	case opQueryKeys:
-		sc.s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opTxnQuery:
-		sc.s.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
+		s.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
 	case opTxnQueryKeys:
-		sc.s.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
+		s.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opWatchStop:
 		sc.stopWatch(body.u64())
 		write(resp(reqID, stOK))
 	default:
-		write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.authz()))
+		write(s.handle(sc, reqID, o, body, priv, sc.opts.authz()))
 	}
 }
 
@@ -1085,6 +1141,18 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 	var seq iter.Seq[db.WatchEvent]
 	var err error
 	priv := sc.opts.IncludePrivate
+	// Under TableAccess the decision the watch opens with is the one it streams under: it is read
+	// once here, and the watch ends at its next event once the table's Version moves on.
+	access := sc.opts.TableAccess
+	var opened TableAccess
+	if access != nil {
+		opened = access(table)
+		if !opened.Select {
+			write(respTableNotReadable(reqID, table, opWatch.String()))
+			return
+		}
+		priv = priv || opened.Decrypt
+	}
 	switch ref := sc.s.resolveTable(table); ref.kind {
 	case kindTable, kindView:
 		if priv {
@@ -1111,12 +1179,18 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 		if !seesSystem && db.IsSystemKey(ev.Key) {
 			continue
 		}
+		if access != nil {
+			if now := access(table); now.Version != opened.Version || !now.Select {
+				write(respErr(reqID, accessChangedMsg(table)))
+				return
+			}
+		}
 		b := putU8(respHead(reqID, stStream), byte(ev.Kind))
 		b = putStr(b, ev.Key)
 		if wireForm {
-			b = putBytes(b, watchAdWire(ev.Ad, sc.opts.IncludePrivate))
+			b = putBytes(b, watchAdWire(ev.Ad, priv))
 		} else if ev.Ad != nil {
-			b = putStr(b, adString(ev.Ad, sc.opts.IncludePrivate))
+			b = putStr(b, adString(ev.Ad, priv))
 		} else {
 			b = putStr(b, "")
 		}
@@ -1409,18 +1483,31 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !ok {
 			return respErr(reqID, "no such table: "+table)
 		}
-		id := s.nextID.Add(1)
+		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and
+		// the transaction must be found by the ops that follow, which run on the real one.
+		id := sc.s.nextID.Add(1)
 		// The transaction carries the session's entitlement, so every read through it -- opLookupAd,
 		// opTxnQuery -- reads with no key for an unprivileged session. Its SetAttribute and
 		// DeleteAttribute change only the attribute named and never open a sealed value (see
 		// db.DB.BeginRedacted).
+		priv := decryptOn(&sc.opts, table)
 		begin := d.Begin
-		if !sc.opts.IncludePrivate {
+		if !priv {
 			begin = d.BeginRedacted
 		}
-		st := &serverTxn{tx: begin(), table: table, conn: sc}
+		st := &serverTxn{tx: begin(), table: table, conn: sc, priv: priv}
+		if vc, isOverlay := s.cat.(*virtualCatalog); isOverlay {
+			if canon, v := vc.virtual(table); v {
+				// The materialized rows live as long as the transaction reading them.
+				st.table, st.virtual, st.release, st.priv = canon, true, vc.close, false
+				vc.kept = true
+			}
+		}
+		if sc.opts.TableAccess != nil && !st.virtual {
+			st.touched = make(map[string]uint8)
+		}
 		st.lastTouch.Store(nowNano())
-		s.txns.Store(id, st)
+		sc.s.txns.Store(id, st)
 		sc.addTxn(id)
 		return putU64(resp(reqID, stOK), id)
 
@@ -1478,7 +1565,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		// its own second call and its own concatenation.
 		//
 		// Views stay out: they have their own op (opListViews) and their own lifecycle.
-		names := mergeSorted(s.cat.Tables(), s.cat.ArchiveTables())
+		names := sc.listedTables(mergeSorted(s.cat.Tables(), s.cat.ArchiveTables()), true)
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -1511,7 +1598,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opListViews:
-		names := s.cat.Views()
+		names := sc.listedTables(s.cat.Views(), false)
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -1642,7 +1729,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respErr(reqID, "no such transaction")
 		}
 		sc.removeTxn(id)
+		defer st.finish()
+		if st.virtual {
+			// Nothing was written through it (gateAccess); there is nothing to commit.
+			st.tx.Abort()
+			return resp(reqID, stOK)
+		}
 		if refused := sc.refuseCommit(reqID, st); refused != nil {
+			return refused
+		}
+		if refused := sc.refuseCommitAccess(reqID, st); refused != nil {
 			return refused
 		}
 		// Consistent-HA routing: propose the accumulated writes through consensus (raft)
@@ -1679,6 +1775,10 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			return respErr(reqID, "no such transaction")
 		}
 		sc.removeTxn(id)
+		defer st.finish()
+		if refused := sc.refuseCommitAccess(reqID, st); refused != nil {
+			return refused
+		}
 		// Consensus routing has its own write path (the local txn is not the writer),
 		// so the in-txn marker does not apply; fall back to a plain proposed commit.
 		if s.propose != nil {
@@ -1731,6 +1831,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if st, ok := s.take(id); ok {
 			sc.removeTxn(id)
 			st.tx.Abort()
+			st.finish()
 		}
 		return resp(reqID, stOK)
 
@@ -2191,7 +2292,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
-		names := s.cat.ArchiveTables()
+		names := sc.listedTables(s.cat.ArchiveTables(), false)
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -2268,6 +2369,7 @@ func (sc *serverConn) abortTxns() {
 			st.mu.Lock()
 			st.tx.Abort()
 			st.mu.Unlock()
+			st.finish()
 		}
 	}
 }
@@ -2291,6 +2393,7 @@ func (s *Server) reapIdleTxns(maxIdle time.Duration) int {
 			taken.mu.Lock()
 			taken.tx.Abort()
 			taken.mu.Unlock()
+			taken.finish()
 			if taken.conn != nil {
 				taken.conn.removeTxn(id)
 			}
@@ -2329,9 +2432,10 @@ func (s *Server) StartTxnReaper(interval, maxIdle time.Duration) (stop func()) {
 	return stop
 }
 
-// record appends a write op to the transaction's batch when the server routes commits
-// through consensus (propose set); a no-op otherwise.
+// record notes a write op for the per-key write kinds (touch), and appends it to the
+// transaction's batch when the server routes commits through consensus (propose set).
 func (st *serverTxn) record(s *Server, op WriteOp) {
+	st.touch(op.Key, op.Kind)
 	if s.propose != nil {
 		st.batch = append(st.batch, op)
 	}

@@ -137,6 +137,12 @@ func (sc *serverConn) restoreStart(reqID uint64, r *reader) {
 		sc.write(respBad(reqID))
 		return
 	}
+	if sc.opts.Virtual != nil {
+		if _, v := virtualName(sc.opts.Virtual.Names(), table); v {
+			sc.write(respTableReadOnly(reqID, table, "Restore"))
+			return
+		}
+	}
 	if _, ok := sc.s.cat.Table(table); !ok {
 		sc.write(respErr(reqID, "no such table: "+table))
 		return

@@ -16,7 +16,7 @@ import (
 // non-privileged reader, as everywhere.
 
 // streamArchiveQuery streams an archive's newest-first, limit-capped matches.
-func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
+func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
 	start := time.Now()
 	name := r.str()
 	limit := int(r.i32())
@@ -32,7 +32,7 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 		write(respBad(reqID))
 		return
 	}
-	if refusePrivateConstraint(reqID, constraint, sc.opts.IncludePrivate, write) {
+	if refusePrivateConstraint(reqID, constraint, priv, write) {
 		return
 	}
 	a, ok := sc.s.cat.ArchiveTable(name)
@@ -43,7 +43,7 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 	// An unprivileged session reads with no key, as on a mutable table: a sealed attribute arrives
 	// undefined rather than being decrypted here and stripped by name afterwards.
 	query := a.QueryLimit
-	if !sc.opts.IncludePrivate {
+	if !priv {
 		query = a.QueryLimitRedacted
 	}
 	seq, err := query(constraint, limit) // limit pushed down (newest-first)
@@ -55,7 +55,7 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 		if cancelled(ctx) {
 			return // client gone
 		}
-		write(putStr(respHead(reqID, stStream), adString(ad, sc.opts.IncludePrivate)))
+		write(putStr(respHead(reqID, stStream), adString(ad, priv)))
 		n++
 	}
 	write(respHead(reqID, stStreamEnd))
@@ -66,41 +66,41 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 // columns and aggregate specs, resolves the archive, and reduces via db's shared aggregate
 // engine so the result is identical to the same aggregate over a mutable table. Private
 // attributes are refused for an unprivileged reader, as with the mutable aggregate.
-func (sc *serverConn) streamArchiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecBase, false, false, false)
+func (sc *serverConn) streamArchiveAggregate(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecBase, false, false, false)
 }
 
 // streamArchiveAggregateFiltered is streamArchiveAggregate's extended form: each group
 // column carries a bucket width and each spec a filter (opArchiveAggregateFiltered).
-func (sc *serverConn) streamArchiveAggregateFiltered(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, false, false, false)
+func (sc *serverConn) streamArchiveAggregateFiltered(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecFiltered, false, false, false)
 }
 
 // streamArchiveAggregateStats is streamArchiveAggregate that also streams the scan's ScanStats
 // trailer for EXPLAIN ANALYZE. It carries the extended frame (a superset), so it serves any
 // aggregate shape.
-func (sc *serverConn) streamArchiveAggregateStats(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecFiltered, true, false, false)
+func (sc *serverConn) streamArchiveAggregateStats(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecFiltered, true, false, false)
 }
 
 // streamArchiveAggregateNamed is streamArchiveAggregateFiltered whose specs also carry the
 // NAME of a user-defined aggregate (opArchiveAggregateNamed). It ends in a byte saying whether
 // the client wants the ScanStats trailer, so one opcode serves the EXPLAIN ANALYZE variant too
 // rather than spending a second on the same frame.
-func (sc *serverConn) streamArchiveAggregateNamed(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, false, false)
+func (sc *serverConn) streamArchiveAggregateNamed(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecNamed, false, false, false)
 }
 
 // streamArchiveAggregateTyped is streamArchiveAggregateNamed whose reply carries the group
 // cells as values (opArchiveAggregateTyped). The request frame is the Named one.
-func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true, false)
+func (sc *serverConn) streamArchiveAggregateTyped(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecNamed, false, true, false)
 }
 
 // streamArchiveAggregateGroupExpr is streamArchiveAggregateTyped whose group entries also
 // carry an expression (opArchiveAggregateGroupExpr).
-func (sc *serverConn) streamArchiveAggregateGroupExpr(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecNamed, false, true, true)
+func (sc *serverConn) streamArchiveAggregateGroupExpr(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecNamed, false, true, true)
 }
 
 // archiveAggregate is the body shared by the archive aggregate opcodes. form says how wide the
@@ -110,11 +110,11 @@ func (sc *serverConn) streamArchiveAggregateGroupExpr(ctx context.Context, reqID
 // trailing byte read below.
 // streamArchiveAggregateExpr is streamArchiveAggregateGroupExpr whose specs also carry an
 // argument expression (opArchiveAggregateExpr).
-func (sc *serverConn) streamArchiveAggregateExpr(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog)) {
-	sc.archiveAggregate(ctx, reqID, r, write, qlog, aggSpecExpr, false, true, true)
+func (sc *serverConn) streamArchiveAggregateExpr(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog)) {
+	sc.archiveAggregate(ctx, reqID, r, priv, write, qlog, aggSpecExpr, false, true, true)
 }
 
-func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed, groupExpr bool) {
+func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *reader, priv bool, write func([]byte), qlog func(QueryLog), form aggSpecForm, wantStats, typed, groupExpr bool) {
 	start := time.Now()
 	ph := queryPhases(ctx)
 	beginPhases(ph, start)
@@ -160,8 +160,8 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 			qlog(obs)
 		}()
 	}
-	if !sc.opts.IncludePrivate {
-		if refusePrivateConstraintTimed(ph, reqID, constraint, sc.opts.IncludePrivate, write) {
+	if !priv {
+		if refusePrivateConstraintTimed(ph, reqID, constraint, priv, write) {
 			return
 		}
 		if refusePrivateGroups(reqID, groupCols, write) {
@@ -200,7 +200,7 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	// An unprivileged session aggregates with no key, so a sealed value is undefined to the WHERE
 	// clause, the groups, the aggregates and their filters rather than evaluated.
 	aggregate := a.AggregateColsStatsStop
-	if !sc.opts.IncludePrivate {
+	if !priv {
 		aggregate = a.AggregateColsStatsRedactedStop
 	}
 	// The stop callback abandons a reduce whose client has gone away, leaving the groups it

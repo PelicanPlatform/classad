@@ -20,11 +20,10 @@ import (
 // trip: a read encodes its columns into a frame, copies them through the pipe, and decodes them
 // back into the columns it started as, which measured at about a third of the read.
 //
-// What a read is actually authorized by is one bit. ServeOptions.ReadOnly, .Privileged and
-// .Administrator gate writes and admin ops; a read is governed by IncludePrivate alone, decided
-// once when the session is opened. The two places it is consulted -- forcing redaction, and
-// refusing a constraint that reads a private attribute -- are called from here, not
-// reimplemented.
+// What a read is authorized by is the table's TableAccess (Select, and Decrypt) and
+// IncludePrivate. ServeOptions.ReadOnly, .Privileged and .Administrator gate writes and admin
+// ops. The places they are consulted -- readAccess, forcing redaction, and refusing a constraint
+// that reads a private attribute -- are called from here, not reimplemented.
 //
 // What the connection loop does BESIDES authorization is the part worth being careful about, and
 // is kept: the shutdown barrier, so Close cannot race a read that is touching the catalog; panic
@@ -91,9 +90,19 @@ func (ls *LocalSession) ScanColumns(ctx context.Context, table, constraint strin
 		err = fmt.Errorf("%spanic serving a local column scan: %v", internalErrorPrefix, r)
 	}()
 
-	// THE AUTHORIZATION, both halves, called rather than copied.
-	redact = redact || !ls.opts.IncludePrivate
-	if gerr := privateConstraintError(constraint, ls.opts.IncludePrivate); gerr != nil {
+	// THE AUTHORIZATION, called rather than copied: the table's Select and Decrypt, then both
+	// halves of what private attributes this read may see.
+	if ls.opts.Virtual != nil {
+		if _, v := virtualName(ls.opts.Virtual.Names(), table); v {
+			return ErrLocalUnsupported // computed rows have no columns; the framed path serves them
+		}
+	}
+	priv, refused := readAccess(&ls.opts, []string{table})
+	if refused != "" {
+		return &ServerError{Msg: notReadableMsg(refused, "LocalScanColumns")}
+	}
+	redact = redact || !priv
+	if gerr := privateConstraintError(constraint, priv); gerr != nil {
 		return gerr
 	}
 

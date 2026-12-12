@@ -284,5 +284,7 @@ func (s *Server) bufferWireAd(st *serverTxn, key string, ad *classad.ClassAd, b 
 	if s.propose != nil {
 		st.record(s, WriteOp{Kind: WriteNewClassAd, Key: key, Value: ad.MarshalOldWithPrivate(),
 			Wire: append([]byte(nil), b...)})
+	} else {
+		st.touch(key, WriteNewClassAd)
 	}
 }
