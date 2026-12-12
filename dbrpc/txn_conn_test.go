@@ -18,7 +18,7 @@ func TestTxnUsedOnlyOnItsConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cat.CreateTable("t"); err != nil {
+	if _, err = cat.CreateTable("t"); err != nil {
 		t.Fatal(err)
 	}
 	s := NewServerCatalog(cat)
@@ -37,7 +37,7 @@ func TestTxnUsedOnlyOnItsConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.NewClassAd(ctx, "k", "A = 1"); err != nil {
+	if err = tx.NewClassAd(ctx, "k", "A = 1"); err != nil {
 		t.Fatal(err)
 	}
 	borrowed := &Tx{c: other, id: tx.id}
@@ -81,7 +81,7 @@ func TestTxnIDsAreNotSequential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cat.CreateTable("t"); err != nil {
+	if _, err = cat.CreateTable("t"); err != nil {
 		t.Fatal(err)
 	}
 	s := NewServerCatalog(cat)
