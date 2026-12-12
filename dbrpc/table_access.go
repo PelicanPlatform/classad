@@ -256,6 +256,18 @@ func isTxnWrite(o op) bool {
 	return false
 }
 
+// isRowWrite reports whether o writes rows rather than defining a table or removing its data.
+// Under TableAccess these are decided by Insert, Update and Delete alone, not TableWritable.
+func isRowWrite(o op) bool {
+	switch o {
+	case opNewAd, opNewAdBatch, opNewAdWire, opNewAdBatchWire, opSetAttr, opDeleteAttr, opDestroyAd,
+		opCommitIdem, opDeleteWhere, opArchiveAppend, opArchiveAppendWire,
+		opInsertSelect, opInsertSelectExpr, opInsertRows:
+		return true
+	}
+	return false
+}
+
 func isArchiveOp(o op) bool {
 	switch o {
 	case opArchiveQuery, opArchiveAggregate, opArchiveAggregateFiltered, opArchiveAggregateStats,

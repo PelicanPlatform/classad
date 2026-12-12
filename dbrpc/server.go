@@ -285,6 +285,7 @@ type ServeOptions struct {
 	// so no remote peer -- Privileged included -- can change that table underneath
 	// the writer. Reads, watches, snapshots and read-only transactions on the table
 	// are unaffected. Nil means every table is writable (the historical behavior).
+	// With TableAccess set, row writes are TableAccess's to decide and this gates the rest.
 	//
 	// Gated: ad writes in a transaction on the table and a Commit that carries them,
 	// CommitIdempotent (it writes a marker), DeleteWhere, ArchiveAppend, ArchiveRotate,
@@ -324,8 +325,13 @@ type ServeOptions struct {
 	// A watch ends with the error `access to table "<T>" changed` at its next event once
 	// TableAccess(T).Version differs from what it was when the watch opened.
 	//
+	// When TableAccess is set, row writes (ad writes through a transaction and their Commit,
+	// CommitIdempotent, DeleteWhere, ArchiveAppend, INSERT ... SELECT, InsertRows) are decided by
+	// it alone and TableWritable is not consulted for them, so an owner can grant another session
+	// INSERT; TableWritable still gates everything else it gates.
+	//
 	// Called on every request that names a table, concurrently; it must be safe for that and
-	// cheap (a lock-free snapshot read). TableWritable is still checked as well.
+	// cheap (a lock-free snapshot read).
 	TableAccess func(table string) TableAccess
 
 	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
@@ -950,7 +956,10 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		write(respErr(reqID, "read-only connection: "+o.String()+" not permitted"))
 		return
 	}
-	if sc.opts.TableWritable != nil {
+	// Under TableAccess a row write is decided by its Insert/Update/Delete alone (gateAccess,
+	// refuseCommitAccess): a table's owner may grant them to another session. TableWritable still
+	// gates everything else it gates -- definition, data removal, durability.
+	if sc.opts.TableWritable != nil && (sc.opts.TableAccess == nil || !isRowWrite(o)) {
 		if table, what, ok := sc.tableWriteTarget(o, body); ok && !sc.opts.TableWritable(table) {
 			write(respTableReadOnly(reqID, table, what))
 			return

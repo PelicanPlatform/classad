@@ -1122,3 +1122,58 @@ func TestTableAccessInventory(t *testing.T) {
 		t.Fatalf("classified %d of %d opcodes", classified, len(ops))
 	}
 }
+
+// TestTableAccessRowWritesBypassTableWritable: under TableAccess a row write is decided by
+// Insert/Update/Delete alone, so an owner's grant lets another session insert into a table
+// TableWritable refuses -- while dropping or truncating it is still refused by TableWritable.
+// Without TableAccess, TableWritable gates the row write as before.
+func TestTableAccessRowWritesBypassTableWritable(t *testing.T) {
+	f := newAccessFixture(t)
+	owned := func(table string) bool { return table != "pub" && table != "pubhist" }
+	f.rules.set("pub", TableAccess{Select: true, Insert: true})
+	f.rules.set("pubhist", TableAccess{Select: true, Insert: true})
+	granted := f.serve(t, ServeOptions{Administrator: true, TableAccess: f.rules.get, TableWritable: owned})
+	ownerGated := f.serve(t, ServeOptions{Administrator: true, TableWritable: owned})
+	ctx := context.Background()
+
+	tx, err := granted.BeginTable(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if xerr := tx.NewClassAd(ctx, "g", `K = "g"`); xerr != nil {
+		t.Fatalf("granted insert into an owned table refused at arrival: %v", xerr)
+	}
+	if xerr := tx.Commit(ctx); xerr != nil {
+		t.Fatalf("granted insert into an owned table refused at commit: %v", xerr)
+	}
+	if _, ok := f.attr(t, "pub", "g", "K"); !ok {
+		t.Fatal("granted insert did not land")
+	}
+	if xerr := granted.ArchiveAppend(ctx, "pubhist", `K = "g"`); xerr != nil {
+		t.Fatalf("granted ArchiveAppend into an owned archive: %v", xerr)
+	}
+	// The grant is Insert only: an update is still refused, by TableAccess.
+	tx, err = granted.BeginTable(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if xerr := tx.SetAttribute(ctx, "a", "N", "9"); xerr != nil {
+		t.Fatal(xerr)
+	}
+	wantTableReadOnly(t, "granted-insert session updating", tx.Commit(ctx), "pub")
+
+	// Definition and data removal stay the owner's.
+	wantTableReadOnly(t, "DropTable of an owned table", granted.DropTable(ctx, "pub"), "pub")
+	_, err = granted.TruncateTable(ctx, "pub")
+	wantTableReadOnly(t, "truncate of an owned table", err, "pub")
+	if _, xerr := granted.ArchiveRotate(ctx, "pubhist"); !errors.Is(xerr, ErrTableReadOnly) {
+		t.Fatalf("ArchiveRotate of an owned archive: xerr = %v, want ErrTableReadOnly", xerr)
+	}
+
+	// Without TableAccess, TableWritable decides the row write, as before.
+	tx, err = ownerGated.BeginTable(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTableReadOnly(t, "insert with no TableAccess", tx.NewClassAd(ctx, "h", `K = "h"`), "pub")
+}
