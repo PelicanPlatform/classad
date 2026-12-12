@@ -104,12 +104,13 @@ func virtualName(names []string, name string) (string, bool) {
 // --- the opcode inventory ---
 
 // tableReadTargets names the tables request o reads, peeking at body without consuming it.
-// ok=false means o reads no table, or the frame is too short or names no live transaction --
-// the handler then answers that itself, having failed to read the same fields.
+// reads says whether o is an op that reads a table at all; ok=false with reads means the frame
+// is too short to name them or names no transaction of this connection's. The gate refuses that
+// request rather than letting a read through with nothing decided about it.
 //
 // This switch is the inventory of table reads; a new opcode that reads a table must be added
 // here (TestTableAccessInventory).
-func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, ok bool) {
+func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, reads, ok bool) {
 	r := *body
 	switch o {
 	case opQuery, opQueryAsOf, opQueryRaw, opQueryRawProj, opQueryRawProjSeq, opQueryRawProjRefs,
@@ -122,37 +123,40 @@ func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, ok 
 		opWatch, opWatchWire, opWatchHead, opSnapshot,
 		opDiag, opExplain, opAttrTypes, opPrimaryKey:
 		t := r.str()
-		return []string{t}, r.err == nil
+		return []string{t}, true, r.err == nil
 	case opMatchTables:
 		req, res := r.str(), r.str()
-		return []string{req, res}, r.err == nil
+		return []string{req, res}, true, r.err == nil
 	case opMatchExplain:
 		req := r.str()
 		_ = r.str() // the selector
 		res := r.str()
-		return []string{req, res}, r.err == nil
+		return []string{req, res}, true, r.err == nil
 	case opInsertSelect, opInsertSelectExpr, opInsertRows:
 		// The SOURCE is read; the target is a write (tableModifyTarget).
 		_ = r.str()
 		src := r.str()
-		return []string{src}, r.err == nil
+		return []string{src}, true, r.err == nil
 	case opLookupAd, opLookupAttr, opTxnQuery, opTxnQueryKeys:
 		// A transaction is bound to one table, and these read it.
 		st := sc.txnOf(&r)
 		if st == nil {
-			return nil, false
+			return nil, true, false
 		}
-		return []string{st.table}, true
+		return []string{st.table}, true, true
 	case opJoin, opJoinWire, opJoinChain, opJoinChainWire, opJoinExplain, opJoinChainExplain:
-		return joinReadTargets(&r, joinOpLayout(o), true)
+		t, ok := joinReadTargets(&r, joinOpLayout(o), true)
+		return t, true, ok
 	case opJoinBand, opJoinBandWire, opJoinBandExplain:
 		l, ok := readJoinLayout(&r, layoutBand)
-		return joinReadTargets(&r, l, ok)
+		t, ok := joinReadTargets(&r, l, ok)
+		return t, true, ok
 	case opJoinAgg:
 		l, ok := readJoinLayout(&r, 0)
-		return joinReadTargets(&r, l, ok)
+		t, ok := joinReadTargets(&r, l, ok)
+		return t, true, ok
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // joinReadTargets is every arm of the join request at r.
@@ -177,24 +181,26 @@ func joinReadTargets(r *reader, layout joinLayout, ok bool) ([]string, bool) {
 // tableModifyTarget names the table request o writes, defines or administers, peeking at body
 // without consuming it. Unlike tableWriteTarget it does not depend on the connection's level:
 // it is the inventory of every op that changes or administers a named table, used to refuse
-// all of them on a virtual table and to apply the write kinds of TableAccess.
-func (sc *serverConn) tableModifyTarget(o op, body *reader) (string, bool) {
+// all of them on a virtual table and to apply the write kinds of TableAccess. modifies says
+// whether o is such an op; ok=false with modifies means the frame names no table, or no
+// transaction of this connection's, and the gate refuses it.
+func (sc *serverConn) tableModifyTarget(o op, body *reader) (table string, modifies, ok bool) {
 	r := *body
 	switch o {
 	case opNewAd, opNewAdBatch, opNewAdWire, opNewAdBatchWire, opDestroyAd, opSetAttr, opDeleteAttr, opCommitIdem:
 		st := sc.txnOf(&r)
 		if st == nil {
-			return "", false
+			return "", true, false
 		}
-		return st.table, true
+		return st.table, true, true
 	case opSetPrimaryKey, opInsertSelect, opInsertSelectExpr, opInsertRows, opDeleteWhere,
 		opArchiveAppend, opArchiveAppendWire, opArchiveRotate,
 		opCreateTable, opCreateTableMem, opDropTable, opArchiveCreate, opCreateView, opDropView,
 		opTableToMemory, opAdmin:
 		t := r.str()
-		return t, r.err == nil
+		return t, true, r.err == nil
 	}
-	return "", false
+	return "", false, false
 }
 
 // gatedInHandler lists the ops that write a table but are checked where they are served,
@@ -322,20 +328,32 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		vnames = sc.opts.Virtual.Names()
 	}
 
-	// A transaction over a virtual table serves its reads from the rows it materialized at Begin,
-	// and nothing may be written through it.
+	// An op through a transaction names one this connection began, or is refused here: with no
+	// transaction there is no table to decide it by. A transaction over a virtual table serves its
+	// reads from the rows it materialized at Begin, and nothing may be written through it.
 	if isTxnRead(o) || isTxnWrite(o) {
 		peek := *body
-		if st := sc.txnOf(&peek); st != nil && st.virtual {
-			if isTxnRead(o) {
-				return g, true
-			}
+		st := sc.txnOf(&peek)
+		switch {
+		case peek.err != nil:
+			write(respBad(reqID))
+			return g, false
+		case st == nil:
+			write(respErr(reqID, "no such transaction"))
+			return g, false
+		case st.virtual && isTxnRead(o):
+			return g, true
+		case st.virtual:
 			write(respTableReadOnly(reqID, st.table, o.String()))
 			return g, false
 		}
 	}
 
-	modTable, modifies := sc.tableModifyTarget(o, body)
+	modTable, modifies, modOK := sc.tableModifyTarget(o, body)
+	if modifies && !modOK {
+		write(respBad(reqID))
+		return g, false
+	}
 	if modifies {
 		if _, v := virtualName(vnames, modTable); v {
 			write(respTableReadOnly(reqID, modTable, o.String()))
@@ -343,7 +361,12 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		}
 	}
 
-	reads, _ := sc.tableReadTargets(o, body)
+	reads, isRead, readOK := sc.tableReadTargets(o, body)
+	if isRead && !readOK {
+		// A read whose tables cannot be named is not served: nothing was decided about it.
+		write(respBad(reqID))
+		return g, false
+	}
 	if o == opBegin && len(vnames) > 0 {
 		// Begin names a table without reading it, but a transaction on a virtual table must
 		// read its rows from somewhere: from rows materialized now, held until it ends.
@@ -425,6 +448,35 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		}
 	}
 	return g, true
+}
+
+// txnAccessRefusal re-decides an op through transaction st once its handler holds it: a read
+// needs Select on st's table (and, for a transaction that reads with the key, Decrypt still),
+// a write the privilege writeKindRefusal names. The gate decided the same op on the id before
+// the handler looked it up; this decides it on the transaction the handler is about to use.
+func (sc *serverConn) txnAccessRefusal(reqID uint64, o op, st *serverTxn) []byte {
+	if st.virtual {
+		if isTxnWrite(o) {
+			return respTableReadOnly(reqID, st.table, o.String())
+		}
+		return nil
+	}
+	if sc.opts.TableAccess == nil {
+		return nil
+	}
+	if isTxnRead(o) {
+		if !sc.opts.TableAccess(st.table).Select {
+			return respTableNotReadable(reqID, st.table, o.String())
+		}
+		if st.priv && !decryptOn(&sc.opts, st.table) {
+			return respErr(reqID, accessChangedMsg(st.table))
+		}
+		return nil
+	}
+	if what := sc.writeKindRefusal(o, st.table); what != "" {
+		return respTableReadOnly(reqID, st.table, what)
+	}
+	return nil
 }
 
 // writeKindRefusal is what write privilege o lacks on table, or "" when it has what it needs.

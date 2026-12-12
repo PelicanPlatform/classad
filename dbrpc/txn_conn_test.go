@@ -2,7 +2,9 @@ package dbrpc
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PelicanPlatform/classad/db"
@@ -107,5 +109,83 @@ func TestTxnIDsAreNotSequential(t *testing.T) {
 	}
 	if sequential == 7 {
 		t.Fatal("transaction ids are sequential")
+	}
+}
+
+// TestTableAccessGateFailsClosed: under TableAccess the gate refuses a request it cannot decide
+// -- an op through a transaction id this connection does not hold, or a read or write whose
+// frame is too short to name its table -- instead of passing it through with nothing decided.
+func TestTableAccessGateFailsClosed(t *testing.T) {
+	f := newAccessFixture(t)
+	sc := &serverConn{s: f.s, opts: ServeOptions{TableAccess: f.rules.get}, txns: map[uint64]struct{}{}}
+	cases := []struct {
+		name  string
+		frame []byte
+		want  string
+	}{
+		{"LookupAd naming an unknown transaction", putStr(putU64(req(1, opLookupAd), 4242), "k"), "no such transaction"},
+		{"TxnQuery naming an unknown transaction", putStr(putI32(putU64(req(1, opTxnQuery), 4242), 0), "true"), "no such transaction"},
+		{"NewAd naming an unknown transaction", putStr(putStr(putU64(req(1, opNewAd), 4242), "k"), "A = 1"), "no such transaction"},
+		{"DestroyAd naming an unknown transaction", putStr(putU64(req(1, opDestroyAd), 4242), "k"), "no such transaction"},
+		{"LookupAd with no transaction id", req(1, opLookupAd), "bad request"},
+		{"Query naming no table", req(1, opQuery), "bad request"},
+		{"MatchTables naming one table", putStr(req(1, opMatchTables), "pub"), "bad request"},
+		{"DeleteWhere naming no table", req(1, opDeleteWhere), "bad request"},
+	}
+	for _, c := range cases {
+		_, o, body, ok := reqHeader(c.frame)
+		if !ok {
+			t.Fatalf("%s: frame does not parse", c.name)
+		}
+		var got []byte
+		g, admitted := sc.gateAccess(1, o, body, func(b []byte) { got = b })
+		g.release()
+		if admitted {
+			t.Errorf("%s: admitted, want refused", c.name)
+			continue
+		}
+		_, status, rb, _ := respHeader(got)
+		msg := "bad request"
+		if status == stErr {
+			msg = rb.str()
+		}
+		if !strings.Contains(msg, c.want) {
+			t.Errorf("%s: refusal %q, want %q", c.name, msg, c.want)
+		}
+	}
+}
+
+// TestTxnHandlerRedecidesAccess: an op through a transaction is decided again by its handler,
+// on the transaction it looked up, so a decision that changes after the gate admitted the op
+// still applies to it.
+func TestTxnHandlerRedecidesAccess(t *testing.T) {
+	f := newAccessFixture(t)
+	var calls, allow atomic.Int64
+	allow.Store(1 << 30)
+	access := func(table string) TableAccess {
+		if calls.Add(1) > allow.Load() {
+			return TableAccess{}
+		}
+		return fullTableAccess
+	}
+	c := f.serve(t, ServeOptions{TableAccess: access})
+	ctx := context.Background()
+	tx, err := c.BeginTable(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The gate decides once; everything after that sees no privilege at all.
+	allow.Store(calls.Load() + 1)
+	_, _, err = tx.LookupClassAd(ctx, "a")
+	wantNotReadable(t, "LookupClassAd re-decided in its handler", err, "pub")
+
+	allow.Store(1 << 30)
+	tx2, err := c.BeginTable(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow.Store(calls.Load() + 1)
+	if err := tx2.NewClassAd(ctx, "z", "A = 1"); !errors.Is(err, ErrTableReadOnly) {
+		t.Fatalf("NewClassAd re-decided in its handler: err = %v, want ErrTableReadOnly", err)
 	}
 }

@@ -1847,7 +1847,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opNewAd:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, adText := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1878,7 +1878,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opNewAdBatch:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			n := r.i32()
 			if r.err != nil || n < 0 {
 				return respBad(reqID)
@@ -1926,7 +1926,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDestroyAd:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key := r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1941,7 +1941,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opSetAttr:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name, expr := r.str(), r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1958,7 +1958,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDeleteAttr:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1973,7 +1973,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAttr:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1986,7 +1986,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAd:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			ad, ok := st.tx.LookupClassAd(r.str())
 			if !ok {
 				return resp(reqID, stMissing)
@@ -2297,10 +2297,10 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return s.archiveAppendWire(reqID, r)
 
 	case opNewAdWire:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
 
 	case opNewAdBatchWire:
-		return sc.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
 		names := sc.listedTables(s.cat.ArchiveTables(), false)
@@ -2329,8 +2329,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 }
 
 // withTxn resolves the leading txnID field to a transaction this connection began, locks it
-// (serializing pipelined ops on it), and runs fn.
-func (sc *serverConn) withTxn(reqID uint64, r *reader, fn func(*serverTxn) []byte) []byte {
+// (serializing pipelined ops on it), decides op o on it under TableAccess (txnAccessRefusal),
+// and runs fn.
+func (sc *serverConn) withTxn(reqID uint64, o op, r *reader, fn func(*serverTxn) []byte) []byte {
 	id := r.u64()
 	if r.err != nil {
 		return respBad(reqID)
@@ -2342,6 +2343,9 @@ func (sc *serverConn) withTxn(reqID uint64, r *reader, fn func(*serverTxn) []byt
 	st.lastTouch.Store(nowNano())
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if refused := sc.txnAccessRefusal(reqID, o, st); refused != nil {
+		return refused
+	}
 	return fn(st)
 }
 
