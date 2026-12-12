@@ -338,8 +338,9 @@ type ServeOptions struct {
 	TableAccess func(table string) TableAccess
 
 	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
-	// names, matched case-insensitively, shadow catalog tables of the same name for reads and
-	// are listed by ListTables. Every write, definition, admin action, watch or snapshot naming
+	// names, matched case-insensitively, shadow catalog tables of the same name for reads. They
+	// are not listed by ListTables, and neither is a catalog table one shadows: a client that
+	// copies every listed table (a replica, an exporter) could not watch them. Every write, definition, admin action, watch or snapshot naming
 	// one is refused as a write to a read-only table. TableAccess is not consulted for them:
 	// Names is what decides whether this connection sees one.
 	Virtual VirtualTables
@@ -1584,7 +1585,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		// its own second call and its own concatenation.
 		//
 		// Views stay out: they have their own op (opListViews) and their own lifecycle.
-		names := sc.listedTables(mergeSorted(s.cat.Tables(), s.cat.ArchiveTables()), true)
+		names := sc.listedTables(mergeSorted(s.cat.Tables(), s.cat.ArchiveTables()))
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -1617,7 +1618,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opListViews:
-		names := sc.listedTables(s.cat.Views(), false)
+		names := sc.listedTables(s.cat.Views())
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -2311,7 +2312,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
-		names := sc.listedTables(s.cat.ArchiveTables(), false)
+		names := sc.listedTables(s.cat.ArchiveTables())
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)

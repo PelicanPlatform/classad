@@ -841,7 +841,7 @@ func newStaticVirtual(t *testing.T) *staticVirtual {
 	}}
 }
 
-// TestTableAccessVirtualTables: virtual tables are read like any table, listed, shadow a
+// TestTableAccessVirtualTables: virtual tables are read like any table, are not listed, shadow a
 // catalog table of the same name, and refuse every write.
 func TestTableAccessVirtualTables(t *testing.T) {
 	f := newAccessFixture(t)
@@ -853,11 +853,14 @@ func TestTableAccessVirtualTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(names, "htcondordb_acl") || !slices.Contains(names, "htcondordb_policies") || slices.Contains(names, "hidden") {
-		t.Fatalf("Tables = %v; want both virtual tables and not hidden", names)
+	// Listed: neither virtual table, nor the catalog table one shadows, nor hidden.
+	for _, unlisted := range []string{"htcondordb_acl", "htcondordb_policies", "pub", "hidden"} {
+		if slices.Contains(names, unlisted) {
+			t.Fatalf("Tables = %v lists %q", names, unlisted)
+		}
 	}
-	if n := strings.Count(strings.Join(names, ","), "pub,"); n != 1 {
-		t.Fatalf("Tables = %v; the shadowed name must be listed once", names)
+	if !slices.Contains(names, "dec") {
+		t.Fatalf("Tables = %v; want the readable catalog tables", names)
 	}
 
 	before := vt.rows.Load()

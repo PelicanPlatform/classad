@@ -667,10 +667,12 @@ func commitKindRefusal(a TableAccess, st *serverTxn, d *db.DB) string {
 	return ""
 }
 
-// listedTables filters a listing of table names to what this connection may read, and adds
-// the virtual tables. A virtual name shadows a catalog table of the same name, so that one is
-// listed once.
-func (sc *serverConn) listedTables(names []string, addVirtual bool) []string {
+// listedTables filters a listing of table names to what this connection may read. Virtual
+// tables are not listed: a listing is what a replica or exporter copies table by table, and a
+// virtual table can be neither watched nor snapshotted, so a client names one to read it. A
+// catalog table a virtual name shadows is not listed either, since that name reads the virtual
+// one.
+func (sc *serverConn) listedTables(names []string) []string {
 	if sc.opts.TableAccess == nil && sc.opts.Virtual == nil {
 		return names
 	}
@@ -678,7 +680,7 @@ func (sc *serverConn) listedTables(names []string, addVirtual bool) []string {
 	if sc.opts.Virtual != nil {
 		vnames = sc.opts.Virtual.Names()
 	}
-	out := make([]string, 0, len(names)+len(vnames))
+	out := make([]string, 0, len(names))
 	for _, n := range names {
 		if _, v := virtualName(vnames, n); v {
 			continue
@@ -687,11 +689,6 @@ func (sc *serverConn) listedTables(names []string, addVirtual bool) []string {
 			continue
 		}
 		out = append(out, n)
-	}
-	if addVirtual && len(vnames) > 0 {
-		out = append(out, vnames...)
-		slices.Sort(out)
-		out = slices.Compact(out)
 	}
 	return out
 }
