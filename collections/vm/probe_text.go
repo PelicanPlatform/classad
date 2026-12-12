@@ -21,10 +21,13 @@ type TextProbe struct {
 	Attrs []string
 	// All marks textMatchAll: every non-private string-literal attribute of the ad.
 	All bool
-	// Exact are tokens every match contains; Prefixes are prefixes some token of every match
-	// begins with. Together they are non-empty.
-	Exact    []string
-	Prefixes []string
+	// Exact are tokens every match contains; Prefixes, Suffixes and Substrings are what some token
+	// of every match begins with, ends with, or contains (see classad.TextRequirements). Together
+	// they are non-empty.
+	Exact      []string
+	Prefixes   []string
+	Suffixes   []string
+	Substrings []string
 }
 
 // TextOp is the probe operator of a full-text probe.
@@ -70,10 +73,11 @@ func (pc probeCtx) textProbe(fc *ast.FunctionCall) (Probe, bool) {
 		return Probe{}, false
 	}
 	q := classad.ParseTextQuery(lit.Value)
-	tp.Exact, tp.Prefixes = q.Required()
-	if len(tp.Exact) == 0 && len(tp.Prefixes) == 0 {
+	r := q.Requirements()
+	if r.Empty() {
 		return Probe{}, false
 	}
+	tp.Exact, tp.Prefixes, tp.Suffixes, tp.Substrings = r.Exact, r.Prefixes, r.Suffixes, r.Substrings
 	return Probe{Op: TextOp, Vals: []classad.Value{classad.NewStringValue(lit.Value)}, Text: &tp}, true
 }
 
