@@ -1,6 +1,7 @@
 package dbrpc
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -85,6 +86,33 @@ func readAccess(opts *ServeOptions, tables []string) (priv bool, refused string)
 	return opts.IncludePrivate || decrypt, ""
 }
 
+// withViewBases returns tables with the base table of each view among them added, so a read
+// through a view is decided against the table it reads as well as against the view, as a
+// PostgreSQL view declared security_invoker is. A view's base is always a table, so one level is
+// all there is. tables itself is not modified.
+func withViewBases(cat Catalog, tables []string) []string {
+	vo, ok := cat.(viewOwner)
+	if !ok {
+		return tables
+	}
+	out := tables
+	for _, t := range tables {
+		v, ok := vo.View(t)
+		if !ok {
+			continue
+		}
+		base := v.Spec().BaseTable
+		if base == "" || slices.Contains(out, base) {
+			continue
+		}
+		if len(out) == len(tables) {
+			out = slices.Clone(tables)
+		}
+		out = append(out, base)
+	}
+	return out
+}
+
 // decryptOn reports whether opts serves private attributes of table.
 func decryptOn(opts *ServeOptions, table string) bool {
 	return opts.IncludePrivate || (opts.TableAccess != nil && opts.TableAccess(table).Decrypt)
@@ -137,6 +165,17 @@ func (sc *serverConn) tableReadTargets(o op, body *reader) (tables []string, rea
 		_ = r.str()
 		src := r.str()
 		return []string{src}, true, r.err == nil
+	case opCreateView:
+		// A view is a standing read of its base table: creating one needs SELECT there, as
+		// reading through it does (withViewBases). The view's own name is a definition
+		// (tableModifyTarget).
+		_ = r.str()
+		specJSON := r.bytesRef()
+		var spec db.ViewSpec
+		if r.err != nil || json.Unmarshal(specJSON, &spec) != nil || spec.BaseTable == "" {
+			return nil, true, false
+		}
+		return []string{spec.BaseTable}, true, true
 	case opLookupAd, opLookupAttr, opTxnQuery, opTxnQueryKeys:
 		// A transaction is bound to one table, and these read it.
 		st := sc.txnOf(&r)
@@ -414,7 +453,7 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		return g, true
 	}
 
-	priv, refused := readAccess(&sc.opts, stored)
+	priv, refused := readAccess(&sc.opts, withViewBases(sc.s.cat, stored))
 	if refused != "" {
 		write(respTableNotReadable(reqID, refused, o.String()))
 		return g, false

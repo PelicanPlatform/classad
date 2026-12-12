@@ -97,7 +97,7 @@ func (ls *LocalSession) ScanColumns(ctx context.Context, table, constraint strin
 			return ErrLocalUnsupported // computed rows have no columns; the framed path serves them
 		}
 	}
-	priv, refused := readAccess(&ls.opts, []string{table})
+	priv, refused := readAccess(&ls.opts, withViewBases(ls.s.cat, []string{table}))
 	if refused != "" {
 		return &ServerError{Msg: notReadableMsg(refused, "LocalScanColumns")}
 	}

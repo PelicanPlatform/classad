@@ -1155,15 +1155,23 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 	priv := sc.opts.IncludePrivate
 	// Under TableAccess the decision the watch opens with is the one it streams under: it is read
 	// once here, and the watch ends at its next event once the table's Version moves on.
+	// A watch of a view is decided against its base table too (withViewBases).
 	access := sc.opts.TableAccess
-	var opened TableAccess
+	var decided []string
+	var opened []TableAccess
 	if access != nil {
-		opened = access(table)
-		if !opened.Select {
-			write(respTableNotReadable(reqID, table, opWatch.String()))
-			return
+		decided = withViewBases(sc.s.cat, []string{table})
+		decrypt := true
+		for _, t := range decided {
+			a := access(t)
+			if !a.Select {
+				write(respTableNotReadable(reqID, t, opWatch.String()))
+				return
+			}
+			decrypt = decrypt && a.Decrypt
+			opened = append(opened, a)
 		}
-		priv = priv || opened.Decrypt
+		priv = priv || decrypt
 	}
 	switch ref := sc.s.resolveTable(table); ref.kind {
 	case kindTable, kindView:
@@ -1191,9 +1199,9 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 		if !seesSystem && db.IsSystemKey(ev.Key) {
 			continue
 		}
-		if access != nil {
-			if now := access(table); now.Version != opened.Version || !now.Select {
-				write(respErr(reqID, accessChangedMsg(table)))
+		for i, t := range decided {
+			if now := access(t); now.Version != opened[i].Version || !now.Select {
+				write(respErr(reqID, accessChangedMsg(t)))
 				return
 			}
 		}
