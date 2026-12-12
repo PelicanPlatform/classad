@@ -2,6 +2,9 @@ package dbrpc
 
 import (
 	"context"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,5 +78,43 @@ func TestTableAccessDeleteWhereNeedsSelect(t *testing.T) {
 	}
 	if n := len(d.Keys()); n != 0 {
 		t.Fatalf("DeleteWhere true left %d rows", n)
+	}
+}
+
+// TestTableAccessOnRead: OnRead hears every request that reads catalog tables, with the tables
+// (a view's base included), before the read is decided -- and not a listing.
+func TestTableAccessOnRead(t *testing.T) {
+	f := newAccessFixture(t)
+	if err := f.cat.CreateView("pv", accessViewSpec("pub")); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var heard []string
+	onRead := func(op string, tables []string) {
+		mu.Lock()
+		heard = append(heard, op+":"+strings.Join(tables, ","))
+		mu.Unlock()
+		if slices.Contains(tables, "dec2") {
+			f.rules.set("dec2", TableAccess{}) // decided after the hook: this request is refused
+		}
+	}
+	c := f.serve(t, ServeOptions{TableAccess: f.rules.get, OnRead: onRead})
+	ctx := context.Background()
+	if _, err := c.Tables(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.QueryTable(ctx, "pub", "true", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.QueryTable(ctx, "pv", "true", 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.QueryTable(ctx, "dec2", "true", 0)
+	wantNotReadable(t, "Query after OnRead narrowed it", err, "dec2")
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"Query:pub", "Query:pv,pub", "Query:dec2"}
+	if !slices.Equal(heard, want) {
+		t.Fatalf("OnRead heard %q, want %q", heard, want)
 	}
 }

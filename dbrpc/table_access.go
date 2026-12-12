@@ -467,11 +467,15 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		g.s = vc.server(sc.s)
 	}
 
+	stored = withViewBases(sc.s.cat, stored)
+	if sc.opts.OnRead != nil && len(stored) > 0 {
+		sc.opts.OnRead(o.String(), stored)
+	}
 	if sc.opts.TableAccess == nil {
 		return g, true
 	}
 
-	priv, refused := readAccess(&sc.opts, withViewBases(sc.s.cat, stored))
+	priv, refused := readAccess(&sc.opts, stored)
 	if refused != "" {
 		write(respTableNotReadable(reqID, refused, o.String()))
 		return g, false

@@ -337,6 +337,14 @@ type ServeOptions struct {
 	// cheap (a lock-free snapshot read).
 	TableAccess func(table string) TableAccess
 
+	// OnRead, if set, is called with the opcode's name and the catalog tables a request reads
+	// (a view's base table included), before the request's read is decided, so the hook may
+	// change what TableAccess answers for that very request. Listing tables is not a read, and a
+	// request that reads only virtual tables does not call it. It is consulted only when
+	// TableAccess or Virtual is set. Called concurrently from request goroutines; it must be
+	// safe for that and must not block.
+	OnRead func(op string, tables []string)
+
 	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
 	// names, matched case-insensitively, shadow catalog tables of the same name for reads. They
 	// are not listed by ListTables, and neither is a catalog table one shadows: a client that
