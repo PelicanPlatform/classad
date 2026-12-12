@@ -1035,6 +1035,12 @@ func (c *Client) WatchTable(ctx context.Context, table string, cursor []byte) (<
 					return
 				}
 				_, status, body, ok := respHeader(frame)
+				if ok && status == stErr {
+					// The server ended the watch (its table's access changed, say): the
+					// stream carries nothing more, and the closed channel says so.
+					stop()
+					return
+				}
 				if !ok || status != stStream {
 					continue
 				}

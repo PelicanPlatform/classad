@@ -1177,3 +1177,59 @@ func TestTableAccessRowWritesBypassTableWritable(t *testing.T) {
 	}
 	wantTableReadOnly(t, "insert with no TableAccess", tx.NewClassAd(ctx, "h", `K = "h"`), "pub")
 }
+
+// TestWatchTableClosesOnServerError: when the server ends a watch with an error frame (here,
+// access to its table changed), WatchTable's channel closes rather than staying open forever.
+func TestWatchTableClosesOnServerError(t *testing.T) {
+	f := newAccessFixture(t)
+	c := f.serve(t, ServeOptions{TableAccess: f.rules.get})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	head, err := c.WatchHead(ctx, "pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, stop, err := c.WatchTable(ctx, "pub", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	d, _ := f.cat.Table("pub")
+	write := func(key string) {
+		tx := d.Begin()
+		tx.NewClassAd(key, mustAd(t, `K = "`+key+`"`))
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("w1")
+	seen := 0
+	for seen == 0 {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("closed before the first event")
+			}
+			if ev.Key == "w1" {
+				seen++
+			}
+		case <-ctx.Done():
+			t.Fatal("no first event")
+		}
+	}
+	f.rules.set("pub", fullTableAccess)
+	write("w2")
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			if ev.Key == "w2" {
+				t.Fatal("w2 delivered after the table's access changed")
+			}
+		case <-ctx.Done():
+			t.Fatal("the channel did not close after the server ended the watch")
+		}
+	}
+}
