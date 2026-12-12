@@ -225,13 +225,14 @@ func namesNoTable(o op) bool {
 	return false
 }
 
-// txnOf is the live transaction named by the txnID field at r, or nil.
+// txnOf is the live transaction named by the txnID field at r, or nil when there is none on this
+// connection.
 func (sc *serverConn) txnOf(r *reader) *serverTxn {
 	id := r.u64()
 	if r.err != nil {
 		return nil
 	}
-	st, ok := sc.s.loadTxn(id)
+	st, ok := sc.loadTxn(id)
 	if !ok {
 		return nil
 	}

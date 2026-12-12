@@ -2,6 +2,8 @@ package dbrpc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"iter"
@@ -23,9 +25,10 @@ import (
 // requests are dispatched as they arrive and responses carry the request id, so a
 // slow call never head-of-line-blocks others.
 type Server struct {
-	cat    Catalog
+	cat Catalog
+	// txns holds every open transaction by id. An id is random (newTxnID), and a transaction is
+	// used only on the connection that began it (serverConn.loadTxn, serverConn.takeTxn).
 	txns   sync.Map // txnID(uint64) -> *serverTxn
-	nextID atomic.Uint64
 	stopBG []func()
 	// bgWG tracks the background maintenance goroutines StartMaintenance launched, so Close
 	// can WAIT for an in-flight Maintain/Compact pass to finish -- not merely signal it to
@@ -1092,9 +1095,9 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 	case opQueryKeys:
 		s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opTxnQuery:
-		s.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
+		sc.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
 	case opTxnQueryKeys:
-		s.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
+		sc.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opWatchStop:
 		sc.stopWatch(body.u64())
 		write(resp(reqID, stOK))
@@ -1492,9 +1495,6 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !ok {
 			return respErr(reqID, "no such table: "+table)
 		}
-		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and
-		// the transaction must be found by the ops that follow, which run on the real one.
-		id := sc.s.nextID.Add(1)
 		// The transaction carries the session's entitlement, so every read through it -- opLookupAd,
 		// opTxnQuery -- reads with no key for an unprivileged session. Its SetAttribute and
 		// DeleteAttribute change only the attribute named and never open a sealed value (see
@@ -1516,7 +1516,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 			st.touched = make(map[string]uint8)
 		}
 		st.lastTouch.Store(nowNano())
-		sc.s.txns.Store(id, st)
+		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and
+		// the transaction must be found by the ops that follow, which run on the real one.
+		id := sc.s.storeTxn(st)
 		sc.addTxn(id)
 		return putU64(resp(reqID, stOK), id)
 
@@ -1733,7 +1735,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 
 	case opCommit:
 		id := r.u64()
-		st, ok := s.take(id)
+		st, ok := sc.takeTxn(id)
 		if !ok {
 			return respErr(reqID, "no such transaction")
 		}
@@ -1779,7 +1781,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		st, ok := s.take(id)
+		st, ok := sc.takeTxn(id)
 		if !ok {
 			return respErr(reqID, "no such transaction")
 		}
@@ -1837,7 +1839,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 
 	case opAbort:
 		id := r.u64()
-		if st, ok := s.take(id); ok {
+		if st, ok := sc.takeTxn(id); ok {
 			sc.removeTxn(id)
 			st.tx.Abort()
 			st.finish()
@@ -1845,7 +1847,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opNewAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key, adText := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1876,7 +1878,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opNewAdBatch:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			n := r.i32()
 			if r.err != nil || n < 0 {
 				return respBad(reqID)
@@ -1924,7 +1926,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDestroyAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key := r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1939,7 +1941,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opSetAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key, name, expr := r.str(), r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1956,7 +1958,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDeleteAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1971,7 +1973,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
@@ -1984,7 +1986,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte {
 			ad, ok := st.tx.LookupClassAd(r.str())
 			if !ok {
 				return resp(reqID, stMissing)
@@ -2295,10 +2297,10 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return s.archiveAppendWire(reqID, r)
 
 	case opNewAdWire:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
 
 	case opNewAdBatchWire:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
+		return sc.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
 		names := sc.listedTables(s.cat.ArchiveTables(), false)
@@ -2326,14 +2328,14 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 	return respBad(reqID)
 }
 
-// withTxn resolves the leading txnID field, locks the transaction (serializing
-// pipelined ops on it), and runs fn.
-func (s *Server) withTxn(reqID uint64, r *reader, fn func(*serverTxn) []byte) []byte {
+// withTxn resolves the leading txnID field to a transaction this connection began, locks it
+// (serializing pipelined ops on it), and runs fn.
+func (sc *serverConn) withTxn(reqID uint64, r *reader, fn func(*serverTxn) []byte) []byte {
 	id := r.u64()
 	if r.err != nil {
 		return respBad(reqID)
 	}
-	st, ok := s.loadTxn(id)
+	st, ok := sc.loadTxn(id)
 	if !ok {
 		return respErr(reqID, "no such transaction")
 	}
@@ -2460,6 +2462,49 @@ func (s *Server) loadTxn(id uint64) (*serverTxn, bool) {
 	}
 	st, ok := v.(*serverTxn)
 	return st, ok
+}
+
+// storeTxn registers st under a fresh id and returns it. Ids are random, so one names nothing
+// about how many transactions came before it; a collision with a live id draws again.
+func (s *Server) storeTxn(st *serverTxn) uint64 {
+	for {
+		id := newTxnID()
+		if _, taken := s.txns.LoadOrStore(id, st); !taken {
+			return id
+		}
+	}
+}
+
+// newTxnID is a random non-zero transaction id.
+func newTxnID() uint64 {
+	var b [8]byte
+	for {
+		_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error
+		if id := binary.LittleEndian.Uint64(b[:]); id != 0 {
+			return id
+		}
+	}
+}
+
+// loadTxn returns the live transaction with this id when this connection began it. Another
+// connection's transaction is reported as absent, as an unknown id is: an id is only ever
+// meaningful on the connection it was handed to.
+func (sc *serverConn) loadTxn(id uint64) (*serverTxn, bool) {
+	st, ok := sc.s.loadTxn(id)
+	if !ok || st.conn != sc {
+		return nil, false
+	}
+	return st, true
+}
+
+// takeTxn removes and returns the transaction with this id, for Commit and Abort, when this
+// connection began it; another connection's is left alone and reported as absent.
+func (sc *serverConn) takeTxn(id uint64) (*serverTxn, bool) {
+	st, ok := sc.loadTxn(id)
+	if !ok || !sc.s.txns.CompareAndDelete(id, st) {
+		return nil, false
+	}
+	return st, true
 }
 
 // take removes and returns a transaction (for commit/abort).
