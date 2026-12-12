@@ -182,8 +182,7 @@ func ParseTextQuery(q string) TextQuery {
 			}
 			raw = q[start:i]
 		}
-		prefix := strings.HasSuffix(strings.TrimRight(raw, " \t\r\n"), "*")
-		suffix := strings.HasPrefix(strings.TrimLeft(raw, " \t\r\n"), "*")
+		suffix, prefix := starsOutsideTokens(raw)
 		toks := TextTokens(raw)
 		if len(toks) == 0 {
 			continue
@@ -194,6 +193,24 @@ func ParseTextQuery(q string) TextQuery {
 }
 
 func isQuerySpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// starsOutsideTokens reports whether raw has a * before its first token (leading) and after its
+// last (trailing), whatever separators lie between: .*edu and *.edu both lead with a *.
+func starsOutsideTokens(raw string) (leading, trailing bool) {
+	first, last := -1, -1
+	for i, r := range raw {
+		if (r < utf8.RuneSelf && isASCIIWordByte(byte(r))) || (r >= utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))) {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return false, false
+	}
+	return strings.Contains(raw[:first], "*"), strings.Contains(raw[last:], "*")
+}
 
 // HasPositive reports whether the query has a term that must match. A query without one matches
 // nothing.
