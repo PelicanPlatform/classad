@@ -305,3 +305,25 @@ func TestSetRoleFrameOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestRowSecurityHiddenTargetRow: a server-side copy whose row would replace a target row the
+// session cannot see is refused with the one generic message, naming no policy and no update.
+func TestRowSecurityHiddenTargetRow(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	tg, _ := f.cat.Table("tgt")
+	tx := tg.Begin()
+	tx.NewClassAd(`"j03"`, mustAd(t, rlsRow{key: "j03", owner: "bob", grp: "y"}.text())) // hidden to alice
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	keys := tg.Keys()
+	_, err := f.subject.InsertRows(ctx, "tgt", "jobs_vis", `K == "j03"`, nil, nil)
+	if err == nil {
+		t.Fatal("a copy over a hidden target row was accepted")
+	}
+	want := rowHiddenMsg("tgt", keys[0])
+	if !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), "policy") || strings.Contains(err.Error(), "update") {
+		t.Fatalf("copy over a hidden target row: %q, want the generic %q", err, want)
+	}
+}

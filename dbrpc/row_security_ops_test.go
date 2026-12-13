@@ -232,8 +232,15 @@ func TestRowSecurityBehaviour(t *testing.T) {
 			return str(full.TopKStats(ctx, "mk", "true", []string{"Tag"}, "N", true, 20, nil))
 		}},
 		{"TopKRows", false, func(ctx context.Context) (string, error) {
-			return str(full.TopKRowsPerGroupTable(ctx, "mk", "true", TopKRowsSpec{GroupCols: []GroupCol{{Attr: "Owner"}},
-				OrderBy: db.OrderOne("N", false), K: 20, Attrs: []string{"Tag", "N"}}))
+			groups, err := full.TopKRowsPerGroupTable(ctx, "mk", "true", TopKRowsSpec{GroupCols: []GroupCol{{Attr: "Owner"}},
+				OrderBy: db.OrderOne("N", false), K: 20, Attrs: []string{"Tag", "N"}})
+			var b strings.Builder
+			for _, g := range groups {
+				for _, r := range g.Rows {
+					b.Write(r) // wire rows: the marker's bytes appear as written
+				}
+			}
+			return b.String(), err
 		}},
 		{"MatchSorted", false, func(ctx context.Context) (string, error) {
 			return str(full.MatchSortedTable(ctx, "mk", "Requirements = true\nRank = TARGET.N", 20))
