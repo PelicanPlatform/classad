@@ -300,7 +300,7 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 	// below: a client stops reading at an error, so a trailer written after one would never
 	// be seen -- and a join that stopped at a limit is the one whose access path a reader
 	// most wants to know.
-	writeJoinStats(reqID, wantStats, stats, write)
+	writeJoinStats(reqID, wantStats && !joinPoliced(ctx, jr.Spec), stats, write) // counts rows the policies hide
 	// A limit met part way through has already had rows sent, so it cannot be reported as a
 	// refusal. It goes out as an error AFTER them, which the streaming client surfaces on a
 	// partial result -- the alternative is a truncated join that reads as a complete one.
@@ -434,7 +434,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		rows++
 	}
 	flush()
-	writeJoinStats(reqID, wantStats, stats, write)
+	writeJoinStats(reqID, wantStats && !joinPoliced(ctx, jr.Spec), stats, write) // counts rows the policies hide
 	// A limit met part way through has already had rows sent, so it cannot be a refusal. It
 	// goes out as an error AFTER them, which the streaming client surfaces on a partial
 	// result -- the alternative is a truncated join that reads as a complete one.
@@ -621,6 +621,9 @@ func (s *Server) explainJoin(ctx context.Context, reqID uint64, r *reader, inclu
 	ex, err := cat.ExplainJoin(jr.Spec, jr.Limits)
 	if err != nil {
 		return respErr(reqID, err.Error())
+	}
+	if joinPoliced(ctx, jr.Spec) {
+		redactJoinExplain(&ex)
 	}
 	data, err := json.Marshal(ex)
 	if err != nil {

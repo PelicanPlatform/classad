@@ -2417,7 +2417,11 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		if job == nil {
 			return respErr(reqID, "no request ad matches "+selector)
 		}
-		data, err := json.Marshal(resDB.ExplainMatch(job, targetWhere))
+		mex := resDB.ExplainMatch(job, targetWhere)
+		if rowsFor(ctx, resTable) != nil || rowsFor(ctx, reqTable) != nil {
+			redactMatchExplain(&mex)
+		}
+		data, err := json.Marshal(mex)
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}

@@ -240,7 +240,7 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 	}
 	ph.Record(collections.PhaseEncode, m)
 	if wantStats {
-		write(putScanStats(respHead(reqID, stStreamStats), stats))
+		write(putScanStats(respHead(reqID, stStreamStats), policedScanStats(ctx, name, stats)))
 	}
 	write(respHead(reqID, stStreamEnd))
 }

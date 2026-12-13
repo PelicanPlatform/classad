@@ -1034,3 +1034,79 @@ func redactExplainCounts(ex *db.QueryExplain) {
 		clearProbes(ex.Groups[i].Probes)
 	}
 }
+
+// --- counts a session under policies is not shown ---
+
+// policedScanStats is a scan breakdown as a session reading table may see it: under the table's
+// row-level security, only the rows it was answered with. The rest -- records visited, segments,
+// index candidates -- counts rows the policies hide.
+func policedScanStats(ctx context.Context, table string, s collections.ScanStats) collections.ScanStats {
+	if rowsFor(ctx, table) == nil {
+		return s
+	}
+	return collections.ScanStats{RowsMatched: s.RowsMatched}
+}
+
+// joinPoliced reports whether any arm of spec is held to row-level security.
+func joinPoliced(ctx context.Context, spec db.JoinSpec) bool {
+	if spec.Left.Table != "" && rowsFor(ctx, spec.Left.Table) != nil {
+		return true
+	}
+	if spec.Right.Table != "" && rowsFor(ctx, spec.Right.Table) != nil {
+		return true
+	}
+	for i := range spec.Steps {
+		if t := spec.Steps[i].Side.Table; t != "" && rowsFor(ctx, t) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// withheldWhy replaces a planner's explanation that may quote table sizes.
+const withheldWhy = "withheld under row-level security"
+
+// redactJoinExplain removes from a join plan what it says about the sizes of its tables: each
+// side's read plan counts (redactExplainCounts), the step and hash estimates, the costs they
+// order by, and the explanations that quote them. The plan's shape stays.
+func redactJoinExplain(ex *db.JoinExplain) {
+	ex.OrderCost, ex.OrderAsWrittenCost, ex.EstHashRows, ex.OuterDrivenBatchKeys = 0, 0, 0, 0
+	if ex.OrderWhy != "" {
+		ex.OrderWhy = withheldWhy
+	}
+	if ex.HashWhy != "" {
+		ex.HashWhy = withheldWhy
+	}
+	ex.Sides = slices.Clone(ex.Sides)
+	for i := range ex.Sides {
+		if ex.Sides[i].Read != nil {
+			r := *ex.Sides[i].Read
+			redactExplainCounts(&r)
+			ex.Sides[i].Read = &r
+		}
+		if ex.Sides[i].ReadWhy != "" {
+			ex.Sides[i].ReadWhy = withheldWhy
+		}
+	}
+	ex.Steps = slices.Clone(ex.Steps)
+	for i := range ex.Steps {
+		ex.Steps[i].EstRecords = 0
+		if ex.Steps[i].ProbeWhy != "" {
+			ex.Steps[i].ProbeWhy = withheldWhy
+		}
+	}
+}
+
+// redactMatchExplain removes from a match plan the resource count and the fractions and
+// estimates measured over every resource.
+func redactMatchExplain(ex *db.MatchExplain) {
+	ex.TotalResources = 0
+	ex.Probes = slices.Clone(ex.Probes)
+	for i := range ex.Probes {
+		ex.Probes[i].HasSelectivity, ex.Probes[i].Selectivity, ex.Probes[i].EstCandidates = false, 0, 0
+	}
+	ex.EvalOrder = slices.Clone(ex.EvalOrder)
+	for i := range ex.EvalOrder {
+		ex.EvalOrder[i].HasSelectivity, ex.EvalOrder[i].TrueFrac = false, 0
+	}
+}

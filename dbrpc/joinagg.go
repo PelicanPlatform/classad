@@ -291,7 +291,7 @@ func (s *Server) streamJoinAggregate(ctx context.Context, reqID uint64, r *reade
 	// written, so a limit met part way through has already been reported above. That is
 	// what lets a caller treat a non-nil error as "no answer" rather than "some answer".
 	writeJoinAggRows(reqID, rows, write)
-	writeJoinStats(reqID, wantStats, stats, write)
+	writeJoinStats(reqID, wantStats && !joinPoliced(ctx, spec.Join), stats, write) // counts rows the policies hide
 	write(respHead(reqID, stStreamEnd))
 }
 

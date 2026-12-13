@@ -116,8 +116,15 @@ func policyAttrs(e ast.Expr, out []string) []string {
 	}
 	switch x := e.(type) {
 	case *ast.AttributeReference:
-		if x.Scope == ast.NoScope || x.Scope == ast.MyScope {
+		switch {
+		case x.Scope == ast.NoScope && scopeName(x.Name):
+			// MY, TARGET or PARENT as a value: the whole row or another ad, not one attribute
+			// the guard can name, so the guard admits nothing (unguardable).
+			out = add(unguardable)
+		case x.Scope == ast.NoScope || x.Scope == ast.MyScope:
 			out = add(x.Name)
+		default:
+			out = add(unguardable) // a reference outside the row
 		}
 	case *ast.ParenExpr:
 		out = policyAttrs(x.Inner, out)
@@ -130,7 +137,13 @@ func policyAttrs(e ast.Expr, out []string) []string {
 	case *ast.ElvisExpr:
 		out = policyAttrs(x.Right, policyAttrs(x.Left, out))
 	case *ast.SelectExpr:
-		out = policyAttrs(x.Record, out)
+		// (MY).A is the row's attribute A; a select on anything else reads into the value of
+		// the attributes beneath it, which the guard checks.
+		if r, ok := unparen(x.Record).(*ast.AttributeReference); ok && r.Scope == ast.NoScope && strings.EqualFold(r.Name, "MY") {
+			out = add(x.Attr)
+		} else {
+			out = policyAttrs(x.Record, out)
+		}
 	case *ast.SubscriptExpr:
 		out = policyAttrs(x.Index, policyAttrs(x.Container, out))
 	case *ast.ListLiteral:
@@ -163,6 +176,9 @@ var literalPattern = `^(` + literalScalar + `|\{\s*((` + literalScalar + `)(\s*,
 // may depend on the clock, on other attributes, or on what the session may decrypt -- is
 // admitted by no policy.
 func literalGuard(attrs []string) ast.Expr {
+	if slices.Contains(attrs, unguardable) {
+		return falseExpr()
+	}
 	var g ast.Expr
 	for _, a := range attrs {
 		ref := func() ast.Expr {
@@ -281,4 +297,19 @@ func printExpr(n ast.Expr) string {
 		return ""
 	}
 	return n.String()
+}
+
+// unguardable stands, in policyAttrs' answer, for a construct that reads no single row
+// attribute the literal guard could check (MY as a value, a reference outside the row). It is no
+// attribute name a row can have.
+const unguardable = "\x00"
+
+// scopeName reports whether name is one of the scope names, which as a bare reference evaluate to
+// a whole ad rather than an attribute of the row.
+func scopeName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "MY", "TARGET", "PARENT":
+		return true
+	}
+	return false
 }

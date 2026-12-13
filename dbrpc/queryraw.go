@@ -402,7 +402,7 @@ func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *
 		}
 	}
 	if wantStats {
-		write(putScanStats(respHead(reqID, stStreamStats), *stats))
+		write(putScanStats(respHead(reqID, stStreamStats), policedScanStats(ctx, table, *stats)))
 	}
 	write(respHead(reqID, stStreamEnd))
 }

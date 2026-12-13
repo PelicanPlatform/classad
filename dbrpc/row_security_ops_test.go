@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
 
@@ -469,6 +470,50 @@ func TestRowSecurityBehaviour(t *testing.T) {
 			_, err := full.InsertRows(ctx, "mkpk", "mk", escape, nil, nil)
 			return f.dump(t, "mkpk"), err
 		}},
+		// Counts: none may exceed the 5 rows the policy admits.
+		battery{name: "QueryRawProjRefsStats counts", run: func(ctx context.Context) (string, error) {
+			var st collections.ScanStats
+			err := full.QueryRawProjectRefsStreamStats(ctx, "mk", "true", []string{"Tag"}, 0, func(string) bool { return true }, &st)
+			return countsOver(st.RecordsVisited, st.RecordsReassembled, st.RowsMatched), err
+		}},
+		battery{name: "TopKStats counts", run: func(ctx context.Context) (string, error) {
+			var st collections.ScanStats
+			_, err := full.TopKStats(ctx, "mk", "true", []string{"Tag"}, "N", true, 20, &st)
+			return countsOver(st.RecordsVisited, st.RecordsReassembled), err
+		}},
+		battery{name: "ArchiveAggregateStats counts", run: func(ctx context.Context) (string, error) {
+			var st collections.ScanStats
+			_, err := full.ArchiveAggregateStats(ctx, "mkarch", "true", []GroupCol{{Attr: "Tag"}}, []AggSpec{{Func: AggCount, Arg: "*"}}, &st)
+			return countsOver(st.RecordsVisited, st.RecordsReassembled), err
+		}},
+		battery{name: "JoinStats counts", run: func(ctx context.Context) (string, error) {
+			var rep JoinStatsReport
+			err := full.JoinStats(ctx, JoinRequest{Spec: join}, func(string) bool { return true }, &rep)
+			return countsOver(rep.Stats.ScanRows, rep.Stats.HashRows), err
+		}},
+		battery{name: "JoinExplain counts", run: func(ctx context.Context) (string, error) {
+			ex, err := full.ExplainJoin(ctx, JoinRequest{Spec: join})
+			if err != nil {
+				return "", err
+			}
+			n := []int{ex.EstHashRows, ex.OrderCost}
+			for _, sd := range ex.Sides {
+				if sd.Read != nil {
+					n = append(n, sd.Read.TotalAds, int(sd.Read.EstVisited), int(sd.Read.EstCandidates))
+				}
+			}
+			for _, st := range ex.Steps {
+				n = append(n, st.EstRecords)
+			}
+			return countsOver(n...), nil
+		}},
+		battery{name: "MatchExplain counts", run: func(ctx context.Context) (string, error) {
+			ex, err := full.MatchExplain(ctx, "mkusers", "true", "mk", "")
+			if err != nil {
+				return "", err
+			}
+			return countsOver(ex.TotalResources), nil
+		}},
 		battery{name: "Join inf literal", run: func(ctx context.Context) (string, error) {
 			return str(full.JoinRows(ctx, JoinRequest{Spec: withLeft(join, `1e999 > 0`)}))
 		}},
@@ -656,4 +701,14 @@ func rowSecuredDispatched(t *testing.T) {
 	for _, m := range missing {
 		t.Errorf("%s is in rowSecured but TestRowSecurityBehaviour never issued it; add a call showing it applies the policy", m)
 	}
+}
+
+// countsOver is the marker when any count exceeds the rows mkPolicy admits (5), else "".
+func countsOver(counts ...int) string {
+	for _, n := range counts {
+		if n > 5 {
+			return fmt.Sprintf("%s: a count of %d exceeds the visible rows", hiddenMark, n)
+		}
+	}
+	return ""
 }

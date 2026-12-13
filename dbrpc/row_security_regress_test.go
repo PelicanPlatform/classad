@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -485,5 +486,120 @@ func TestPrintExprNonFinite(t *testing.T) {
 	}
 	if got := printExpr(&ast.RealLiteral{Value: 2}); got != "2.0" {
 		t.Errorf("printExpr(2.0) = %q", got)
+	}
+}
+
+// TestRowSecurityScopeSelectGuarded: (MY).A reads the row's attribute A, and the literal guard
+// checks it; MY as a value is no attribute the guard can check, so such a policy admits nothing.
+func TestRowSecurityScopeSelectGuarded(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	d, _ := f.cat.Table("jobs")
+	w := d.Begin()
+	w.NewClassAd("w-expr", mustAd(t, "K = \"w-expr\"\nOwner = ifThenElse(time() > 0, \"alice\", \"bob\")\nHidden = false"))
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read := func(using string) []string {
+		c := f.serve(t, ServeOptions{TableAccess: func(string) TableAccess {
+			return TableAccess{Select: true, Rows: &RowSecurity{Policies: []RowPolicy{{Name: "p", Commands: RowAll, Using: using}}}}
+		}})
+		rows, err := c.QueryTable(ctx, "jobs", "true", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keysOf(t, rows)
+	}
+	for _, using := range []string{`(MY).Owner == "alice"`, `(my).owner == "alice"`} {
+		got := read(using)
+		if slices.Contains(got, "w-expr") {
+			t.Errorf("policy %s admitted a row whose Owner is an expression", using)
+		}
+		if !slices.Contains(got, "j03") {
+			t.Errorf("policy %s lost alice's literal row j03: %v", using, got)
+		}
+	}
+	for _, using := range []string{`size(MY) > 0`, `string(MY) != ""`, `(TARGET).Owner =?= undefined`} {
+		if got := read(using); len(got) != 0 {
+			t.Errorf("policy %s admitted %d rows; MY or TARGET as a value admits none", using, len(got))
+		}
+	}
+}
+
+// TestRowSecurityCountsWithheld: a session under policies is shown no count of rows it cannot
+// see: not in a scan-stats trailer, a join's statistics, a join plan or a match plan.
+func TestRowSecurityCountsWithheld(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	visible := 0
+	for _, r := range rlsRows() {
+		if rlsVisible(r) {
+			visible++
+		}
+	}
+	over := func(what string, n int) {
+		t.Helper()
+		if n > visible {
+			t.Errorf("%s reports %d, more than the %d visible rows", what, n, visible)
+		}
+	}
+	var st collections.ScanStats
+	if err := f.subject.QueryRawProjectRefsStreamStats(ctx, "jobs", `Cid == 3`, []string{"K"}, 0,
+		func(string) bool { return true }, &st); err != nil {
+		t.Fatal(err)
+	}
+	over("QueryRawProjectRefsStreamStats RecordsVisited", st.RecordsVisited)
+	over("QueryRawProjectRefsStreamStats RecordsReassembled", st.RecordsReassembled)
+	st = collections.ScanStats{}
+	if _, err := f.subject.TopKStats(ctx, "jobs", "true", []string{"K"}, "Prio", true, 3, &st); err != nil {
+		t.Fatal(err)
+	}
+	over("TopKStats RecordsVisited", st.RecordsVisited)
+	st = collections.ScanStats{}
+	if _, err := f.subject.ArchiveAggregateStats(ctx, "jobsarch", "true", []GroupCol{{Attr: "Grp"}},
+		[]AggSpec{{Func: AggCount, Arg: "*"}}, &st); err != nil {
+		t.Fatal(err)
+	}
+	over("ArchiveAggregateStats RecordsVisited", st.RecordsVisited)
+
+	spec := db.JoinSpec{Kind: db.JoinInner, Left: db.JoinSide{Table: "jobs", Alias: "j", Project: []string{"K", "Owner"}},
+		Right: db.JoinSide{Table: "users", Alias: "u", Project: []string{"Owner"}},
+		Cond:  []string{"j.Owner == u.Owner"}, Equi: []db.JoinEqui{{Left: "Owner", Right: "Owner"}}}
+	var rep JoinStatsReport
+	if err := f.subject.JoinStats(ctx, JoinRequest{Spec: spec}, func(string) bool { return true }, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Reported {
+		over("join statistics ScanRows", rep.Stats.ScanRows)
+		over("join statistics HashRows", rep.Stats.HashRows)
+	}
+	ex, err := f.subject.ExplainJoin(ctx, JoinRequest{Spec: spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	over("join plan EstHashRows", ex.EstHashRows)
+	for _, sd := range ex.Sides {
+		if sd.Read != nil {
+			over("join plan side TotalAds", sd.Read.TotalAds)
+			over("join plan side EstVisited", int(sd.Read.EstVisited))
+		}
+	}
+	for _, s := range ex.Steps {
+		over("join plan step EstRecords", s.EstRecords)
+	}
+	mex, err := f.subject.MatchExplain(ctx, "users", "true", "jobs", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	over("match plan TotalResources", mex.TotalResources)
+	for _, c := range mex.EvalOrder {
+		if c.HasSelectivity || c.TrueFrac != 0 {
+			t.Errorf("match plan conjunct %q carries a fraction measured over every resource", c.Text)
+		}
+	}
+	// A full reader still gets them.
+	full, _ := f.full.MatchExplain(ctx, "users", "true", "jobs", "")
+	if full.TotalResources != 60 {
+		t.Errorf("a full reader's match plan: TotalResources %d", full.TotalResources)
 	}
 }

@@ -176,7 +176,7 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 	ph.Record(collections.PhaseEncode, m)
 	ph.AddStep(m, collections.StepSpan{Step: collections.StepEncode, Rows: int32(n)})
 	if wantStats {
-		write(putScanStats(respHead(reqID, stStreamStats), *stats))
+		write(putScanStats(respHead(reqID, stStreamStats), policedScanStats(ctx, table, *stats)))
 	}
 	write(respHead(reqID, stStreamEnd))
 }
