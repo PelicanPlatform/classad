@@ -79,13 +79,35 @@ func TestTableAccessViewWatchEndsWhenBaseChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.rules.set("pub", TableAccess{Insert: true, Update: true, Delete: true}) // SELECT on the base revoked
 	d, _ := f.cat.Table("pub")
-	tx := d.Begin()
-	tx.NewClassAd("n", mustAd(t, `K = "n"`+"\nOwner = \"zed\""))
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+	write := func(key, owner string) {
+		tx := d.Begin()
+		tx.NewClassAd(key, mustAd(t, `K = "`+key+`"`+"\nOwner = \""+owner+"\""))
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
 	}
+	// The watch is open, under the decision it opened with, once it delivers a row.
+	write("m", "yan")
+	for opened := false; !opened; {
+		select {
+		case frame, ok := <-frames:
+			if !ok {
+				t.Fatal("stream closed before the watch delivered a row")
+			}
+			_, status, body, _ := respHeader(frame)
+			switch status {
+			case stErr:
+				t.Fatalf("watch failed before the change: %s", body.str())
+			case stStream:
+				opened = body.u8() <= byte(db.WatchDelete)
+			}
+		case <-ctx.Done():
+			t.Fatal("the watch delivered no row")
+		}
+	}
+	f.rules.set("pub", TableAccess{Insert: true, Update: true, Delete: true}) // SELECT on the base revoked
+	write("n", "zed")
 	for {
 		select {
 		case frame, ok := <-frames:
