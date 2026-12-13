@@ -2273,6 +2273,9 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		if reset {
 			qs.reset()
 		}
+		if !auth.daemon && sc != nil {
+			sc.scopeQueryStats(&rep)
+		}
 		data, err := json.Marshal(rep)
 		if err != nil {
 			return respErr(reqID, err.Error())

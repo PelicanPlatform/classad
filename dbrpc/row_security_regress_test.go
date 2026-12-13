@@ -603,3 +603,45 @@ func TestRowSecurityCountsWithheld(t *testing.T) {
 		t.Errorf("a full reader's match plan: TotalResources %d", full.TotalResources)
 	}
 }
+
+// TestQueryStatsScoped: below DAEMON, query-shape statistics -- aggregated over every session --
+// cover only tables the connection may read and is held to no row-level security on.
+func TestQueryStatsScoped(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	f.s.EnableQueryStats(QueryStatsOptions{})
+	f.rules.set("jobs_vis", TableAccess{}) // the subject may not read it
+	for _, tb := range []string{"jobs", "users", "jobs_vis"} {
+		if _, err := f.full.QueryTable(ctx, tb, "true", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tables := func(c *Client) map[string]bool {
+		out := map[string]bool{}
+		for range 200 {
+			rep, err := c.QueryStats(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = map[string]bool{}
+			for _, sh := range rep.Shapes {
+				out[sh.Table] = true
+			}
+			if c != f.full || len(out) >= 3 {
+				return out
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return out
+	}
+	if got := tables(f.full); !got["jobs"] || !got["users"] || !got["jobs_vis"] {
+		t.Fatalf("the full reader's shapes: %v", got)
+	}
+	got := tables(f.subject)
+	if got["jobs"] || got["jobs_vis"] || !got["users"] {
+		t.Fatalf("the subject's shapes: %v, want users only", got)
+	}
+	if rep, _ := f.subject.QueryStats(ctx, "jobs"); len(rep.Shapes) != 0 || rep.Recorded != 0 {
+		t.Fatalf("the subject asking for jobs: %+v", rep)
+	}
+}

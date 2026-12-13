@@ -920,3 +920,35 @@ func (st *serverTxn) finish() {
 		st.release()
 	}
 }
+
+// scopeQueryStats narrows a query-statistics report to what this connection may see. The shapes
+// are aggregated across every session, DAEMON's included, so below DAEMON a shape is kept only
+// when the connection may SELECT every table it names and is held to row-level security on none
+// of them (its rows and segment counts are over the whole table), and the report's totals across
+// all tables are not given.
+func (sc *serverConn) scopeQueryStats(rep *QueryStatsReport) {
+	access := sc.opts.TableAccess
+	if access == nil {
+		return
+	}
+	kept := rep.Shapes[:0:0]
+	for _, sh := range rep.Shapes {
+		ok := true
+		for _, t := range strings.Split(sh.Table, ",") {
+			t = strings.TrimSpace(t)
+			if t == "" {
+				continue
+			}
+			a := access(t)
+			if !a.Select || a.Rows != nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			kept = append(kept, sh)
+		}
+	}
+	rep.Shapes = kept
+	rep.Recorded, rep.Evicted, rep.Tracked = 0, 0, len(kept)
+}
