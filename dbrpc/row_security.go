@@ -386,7 +386,7 @@ func withRowScope(ctx context.Context, scope *rowScope) context.Context {
 
 // rowsFor is the row-level security reading table is held to in a request served under ctx.
 func rowsFor(ctx context.Context, table string) *RowSecurity {
-	scope, _ := ctx.Value(rowScopeKey{}).(*rowScope)
+	scope := scopeOf(ctx)
 	if scope == nil {
 		return nil
 	}
@@ -394,7 +394,7 @@ func rowsFor(ctx context.Context, table string) *RowSecurity {
 		return rs
 	}
 	// Not named by the gate: decided now, the same way.
-	return readRows(scope.access, scope.cat, table)
+	return readRows(scope.access, table)
 }
 
 // scopedWhere is constraint held to the read policies of table: unchanged when the request is
@@ -419,37 +419,37 @@ func scoped(ctx context.Context, reqID uint64, table string, constraint *string,
 	return true
 }
 
-// readRows is the row-level security a read of table is held to under access: the table's own,
-// and, for a view, its base table's as well.
-func readRows(access func(string) TableAccess, cat Catalog, table string) *RowSecurity {
+// readRows is the row-level security a read of table is held to under access: the table's own.
+// A view whose base table holds the session to policies is not read at all (viewOverRows).
+func readRows(access func(string) TableAccess, table string) *RowSecurity {
 	if access == nil {
 		return nil
 	}
 	return access(table).Rows
 }
 
-// viewOverRows reports the base table of view when it is one whose base table holds the session
-// to row-level security. Such a view is not read by that session at all: its rows are groups
+// viewOverRows reports whether view is one whose base table holds the session to row-level
+// security. Such a view is not read by that session at all: its rows are groups
 // computed over every base row, so neither a count nor a restrictive policy over a group row
 // would mean what it means on the base. Sessions the base's policies do not hold (its owner,
 // DAEMON) read it as before.
-func viewOverRows(access func(string) TableAccess, cat Catalog, view string) (string, bool) {
+func viewOverRows(access func(string) TableAccess, cat Catalog, view string) bool {
 	if access == nil {
-		return "", false
+		return false
 	}
 	vo, ok := cat.(viewOwner)
 	if !ok {
-		return "", false
+		return false
 	}
 	v, ok := vo.View(view)
 	if !ok {
-		return "", false
+		return false
 	}
 	base := v.Spec().BaseTable
 	if base == "" || base == view || access(base).Rows == nil {
-		return "", false
+		return false
 	}
-	return base, true
+	return true
 }
 
 // rowScopeFor is the scope of a request reading tables under opts; nil when none of them is
@@ -460,7 +460,7 @@ func rowScopeFor(opts *ServeOptions, cat Catalog, tables []string) *rowScope {
 	}
 	var scope *rowScope
 	for _, t := range tables {
-		rs := readRows(opts.TableAccess, cat, t)
+		rs := readRows(opts.TableAccess, t)
 		if rs == nil {
 			continue
 		}
@@ -476,9 +476,6 @@ func rowScopeFor(opts *ServeOptions, cat Catalog, tables []string) *rowScope {
 	}
 	return scope
 }
-
-// subject reports whether a request under ctx is held to row-level security on table.
-func subject(ctx context.Context, table string) bool { return rowsFor(ctx, table) != nil }
 
 // --- refusals ---
 
@@ -645,7 +642,7 @@ func unscopable(o op, scope *rowScope, tables []string) (table, what string) {
 		return "", ""
 	}
 	for _, t := range tables {
-		if _, over := viewOverRows(scope.access, scope.cat, t); over {
+		if viewOverRows(scope.access, scope.cat, t) {
 			return t, o.String() + " of a view whose base table has row-level security"
 		}
 	}
@@ -668,7 +665,7 @@ func unscopable(o op, scope *rowScope, tables []string) (table, what string) {
 // writeRows is the row-level security a write to table is held to in a request served under
 // ctx: the table's own, not a view's (no session writes a view's rows).
 func writeRows(ctx context.Context, table string) *RowSecurity {
-	scope, _ := ctx.Value(rowScopeKey{}).(*rowScope)
+	scope := scopeOf(ctx)
 	if scope == nil || scope.access == nil {
 		return nil
 	}
@@ -762,8 +759,8 @@ func explainJSON(ex db.QueryExplain, table string, rs *RowSecurity) ([]byte, err
 		return data, err
 	}
 	var m map[string]json.RawMessage
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
+	if uerr := json.Unmarshal(data, &m); uerr != nil {
+		return nil, uerr
 	}
 	rows, err := json.Marshal(explainRows(table, rs))
 	if err != nil {
@@ -801,7 +798,7 @@ func (c *Client) ExplainTableRows(ctx context.Context, table, constraint string)
 // decryptOnCtx reports whether a request under ctx reads table with the key: fallback when ctx
 // carries no scope.
 func decryptOnCtx(ctx context.Context, table string, fallback bool) bool {
-	scope, _ := ctx.Value(rowScopeKey{}).(*rowScope)
+	scope := scopeOf(ctx)
 	if scope == nil || scope.access == nil {
 		return fallback
 	}
@@ -1109,4 +1106,15 @@ func redactMatchExplain(ex *db.MatchExplain) {
 	for i := range ex.EvalOrder {
 		ex.EvalOrder[i].HasSelectivity, ex.EvalOrder[i].TrueFrac = false, 0
 	}
+}
+
+// scopeOf is the row scope a request under ctx carries, or nil. Every request on a connection
+// with a TableAccess carries one (the gate sets it); nil means the connection has none, whose
+// rows no policy holds.
+func scopeOf(ctx context.Context) *rowScope {
+	scope, ok := ctx.Value(rowScopeKey{}).(*rowScope)
+	if !ok {
+		return nil
+	}
+	return scope
 }

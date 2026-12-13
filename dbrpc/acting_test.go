@@ -54,8 +54,8 @@ func TestActingUserConfinesReads(t *testing.T) {
 		}
 	}
 	// bob holds no SELECT on jobs.
-	if _, err := f.svc.QueryTable(WithActingUser(ctx, "bob@x"), "jobs", "true", 0); !errors.Is(err, ErrTableNotReadable) {
-		t.Fatalf("acting for bob: %v, want ErrTableNotReadable", err)
+	if _, ierr := f.svc.QueryTable(WithActingUser(ctx, "bob@x"), "jobs", "true", 0); !errors.Is(ierr, ErrTableNotReadable) {
+		t.Fatalf("acting for bob: %v, want ErrTableNotReadable", ierr)
 	}
 	// A user the service may not act for is refused, naming the reason.
 	_, err = f.svc.QueryTable(WithActingUser(ctx, "eve@x"), "jobs", "true", 0)
@@ -104,8 +104,8 @@ func TestSetRole(t *testing.T) {
 		t.Fatalf("after SetRole: %d rows, want %d", len(got), len(want))
 	}
 	// A per-request user overrides the role.
-	if _, err := f.svc.QueryTable(WithActingUser(ctx, "bob@x"), "jobs", "true", 0); !errors.Is(err, ErrTableNotReadable) {
-		t.Fatalf("per-request bob under alice's role: %v", err)
+	if _, ierr := f.svc.QueryTable(WithActingUser(ctx, "bob@x"), "jobs", "true", 0); !errors.Is(ierr, ErrTableNotReadable) {
+		t.Fatalf("per-request bob under alice's role: %v", ierr)
 	}
 	// A transaction begun as alice is not there for the service, nor for bob.
 	tx, err := f.svc.BeginTable(ctx, "jobs")

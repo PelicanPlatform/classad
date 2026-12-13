@@ -143,7 +143,7 @@ func unwrapActing(body *reader) (user string, inner op, ok bool) {
 
 // actingView is the connection the request runs on: a view acting for the user ext names, or
 // the connection's role, or sc itself (nil). refused is the frame refusing the request.
-func (sc *serverConn) actingView(reqID uint64, o op, ext frameExt) (view *serverConn, refused []byte) {
+func (sc *serverConn) actingView(reqID uint64, ext frameExt) (view *serverConn, refused []byte) {
 	user := ext.acting // the read loop put the role in force when the frame arrived here
 	if user == "" {
 		return nil, nil

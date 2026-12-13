@@ -561,14 +561,14 @@ func TestRowSecurityWrites(t *testing.T) {
 	// Transaction reads: a row not admitted reads as not found.
 	tx, err := f.subject.BeginTable(ctx, "jobs")
 	wantOK("begin", err)
-	if _, ok, err := tx.LookupClassAd(ctx, "j01"); err != nil || ok {
-		t.Fatalf("LookupClassAd of a row not admitted: ok=%v err=%v", ok, err)
+	if _, ok, ierr := tx.LookupClassAd(ctx, "j01"); ierr != nil || ok {
+		t.Fatalf("LookupClassAd of a row not admitted: ok=%v err=%v", ok, ierr)
 	}
-	if _, ok, err := tx.LookupAttr(ctx, "j01", "Owner"); err != nil || ok {
-		t.Fatalf("LookupAttr of a row not admitted: ok=%v err=%v", ok, err)
+	if _, ok, ierr := tx.LookupAttr(ctx, "j01", "Owner"); ierr != nil || ok {
+		t.Fatalf("LookupAttr of a row not admitted: ok=%v err=%v", ok, ierr)
 	}
-	if _, ok, err := tx.LookupClassAd(ctx, "j09"); err != nil || !ok {
-		t.Fatalf("LookupClassAd of an admitted row: ok=%v err=%v", ok, err)
+	if _, ok, ierr := tx.LookupClassAd(ctx, "j09"); ierr != nil || !ok {
+		t.Fatalf("LookupClassAd of an admitted row: ok=%v err=%v", ok, ierr)
 	}
 	got, err := tx.Query(ctx, "true", 0)
 	wantOK("txn query", err)

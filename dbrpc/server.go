@@ -1019,7 +1019,7 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		return
 	}
 	// A request acting for a user runs on a view of the connection with that user's options.
-	if v, refused := sc.actingView(reqID, o, ext); refused != nil {
+	if v, refused := sc.actingView(reqID, ext); refused != nil {
 		write(refused)
 		return
 	} else if v != nil {
@@ -1283,7 +1283,7 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 	seesSystem := sc.opts.authz().seesSystemKeys()
 	// Row-level security is bound when the watch opens, as every other decision here is: a change
 	// to the policies moves the table's Version, which ends the watch below.
-	rows := readRows(access, sc.s.cat, table)
+	rows := readRows(access, table)
 	for ev := range seq {
 		if !seesSystem && db.IsSystemKey(ev.Key) {
 			continue

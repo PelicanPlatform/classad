@@ -147,8 +147,8 @@ func TestRowSecurityNonLiteralPolicyAttr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.NewClassAd(ctx, "w-evil", text); err != nil {
-		t.Fatal(err)
+	if ierr := tx.NewClassAd(ctx, "w-evil", text); ierr != nil {
+		t.Fatal(ierr)
 	}
 	err = tx.Commit(ctx)
 	if !errors.Is(err, ErrRowPolicy) || !strings.Contains(err.Error(), "literal") {
@@ -283,7 +283,7 @@ func TestSetRoleFrameOrder(t *testing.T) {
 		got := map[uint64]int32{} // the first status other than a row
 		ended := map[uint64]bool{}
 		rows := map[uint64]int{}
-		for !(ended[base+1] && ended[base+2] && ended[base+3] && ended[base+4]) {
+		for !ended[base+1] || !ended[base+2] || !ended[base+3] || !ended[base+4] {
 			frame, err := cconn.ReadMsg()
 			if err != nil {
 				t.Fatal(err)
@@ -437,23 +437,23 @@ func TestRowSecurityTxnSnapshotHidden(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Abort(ctx) }()
-	if _, err := tx.Query(ctx, "true", 0); err != nil { // pin the snapshot
-		t.Fatal(err)
+	if _, ierr := tx.Query(ctx, "true", 0); ierr != nil { // pin the snapshot
+		t.Fatal(ierr)
 	}
 	w := d.Begin()
 	w.DestroyClassAd("j04") // bob's, hidden to alice
 	r := rlsRows()[21]      // j21: alice's, Hidden at the snapshot
 	r.hidden, r.prio = false, 99
 	w.NewClassAd(r.key, mustAd(t, r.text()))
-	if err := w.Commit(); err != nil {
-		t.Fatal(err)
+	if ierr := w.Commit(); ierr != nil {
+		t.Fatal(ierr)
 	}
 	if ad, ok, _ := tx.LookupClassAd(ctx, "j21"); ok {
 		t.Fatalf("the transaction reads j21, hidden in its snapshot: %s", ad)
 	}
 	for _, key := range []string{"j04", "j21"} {
-		if err := tx.SetAttribute(ctx, key, "Owner", `"alice"`); !errors.Is(err, ErrRowPolicy) {
-			t.Errorf("SetAttribute on %s, hidden in the snapshot: %v, want a refusal", key, err)
+		if ierr := tx.SetAttribute(ctx, key, "Owner", `"alice"`); !errors.Is(ierr, ErrRowPolicy) {
+			t.Errorf("SetAttribute on %s, hidden in the snapshot: %v, want a refusal", key, ierr)
 		}
 		_ = tx.SetAttribute(ctx, key, "Hidden", "false")
 		if ad, ok, _ := tx.LookupClassAd(ctx, key); ok {

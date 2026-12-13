@@ -932,7 +932,8 @@ func (sc *serverConn) scopeQueryStats(rep *QueryStatsReport) {
 		return
 	}
 	kept := rep.Shapes[:0:0]
-	for _, sh := range rep.Shapes {
+	for i := range rep.Shapes {
+		sh := &rep.Shapes[i]
 		ok := true
 		for _, t := range strings.Split(sh.Table, ",") {
 			t = strings.TrimSpace(t)
@@ -946,7 +947,7 @@ func (sc *serverConn) scopeQueryStats(rep *QueryStatsReport) {
 			}
 		}
 		if ok {
-			kept = append(kept, sh)
+			kept = append(kept, *sh)
 		}
 	}
 	rep.Shapes = kept

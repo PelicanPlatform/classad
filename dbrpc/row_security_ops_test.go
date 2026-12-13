@@ -53,14 +53,14 @@ func newMKFixture(t *testing.T) *mkFixture {
 		tx.NewClassAd(fmt.Sprintf("s-%d", i), mustAd(t, mkRow(fmt.Sprintf("s-%d", i), "seen", i)))
 		tx.NewClassAd(fmt.Sprintf("h-%d", i), mustAd(t, mkRow(fmt.Sprintf("h-%d", i), hiddenMark, i)))
 	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+	if ierr := tx.Commit(); ierr != nil {
+		t.Fatal(ierr)
 	}
 	users, _ := cat.CreateTable("mkusers")
 	tx = users.Begin()
 	tx.NewClassAd("u", mustAd(t, "Owner = \"u\"\nDept = \"D\"\nN = 1"))
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+	if ierr := tx.Commit(); ierr != nil {
+		t.Fatal(ierr)
 	}
 	a, err := cat.CreateArchiveTable("mkarch", db.ArchiveConfig{})
 	if err != nil {
@@ -523,9 +523,9 @@ func TestRowSecurityBehaviour(t *testing.T) {
 	}
 	for _, b := range ops {
 		t.Run(b.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			bctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
-			out, err := b.run(ctx)
+			out, err := b.run(bctx)
 			switch {
 			case badConstraint[b.name] && err == nil:
 				t.Fatalf("%s: answered %.200s, want a refusal", b.name, out)
@@ -633,8 +633,8 @@ func orderedBehaviour(t *testing.T, hook func(op)) {
 	tx := d.Begin()
 	tx.NewClassAd("s", mustAd(t, mkRow("s", "seen", 1)))
 	tx.NewClassAd("h", mustAd(t, mkRow("h", hiddenMark, 2)))
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
+	if ierr := tx.Commit(); ierr != nil {
+		t.Fatal(ierr)
 	}
 	cconn, sconn := netPipe()
 	go func() {
