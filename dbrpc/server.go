@@ -338,12 +338,13 @@ type ServeOptions struct {
 	TableAccess func(table string) TableAccess
 
 	// OnRead, if set, is called with the opcode's name and the catalog tables a request reads
-	// (a view's base table included), before the request's read is decided, so the hook may
-	// change what TableAccess answers for that very request. Listing tables is not a read, and a
-	// request that reads only virtual tables does not call it. It is consulted only when
-	// TableAccess or Virtual is set. Called concurrently from request goroutines; it must be
-	// safe for that and must not block.
-	OnRead func(op string, tables []string)
+	// (a view's base table included), before the request's read is decided. It returns the name
+	// of a table this request may not read -- the request is then refused as TableAccess refuses
+	// one, with ErrTableNotReadable -- or "". It may also change what TableAccess answers for
+	// that very request. Listing tables is not a read, and a request that reads only virtual
+	// tables does not call it. It is consulted only when TableAccess or Virtual is set. Called
+	// concurrently from request goroutines; it must be safe for that and must not block.
+	OnRead func(op string, tables []string) (refused string)
 
 	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
 	// names, matched case-insensitively, shadow catalog tables of the same name for reads. They
@@ -1626,7 +1627,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opListViews:
-		names := sc.listedTables(s.cat.Views())
+		names := sc.listedViews(s.cat.Views())
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)

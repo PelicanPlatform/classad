@@ -469,7 +469,10 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 
 	stored = withViewBases(sc.s.cat, stored)
 	if sc.opts.OnRead != nil && len(stored) > 0 {
-		sc.opts.OnRead(o.String(), stored)
+		if refused := sc.opts.OnRead(o.String(), stored); refused != "" {
+			write(respTableNotReadable(reqID, refused, o.String()))
+			return g, false
+		}
 	}
 	if sc.opts.TableAccess == nil {
 		return g, true
@@ -695,6 +698,19 @@ func (sc *serverConn) listedTables(names []string) []string {
 		out = append(out, n)
 	}
 	return out
+}
+
+// listedViews is listedTables for views, which are listed only when their base table may be
+// read too, as reading through one needs.
+func (sc *serverConn) listedViews(names []string) []string {
+	names = sc.listedTables(names)
+	if sc.opts.TableAccess == nil {
+		return names
+	}
+	return slices.DeleteFunc(names, func(v string) bool {
+		_, refused := readAccess(&sc.opts, withViewBases(sc.s.cat, []string{v}))
+		return refused != ""
+	})
 }
 
 // --- virtual tables ---

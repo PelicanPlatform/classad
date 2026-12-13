@@ -163,13 +163,17 @@ func TestTableAccessOnRead(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var heard []string
-	onRead := func(op string, tables []string) {
+	onRead := func(op string, tables []string) string {
 		mu.Lock()
 		heard = append(heard, op+":"+strings.Join(tables, ","))
 		mu.Unlock()
 		if slices.Contains(tables, "dec2") {
 			f.rules.set("dec2", TableAccess{}) // decided after the hook: this request is refused
 		}
+		if slices.Contains(tables, "dec") {
+			return "dec" // refused by the hook itself
+		}
+		return ""
 	}
 	c := f.serve(t, ServeOptions{TableAccess: f.rules.get, OnRead: onRead})
 	ctx := context.Background()
@@ -184,10 +188,30 @@ func TestTableAccessOnRead(t *testing.T) {
 	}
 	_, err := c.QueryTable(ctx, "dec2", "true", 0)
 	wantNotReadable(t, "Query after OnRead narrowed it", err, "dec2")
+	_, err = c.QueryTable(ctx, "dec", "true", 0)
+	wantNotReadable(t, "Query OnRead refused", err, "dec")
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"Query:pub", "Query:pv,pub", "Query:dec2"}
+	want := []string{"Query:pub", "Query:pv,pub", "Query:dec2", "Query:dec"}
 	if !slices.Equal(heard, want) {
 		t.Fatalf("OnRead heard %q, want %q", heard, want)
+	}
+}
+
+// TestTableAccessListViewsFollowsBase: a view is listed only when its base may be read too.
+func TestTableAccessListViewsFollowsBase(t *testing.T) {
+	f := newAccessFixture(t)
+	for name, base := range map[string]string{"pv": "pub", "hv": "hidden"} {
+		if err := f.cat.CreateView(name, accessViewSpec(base)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := f.serve(t, ServeOptions{TableAccess: f.rules.get})
+	views, err := c.ListViews(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(views, "pv") || slices.Contains(views, "hv") {
+		t.Fatalf("ListViews = %v, want pv and not hv", views)
 	}
 }
