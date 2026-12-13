@@ -570,8 +570,13 @@ func TestRowSecurityCountsWithheld(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rep.Reported {
-		over("join statistics ScanRows", rep.Stats.ScanRows)
-		over("join statistics HashRows", rep.Stats.HashRows)
+		// Withheld rather than redacted: the trailer's counts are the join's own, over what each
+		// side read.
+		t.Errorf("join statistics were sent to a session under policies: %+v", rep.Stats)
+	}
+	var frep JoinStatsReport
+	if err := f.full.JoinStats(ctx, JoinRequest{Spec: spec}, func(string) bool { return true }, &frep); err != nil || !frep.Reported {
+		t.Errorf("a full reader's join statistics: reported=%v %v", frep.Reported, err)
 	}
 	ex, err := f.subject.ExplainJoin(ctx, JoinRequest{Spec: spec})
 	if err != nil {
@@ -586,6 +591,20 @@ func TestRowSecurityCountsWithheld(t *testing.T) {
 	}
 	for _, s := range ex.Steps {
 		over("join plan step EstRecords", s.EstRecords)
+	}
+	// The policed table as a later step: its estimate is a read of the whole table.
+	chain := db.JoinSpec{Left: db.JoinSide{Table: "users", Alias: "u", Project: []string{"Owner"}},
+		Steps: []db.JoinStep{{Kind: db.JoinInner, Side: db.JoinSide{Table: "jobs", Alias: "j", Project: []string{"K", "Owner"}},
+			Cond: []string{"j.Owner == u.Owner"}, Equi: []db.JoinEqui{{Left: "Owner", Right: "Owner"}}}}}
+	cex, err := f.subject.ExplainJoin(ctx, JoinRequest{Spec: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range cex.Steps {
+		over("chain plan step EstRecords", s.EstRecords)
+	}
+	if fex, _ := f.full.ExplainJoin(ctx, JoinRequest{Spec: chain}); len(fex.Steps) == 0 || fex.Steps[0].EstRecords <= visible {
+		t.Logf("a full reader's chain step estimate: %+v", fex.Steps)
 	}
 	mex, err := f.subject.MatchExplain(ctx, "users", "true", "jobs", "")
 	if err != nil {
