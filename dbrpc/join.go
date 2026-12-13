@@ -365,7 +365,10 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
-	scopeJoin(ctx, &jr.Spec)
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		write(respErr(reqID, err.Error()))
+		return
+	}
 	jc, ok := s.cat.(joinWireCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {
 		write(respBad(reqID)) // this catalog serves no such join; the client takes the text one
@@ -609,7 +612,9 @@ func (s *Server) explainJoin(ctx context.Context, reqID uint64, r *reader, inclu
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, catch) {
 		return refused
 	}
-	scopeJoin(ctx, &jr.Spec)
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		return respErr(reqID, err.Error())
+	}
 	ex, err := cat.ExplainJoin(jr.Spec, jr.Limits)
 	if err != nil {
 		return respErr(reqID, err.Error())

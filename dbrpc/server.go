@@ -175,6 +175,9 @@ type serverTxn struct {
 	// frees them when the transaction ends. Nothing may be written through it.
 	virtual bool
 	release func()
+	// hidden, when set, reports whether a write to key (a destroy when destroy is set) touches a
+	// committed row the session's row-level security does not let it touch (refuseHiddenWrite).
+	hidden func(key string, destroy bool) bool
 
 	// acting is the user the transaction was begun acting for ("" for none); only requests
 	// acting for the same user use it.
@@ -846,6 +849,21 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 			}
 			o, ext.acting = inner, user
 		}
+		// SET ROLE is applied here, in frame order, and every other request takes the role in
+		// force when its frame was read: a request sent after a SET ROLE runs as the new role,
+		// and one sent before it as the old, however the goroutines are scheduled.
+		if o == opSetRole {
+			if ext.malformed {
+				sc.write(respBad(reqID))
+			} else {
+				sc.write(sc.setRole(reqID, body))
+			}
+			s.endRequest()
+			continue
+		}
+		if ext.acting == "" {
+			ext.acting = sc.currentRole()
+		}
 		// Restore-upload frames are handled inline (synchronously) so their chunks are
 		// spooled in receive order; every other op dispatches concurrently.
 		if isRestoreOp(o) {
@@ -1168,7 +1186,7 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		sc.stopWatch(body.u64())
 		write(resp(reqID, stOK))
 	case opSetRole:
-		write(sc.setRole(reqID, body))
+		write(sc.setRole(reqID, body)) // only reached by a caller that bypasses the read loop
 	default:
 		write(s.handle(ctx, sc, reqID, o, body, priv, sc.opts.authz()))
 	}
@@ -1344,7 +1362,9 @@ func (s *Server) streamQueryKeys(ctx context.Context, reqID uint64, r *reader, i
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
-	constraint = scopedWhere(ctx, table, constraint)
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 	d, ok := s.tableOr(reqID, opQueryKeys, table, write)
 	if !ok {
 		return
@@ -1386,7 +1406,9 @@ func (s *Server) streamQuery(ctx context.Context, reqID uint64, r *reader, inclu
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
-	constraint = scopedWhere(ctx, table, constraint)
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 	d, ok := s.tableOr(reqID, opQuery, table, write)
 	if !ok {
 		return
@@ -1470,7 +1492,9 @@ func (s *Server) streamQueryAsOf(ctx context.Context, reqID uint64, r *reader, i
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
-	constraint = scopedWhere(ctx, table, constraint)
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 	d, ok := s.tableOr(reqID, opQueryAsOf, table, write)
 	if !ok {
 		return
@@ -1627,6 +1651,7 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		}
 		if sc.opts.TableAccess != nil && !st.virtual {
 			st.touched = make(map[string]uint8)
+			st.hidden = hiddenWriteCheck(sc.opts.TableAccess, sc.s.cat, st.table, priv)
 		}
 		st.lastTouch.Store(nowNano())
 		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and
@@ -1974,6 +1999,9 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
 				return respErr(reqID, msg)
 			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
+			}
 			// Wire-native ingest: the ad arrived as text and is stored as wire bytes, so
 			// building an ast.ClassAd in between is pure overhead. NewClassAdOld declines
 			// where it cannot be faithful (an encrypted store, an ad shape that defers to
@@ -2018,6 +2046,11 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 					rejMsg = append(rejMsg, msg)
 					continue
 				}
+				if st.hiddenWrite(key, false) {
+					rejIdx = append(rejIdx, i)
+					rejMsg = append(rejMsg, rowHiddenMsg(st.table, key))
+					continue
+				}
 				// As opNewAd: wire-native first, parse only where that declines -- which is
 				// also where a malformed ad is rejected, by index, without losing the batch.
 				if !st.tx.NewClassAdOld(key, adText) {
@@ -2053,6 +2086,9 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			if msg := systemKeyRefusal("DestroyClassAd", key); msg != "" {
 				return respErr(reqID, msg)
 			}
+			if st.hiddenWrite(key, true) {
+				return rowHiddenRefusal(reqID, st.table, key)
+			}
 			st.wrote = true
 			st.tx.DestroyClassAd(key)
 			st.record(s, WriteOp{Kind: WriteDestroyClassAd, Key: key})
@@ -2067,6 +2103,9 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			}
 			if msg := systemKeyRefusal("SetAttribute", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			st.wrote = true
 			if err := st.tx.SetAttribute(key, name, expr); err != nil {
@@ -2084,6 +2123,9 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			}
 			if msg := systemKeyRefusal("DeleteAttribute", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			st.wrote = true
 			st.tx.DeleteAttribute(key, name)
@@ -2264,7 +2306,11 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		if rs := writeRows(ctx, table); rs != nil {
 			// Rows the DELETE policies do not admit are skipped, as PostgreSQL skips rows its
 			// DELETE cannot see.
-			constraint = conjoinWhere(rs.where(phaseDelete), constraint)
+			c, err := conjoinWhere(rs.where(phaseDelete), constraint)
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			constraint = c
 		}
 		removed, err := deleteWhere(constraint)
 		if err != nil {
@@ -2292,7 +2338,11 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		// as in opDiag.
 		rs := rowsFor(ctx, table)
 		if rs != nil {
-			constraint = conjoinWhere(rs.where(phaseSelect), constraint) // the plan the read would run
+			c, err := conjoinWhere(rs.where(phaseSelect), constraint) // the plan the read would run
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			constraint = c
 		}
 		var ex db.QueryExplain
 		var err error
@@ -2345,9 +2395,17 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			query = reqDB.QueryRedacted // which request matches, and the values baked into its plan
 		}
 		if rs := rowsFor(ctx, resTable); rs != nil {
-			targetWhere = conjoinWhere(rs.where(phaseSelect), targetWhere)
+			tw, err := conjoinWhere(rs.where(phaseSelect), targetWhere)
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			targetWhere = tw
 		}
-		seq, err := query(scopedWhere(ctx, reqTable, orTrue(selector)))
+		sel, err := scopedWhere(ctx, reqTable, orTrue(selector))
+		if err != nil {
+			return respErr(reqID, err.Error())
+		}
+		seq, err := query(sel)
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}
@@ -2433,8 +2491,8 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 			if err != nil {
 				return respErr(reqID, refusalMsg(err))
 			}
-			if !rs.admits(phaseInsert, ad) {
-				return rowRefusal(reqID, name, phaseInsert, "", rs, ad)
+			if refused := rowWriteRefusal(reqID, name, phaseInsert, "", rs, ad); refused != nil {
+				return refused
 			}
 		}
 		if err := a.AppendOld(adText); err != nil {

@@ -101,12 +101,19 @@ func (ls *LocalSession) ScanColumns(ctx context.Context, table, constraint strin
 	if refused != "" {
 		return &ServerError{Msg: notReadableMsg(refused, "LocalScanColumns")}
 	}
+	if _, over := viewOverRows(ls.opts.TableAccess, ls.s.cat, table); over {
+		return &ServerError{Msg: notReadableMsg(table, "LocalScanColumns of a view whose base table has row-level security")}
+	}
 	redact = redact || !priv
 	if gerr := privateConstraintError(constraint, priv); gerr != nil {
 		return gerr
 	}
 	if rs := readRows(ls.opts.TableAccess, ls.s.cat, table); rs != nil {
-		constraint = conjoinWhere(rs.where(phaseSelect), constraint) // row-level security, as over the wire
+		c, err := conjoinWhere(rs.where(phaseSelect), constraint) // row-level security, as over the wire
+		if err != nil {
+			return &ServerError{Msg: err.Error()}
+		}
+		constraint = c
 	}
 
 	start := time.Now()

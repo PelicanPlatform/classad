@@ -35,7 +35,9 @@ func (sc *serverConn) streamArchiveQuery(ctx context.Context, reqID uint64, r *r
 	if refusePrivateConstraint(reqID, constraint, priv, write) {
 		return
 	}
-	constraint = scopedWhere(ctx, name, constraint)
+	if !scoped(ctx, reqID, name, &constraint, write) {
+		return
+	}
 	a, ok := sc.s.cat.ArchiveTable(name)
 	if !ok {
 		write(respErr(reqID, "no such archive: "+name))
@@ -187,7 +189,9 @@ func (sc *serverConn) archiveAggregate(ctx context.Context, reqID uint64, r *rea
 			}
 		}
 	}
-	constraint = scopedWhere(ctx, name, constraint)
+	if !scoped(ctx, reqID, name, &constraint, write) {
+		return
+	}
 	a, ok := sc.s.cat.ArchiveTable(name)
 	if !ok {
 		write(respErr(reqID, "no such archive: "+name))

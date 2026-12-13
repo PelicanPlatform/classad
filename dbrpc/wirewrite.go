@@ -200,8 +200,10 @@ func (s *Server) archiveAppendWire(ctx context.Context, reqID uint64, r *reader)
 		return respErr(reqID, "no such archive: "+name)
 	}
 	ad, err := decodeWireWrite("ArchiveAppend", name, b)
-	if rs := writeRows(ctx, name); err == nil && rs != nil && !rs.admits(phaseInsert, ad) {
-		return rowRefusal(reqID, name, phaseInsert, "", rs, ad)
+	if rs := writeRows(ctx, name); err == nil && rs != nil {
+		if refused := rowWriteRefusal(reqID, name, phaseInsert, "", rs, ad); refused != nil {
+			return refused
+		}
 	}
 	if err == nil {
 		err = a.Append(ad)
@@ -235,6 +237,9 @@ func (s *Server) newAdWire(reqID uint64, r *reader, st *serverTxn) []byte {
 	if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
 		return respErr(reqID, msg)
 	}
+	if st.hiddenWrite(key, false) {
+		return rowHiddenRefusal(reqID, st.table, key)
+	}
 	ad, err := decodeWireWrite("NewClassAd", key, b)
 	if err != nil {
 		return respErr(reqID, refusalMsg(err))
@@ -263,6 +268,10 @@ func (s *Server) newAdBatchWire(reqID uint64, r *reader, st *serverTxn) []byte {
 		}
 		if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
 			rejIdx, rejMsg = append(rejIdx, i), append(rejMsg, msg)
+			continue
+		}
+		if st.hiddenWrite(key, false) {
+			rejIdx, rejMsg = append(rejIdx, i), append(rejMsg, rowHiddenMsg(st.table, key))
 			continue
 		}
 		ad, err := decodeWireWrite("NewClassAd", key, b)

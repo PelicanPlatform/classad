@@ -269,7 +269,10 @@ func (s *Server) streamJoinAggregate(ctx context.Context, reqID uint64, r *reade
 	if refusePrivateAliasExprs(reqID, aliases, joinAggExprs(spec), includePrivate, write) {
 		return
 	}
-	scopeJoin(ctx, &spec.Join)
+	if err := scopeJoin(ctx, &spec.Join); err != nil {
+		write(respErr(reqID, err.Error()))
+		return
+	}
 
 	jc, ok := s.cat.(joinAggCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {

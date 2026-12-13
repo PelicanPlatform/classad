@@ -11,6 +11,7 @@ import (
 
 	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
 
@@ -102,10 +103,11 @@ type RowSecurity struct {
 	// and the user's.
 	And *RowSecurity
 
-	once     sync.Once
-	exprs    [nRowPhases]string
-	compiled [nRowPhases]*classad.Expr
-	bad      [nRowPhases]error
+	once      sync.Once
+	readAttrs []string
+	exprs     [nRowPhases]string
+	compiled  [nRowPhases]*classad.Expr
+	bad       [nRowPhases]error
 }
 
 // rowPhase is what one check evaluates: which command's policies, on which side.
@@ -163,20 +165,24 @@ func (p *RowPolicy) exprFor(cmd RowCommand, check bool) string {
 
 // combine is this set's own expression for cmd: the permissive policies OR'd, the restrictive
 // AND'd onto them. A command with no permissive policy, or with an applicable policy that cannot
-// be applied, admits nothing.
-func (rs *RowSecurity) combine(cmd RowCommand, check bool) string {
-	var perm, restr []string
+// be applied or does not parse, admits nothing.
+func (rs *RowSecurity) combine(cmd RowCommand, check bool) ast.Expr {
+	var perm, restr []ast.Expr
 	for i := range rs.Policies {
 		p := &rs.Policies[i]
 		if p.Commands&cmd == 0 {
 			continue
 		}
 		if p.Invalid != "" {
-			return rowFalse
+			return falseExpr()
 		}
-		e := strings.TrimSpace(p.exprFor(cmd, check))
-		if e == "" {
+		text := strings.TrimSpace(p.exprFor(cmd, check))
+		if text == "" {
 			continue
+		}
+		e, err := parseOne(text)
+		if err != nil {
+			return falseExpr()
 		}
 		if p.Restrictive {
 			restr = append(restr, e)
@@ -185,71 +191,80 @@ func (rs *RowSecurity) combine(cmd RowCommand, check bool) string {
 		}
 	}
 	if len(perm) == 0 {
-		return rowFalse
+		return falseExpr()
 	}
-	var b strings.Builder
+	var out ast.Expr
 	if len(perm) == 1 {
 		// One permissive policy is conjoined as written, so an equality it makes reaches the
 		// planner as one: an index probe.
-		b.WriteString("(" + perm[0] + ")")
+		out = perm[0]
 	} else {
 		// ClassAd's || is not a boolean OR over error: `error || true` is error. Each arm is
 		// tested for exactly true, so a policy that errs on a row cannot hide one another admits.
-		b.WriteString("(")
-		for i, e := range perm {
-			if i > 0 {
-				b.WriteString(" || ")
+		for _, e := range perm {
+			arm := isTrueExpr(e)
+			if out == nil {
+				out = arm
+			} else {
+				out = &ast.BinaryOp{Op: "||", Left: out, Right: arm}
 			}
-			b.WriteString("((" + e + ") =?= true)")
 		}
-		b.WriteString(")")
+		out = &ast.ParenExpr{Inner: out}
 	}
 	for _, e := range restr {
 		// && is true exactly when both sides are, so restrictive policies conjoin as written.
-		b.WriteString(" && (" + e + ")")
+		out = andExpr(out, e)
 	}
-	return b.String()
+	return out
 }
 
 // own is this set's own expression for phase, without And.
-func (rs *RowSecurity) own(phase rowPhase) string {
+func (rs *RowSecurity) own(phase rowPhase) ast.Expr {
 	switch phase {
 	case phaseSelect:
 		return rs.combine(RowSelect, false)
 	case phaseInsert:
 		return rs.combine(RowInsert, true)
 	case phaseUpdateUsing:
-		return conj(rs.combine(RowUpdate, false), rs.combine(RowSelect, false))
+		return andExpr(rs.combine(RowUpdate, false), rs.combine(RowSelect, false))
 	case phaseUpdateCheck:
 		return rs.combine(RowUpdate, true)
 	case phaseDelete:
-		return conj(rs.combine(RowDelete, false), rs.combine(RowSelect, false))
+		return andExpr(rs.combine(RowDelete, false), rs.combine(RowSelect, false))
 	}
-	return rowFalse
+	return falseExpr()
 }
 
-// conj is a && b, short-circuiting the literal false.
-func conj(a, b string) string {
-	switch {
-	case a == rowFalse || b == rowFalse:
-		return rowFalse
-	case a == "":
-		return b
-	case b == "":
-		return a
+// attrs is every row attribute a policy of the set (every layer, every command) reads.
+func (rs *RowSecurity) attrs() []string {
+	var out []string
+	for l := rs; l != nil; l = l.And {
+		for i := range l.Policies {
+			for _, text := range []string{l.Policies[i].Using, l.Policies[i].Check} {
+				if e, err := parseOne(text); err == nil {
+					out = policyAttrs(e, out)
+				}
+			}
+		}
 	}
-	return a + " && " + b
+	return out
 }
 
 func (rs *RowSecurity) build() {
 	rs.once.Do(func() {
+		rs.readAttrs = rs.attrs()
+		guard := literalGuard(rs.readAttrs)
 		for ph := range nRowPhases {
 			e := rs.own(ph)
 			for l := rs.And; l != nil; l = l.And {
-				e = conj(e, l.own(ph))
+				e = andExpr(e, l.own(ph))
 			}
-			rs.exprs[ph] = e
-			rs.compiled[ph], rs.bad[ph] = classad.ParseExpr(e)
+			e = andExpr(e, guard)
+			rs.exprs[ph] = printExpr(e)
+			if isFalse(e) {
+				rs.exprs[ph] = rowFalse
+			}
+			rs.compiled[ph], rs.bad[ph] = classad.ParseExpr(rs.exprs[ph])
 		}
 	})
 }
@@ -346,24 +361,6 @@ func evalTrue(expr string, ad *classad.ClassAd) bool {
 	return v.IsBool() && err == nil && ok
 }
 
-// stackRows is a held to both a and b; nil when neither applies.
-func stackRows(a, b *RowSecurity) *RowSecurity {
-	switch {
-	case a == nil:
-		return b
-	case b == nil:
-		return a
-	}
-	top := &RowSecurity{Policies: a.Policies, Note: a.Note}
-	cur := top
-	for l := a.And; l != nil; l = l.And {
-		cur.And = &RowSecurity{Policies: l.Policies, Note: l.Note}
-		cur = cur.And
-	}
-	cur.And = b
-	return top
-}
-
 // --- the request's scope ---
 
 // rowScope is the row-level security of one request: for each table it reads, the set its rows
@@ -401,25 +398,25 @@ func rowsFor(ctx context.Context, table string) *RowSecurity {
 }
 
 // scopedWhere is constraint held to the read policies of table: unchanged when the request is
-// not subject to any.
-func scopedWhere(ctx context.Context, table, constraint string) string {
+// not subject to any. The error refuses a constraint that is not one complete expression.
+func scopedWhere(ctx context.Context, table, constraint string) (string, error) {
 	rs := rowsFor(ctx, table)
 	if rs == nil {
-		return constraint
+		return constraint, nil
 	}
 	return conjoinWhere(rs.where(phaseSelect), constraint)
 }
 
-// conjoinWhere is (policy) && (constraint), with an empty or match-all constraint dropped.
-func conjoinWhere(policy, constraint string) string {
-	c := strings.TrimSpace(constraint)
-	if c == "" || unconstrained(c) {
-		return policy
+// scoped is scopedWhere for a streaming handler: it replaces *constraint, or writes the refusal
+// and returns false.
+func scoped(ctx context.Context, reqID uint64, table string, constraint *string, write func([]byte)) bool {
+	c, err := scopedWhere(ctx, table, *constraint)
+	if err != nil {
+		write(respErr(reqID, err.Error()))
+		return false
 	}
-	if policy == rowFalse {
-		return rowFalse
-	}
-	return "(" + policy + ") && (" + c + ")"
+	*constraint = c
+	return true
 }
 
 // readRows is the row-level security a read of table is held to under access: the table's own,
@@ -428,15 +425,31 @@ func readRows(access func(string) TableAccess, cat Catalog, table string) *RowSe
 	if access == nil {
 		return nil
 	}
-	rs := access(table).Rows
-	if vo, ok := cat.(viewOwner); ok {
-		if v, ok := vo.View(table); ok {
-			if base := v.Spec().BaseTable; base != "" && base != table {
-				rs = stackRows(rs, access(base).Rows)
-			}
-		}
+	return access(table).Rows
+}
+
+// viewOverRows reports the base table of view when it is one whose base table holds the session
+// to row-level security. Such a view is not read by that session at all: its rows are groups
+// computed over every base row, so neither a count nor a restrictive policy over a group row
+// would mean what it means on the base. Sessions the base's policies do not hold (its owner,
+// DAEMON) read it as before.
+func viewOverRows(access func(string) TableAccess, cat Catalog, view string) (string, bool) {
+	if access == nil {
+		return "", false
 	}
-	return rs
+	vo, ok := cat.(viewOwner)
+	if !ok {
+		return "", false
+	}
+	v, ok := vo.View(view)
+	if !ok {
+		return "", false
+	}
+	base := v.Spec().BaseTable
+	if base == "" || base == view || access(base).Rows == nil {
+		return "", false
+	}
+	return base, true
 }
 
 // rowScopeFor is the scope of a request reading tables under opts; nil when none of them is
@@ -520,7 +533,7 @@ type RowPolicyExplain struct {
 func explainRows(table string, rs *RowSecurity) []RowSecurityExplain {
 	var out []RowSecurityExplain
 	for l := rs; l != nil; l = l.And {
-		ex := RowSecurityExplain{Table: table, Command: "SELECT", Note: l.Note, Where: l.own(phaseSelect)}
+		ex := RowSecurityExplain{Table: table, Command: "SELECT", Note: l.Note, Where: printExpr(l.own(phaseSelect))}
 		nPerm := 0
 		for i := range l.Policies {
 			p := &l.Policies[i]
@@ -631,8 +644,16 @@ func unscopable(o op, scope *rowScope, tables []string) (table, what string) {
 	if scope == nil {
 		return "", ""
 	}
+	for _, t := range tables {
+		if _, over := viewOverRows(scope.access, scope.cat, t); over {
+			return t, o.String() + " of a view whose base table has row-level security"
+		}
+	}
 	switch o {
-	case opSnapshot, opDiag:
+	case opSnapshot, opDiag, opAttrTypes, opWatchHead:
+		// A snapshot copies the whole table; diagnostics sample its values; the attribute
+		// profile names attributes of rows the session may not see; the watch head moves with
+		// writes to them.
 	default:
 		return "", ""
 	}
@@ -722,8 +743,8 @@ func (sc *serverConn) refuseCommitRows(reqID uint64, st *serverTxn) []byte {
 			}
 		}
 		for _, c := range checks {
-			if !rs.admits(c.phase, c.ad) {
-				return refuse(rowRefusal(reqID, st.table, c.phase, key, rs, c.ad))
+			if refused := rowWriteRefusal(reqID, st.table, c.phase, key, rs, c.ad); refused != nil {
+				return refuse(refused)
 			}
 		}
 	}
@@ -733,6 +754,9 @@ func (sc *serverConn) refuseCommitRows(reqID uint64, st *serverTxn) []byte {
 // explainJSON is ex as JSON, with the row-level security a read under rs is held to beside it
 // (RowSecurity), which a client that predates it does not read.
 func explainJSON(ex db.QueryExplain, table string, rs *RowSecurity) ([]byte, error) {
+	if rs != nil {
+		redactExplainCounts(&ex)
+	}
 	data, err := json.Marshal(ex)
 	if err != nil || rs == nil {
 		return data, err
@@ -784,44 +808,63 @@ func decryptOnCtx(ctx context.Context, table string, fallback bool) bool {
 	return scope.private || scope.access(table).Decrypt
 }
 
-// checkDerivedRows judges the rows a server-side INSERT ... SELECT will write into target (d)
-// under rs, before any is written: each row's key is derived from the target's PRIMARY KEY as the
-// write derives it; a key the target holds is an update (its row must pass the UPDATE policies'
-// USING, the new row their WITH CHECK), any other an insert (the INSERT policies' WITH CHECK). A
-// row whose key cannot be derived is left for the write to refuse. Returns the refusal, or nil.
-func checkDerivedRows(reqID uint64, target string, d *db.DB, ads []*classad.ClassAd, rs *RowSecurity, priv bool) []byte {
+// writeRowsChecked writes the rows of a server-side INSERT ... SELECT into target (d) under keys
+// derived from its PRIMARY KEY, as the store's own write does, in one transaction that first reads
+// each key's row in that same transaction and judges it: a key the target holds is an update (its
+// row must pass the UPDATE policies' USING, the new row their WITH CHECK), any other an insert
+// (the INSERT policies' WITH CHECK). Nothing is written unless every row passes, and a row another
+// writer changes between the check and the commit makes the commit conflict rather than land.
+// Returns the rows written, or the refusal.
+func writeRowsChecked(reqID uint64, target string, d *db.DB, ads []*classad.ClassAd, rs *RowSecurity, priv bool) (int, []byte) {
 	pk := d.PrimaryKey()
-	probe := d.BeginRedacted()
+	if len(pk) == 0 {
+		return 0, respErr(reqID, "insert: table declares no primary key, so a row's key cannot be derived from "+
+			"its contents; declare one with PRIMARY KEY (...)")
+	}
+	if len(ads) == 0 {
+		return 0, nil
+	}
+	keys, err := db.DeriveKeys(ads, pk)
+	if err != nil {
+		return 0, respErr(reqID, err.Error())
+	}
+	tx := d.BeginRedacted()
 	if priv {
-		probe = d.Begin()
+		tx = d.Begin()
 	}
-	defer probe.Abort()
-	for _, ad := range ads {
-		key, err := db.DeriveKey(ad, pk)
-		if err != nil || len(pk) == 0 {
-			continue
-		}
-		if old, ok := probe.LookupClassAd(key); ok {
-			if !rs.admits(phaseUpdateUsing, old) {
-				return rowRefusal(reqID, target, phaseUpdateUsing, key, rs, old)
+	for i, ad := range ads {
+		if old, ok := tx.LookupClassAd(keys[i]); ok {
+			if refused := rowWriteRefusal(reqID, target, phaseUpdateUsing, keys[i], rs, old); refused != nil {
+				tx.Abort()
+				return 0, refused
 			}
-			if !rs.admits(phaseUpdateCheck, ad) {
-				return rowRefusal(reqID, target, phaseUpdateCheck, key, rs, ad)
+			if refused := rowWriteRefusal(reqID, target, phaseUpdateCheck, keys[i], rs, ad); refused != nil {
+				tx.Abort()
+				return 0, refused
 			}
-			continue
+		} else if refused := rowWriteRefusal(reqID, target, phaseInsert, keys[i], rs, ad); refused != nil {
+			tx.Abort()
+			return 0, refused
 		}
-		if !rs.admits(phaseInsert, ad) {
-			return rowRefusal(reqID, target, phaseInsert, key, rs, ad)
-		}
+		tx.NewClassAd(keys[i], ad)
 	}
-	return nil
+	if err := tx.Commit(); err != nil {
+		return 0, respErr(reqID, refusalMsg(err))
+	}
+	return len(ads), nil
 }
 
 // copyProjection is the row a row copy stores for src (db's projectRow): the named attributes
 // renamed, as stored, absent and undefined ones left out; the whole ad when none are named.
 func copyProjection(src *classad.ClassAd, attrs, names []string) *classad.ClassAd {
 	if len(attrs) == 0 {
-		return src
+		out := classad.New()
+		for _, n := range src.GetAttributes() {
+			if e, ok := src.Lookup(n); ok && e != nil && !strings.EqualFold(strings.TrimSpace(e.String()), "undefined") {
+				out.InsertExpr(n, e)
+			}
+		}
+		return out
 	}
 	out := classad.New()
 	for i, a := range attrs {
@@ -836,19 +879,141 @@ func copyProjection(src *classad.ClassAd, attrs, names []string) *classad.ClassA
 
 // scopeJoin holds every arm of spec to the read policies of its table: each side's constraint
 // is conjoined with them, so a row its table's policies do not admit takes no part in the join.
-func scopeJoin(ctx context.Context, spec *db.JoinSpec) {
-	side := func(s *db.JoinSide) {
+func scopeJoin(ctx context.Context, spec *db.JoinSpec) error {
+	side := func(s *db.JoinSide) error {
 		if s.Table == "" || rowsFor(ctx, s.Table) == nil {
-			return
+			return nil
 		}
-		s.Constraint = scopedWhere(ctx, s.Table, s.Constraint)
+		c, err := scopedWhere(ctx, s.Table, s.Constraint)
+		if err != nil {
+			return err
+		}
+		s.Constraint = c
+		return nil
 	}
-	side(&spec.Left)
-	side(&spec.Right)
+	if err := side(&spec.Left); err != nil {
+		return err
+	}
+	if err := side(&spec.Right); err != nil {
+		return err
+	}
 	if len(spec.Steps) > 0 {
 		spec.Steps = slices.Clone(spec.Steps)
 		for i := range spec.Steps {
-			side(&spec.Steps[i].Side)
+			if err := side(&spec.Steps[i].Side); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+// --- writes to rows the session cannot see ---
+
+// hiddenWriteCheck is serverTxn.hidden for a transaction on table: a write is refused, before it
+// is buffered, when the key's committed row exists and the session's row-level security does
+// not admit it to SELECT and to UPDATE (DELETE for a destroy) -- as PostgreSQL's UPDATE and
+// DELETE never reach a row their policies hide. Otherwise the transaction could write a hidden
+// row and read its own write back. The row is read as the session reads it.
+func hiddenWriteCheck(access func(string) TableAccess, cat Catalog, table string, priv bool) func(string, bool) bool {
+	return func(key string, destroy bool) bool {
+		rs := access(table).Rows
+		if rs == nil {
+			return false
+		}
+		d, ok := cat.Table(table)
+		if !ok {
+			return false
+		}
+		probe := d.BeginRedacted()
+		if priv {
+			probe = d.Begin()
+		}
+		defer probe.Abort()
+		old, existed := probe.LookupClassAd(key)
+		if !existed {
+			return false // an insert: its row is judged at Commit
+		}
+		if destroy {
+			return !rs.admits(phaseDelete, old)
+		}
+		return !rs.admits(phaseUpdateUsing, old)
+	}
+}
+
+// hiddenWrite reports whether a write of key must be refused (serverTxn.hidden).
+func (st *serverTxn) hiddenWrite(key string, destroy bool) bool {
+	return st.hidden != nil && st.hidden(key, destroy)
+}
+
+// rowHiddenMsg is the one refusal of a write to a row the session may not touch, whatever
+// stopped it: it names neither a policy nor whether the row would have been updated, so a
+// refusal says no more about a row the session cannot see than that the key is taken.
+func rowHiddenMsg(table, key string) string {
+	return readOnlyTablePrefix + strconv.Quote(table) + ": " + rowPolicyMarker + "write of key " +
+		strconv.Quote(key) + " not permitted"
+}
+
+func rowHiddenRefusal(reqID uint64, table, key string) []byte {
+	return respErr(reqID, rowHiddenMsg(table, key))
+}
+
+// rowWriteRefusal judges one image of a write against phase, returning the refusal or nil.
+//
+//   - A row the write touches (USING: an update's or a delete's pre-image) that the policies do
+//     not admit gets the one generic refusal (rowHiddenMsg): the session may not see that row,
+//     so nothing about it -- which policy, whether it would have been an update -- is said.
+//   - A row the write leaves (WITH CHECK) must hold every attribute a policy reads as a literal
+//     value: an expression there could evaluate one way when checked and another later, or for
+//     another reader. Then it must pass the policies, and the refusal names the one that stopped
+//     it -- the row is the session's own.
+func rowWriteRefusal(reqID uint64, table string, phase rowPhase, key string, rs *RowSecurity, ad *classad.ClassAd) []byte {
+	switch phase {
+	case phaseUpdateUsing, phaseDelete:
+		if !rs.admits(phase, ad) {
+			return rowHiddenRefusal(reqID, table, key)
+		}
+		return nil
+	}
+	if a := nonLiteralAttr(ad, rs.policyAttrs()); a != "" {
+		what := rowPolicyMarker + "attribute " + strconv.Quote(a) + " is read by a policy and must hold a literal value"
+		if key != "" {
+			what += " (key " + strconv.Quote(key) + ")"
+		}
+		return respTableReadOnly(reqID, table, what)
+	}
+	if !rs.admits(phase, ad) {
+		return rowRefusal(reqID, table, phase, key, rs, ad)
+	}
+	return nil
+}
+
+// policyAttrs is every row attribute the set's policies read.
+func (rs *RowSecurity) policyAttrs() []string {
+	rs.build()
+	return rs.readAttrs
+}
+
+// redactExplainCounts removes from a plan what it says about the whole table -- its row count, and
+// estimates of how many rows a probe or the plan would visit -- for a session held to row-level
+// security: those count rows it may not see. What the plan does (its probes, their indexes,
+// segment pruning by kind) stays.
+func redactExplainCounts(ex *db.QueryExplain) {
+	ex.TotalAds = 0
+	ex.EstCandidates = 0
+	ex.EstVisited = 0
+	clearProbes := func(ps []collections.ProbeExplain) {
+		for i := range ps {
+			ps[i].HasSelectivity = false
+			ps[i].Selectivity = 0
+			ps[i].EstCandidates = 0
+		}
+	}
+	ex.Probes = slices.Clone(ex.Probes)
+	clearProbes(ex.Probes)
+	ex.Groups = slices.Clone(ex.Groups)
+	for i := range ex.Groups {
+		ex.Groups[i].Probes = slices.Clone(ex.Groups[i].Probes)
+		clearProbes(ex.Groups[i].Probes)
 	}
 }

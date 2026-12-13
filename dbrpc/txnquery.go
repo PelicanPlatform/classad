@@ -87,7 +87,10 @@ func (sc *serverConn) streamTxnQuery(ctx context.Context, reqID uint64, r *reade
 					Limit: limit, Rows: n, Duration: time.Since(start)})
 			}()
 		}
-		seq, err := st.tx.Query(scopedWhere(ctx, st.table, constraint))
+		if !scoped(ctx, reqID, st.table, &constraint, write) {
+			return
+		}
+		seq, err := st.tx.Query(constraint)
 		if err != nil {
 			write(respErr(reqID, err.Error()))
 			return
@@ -126,7 +129,10 @@ func (sc *serverConn) streamTxnQueryKeys(ctx context.Context, reqID uint64, r *r
 					Rows: n, Duration: time.Since(start)})
 			}()
 		}
-		seq, err := st.tx.KeysWhere(scopedWhere(ctx, st.table, constraint))
+		if !scoped(ctx, reqID, st.table, &constraint, write) {
+			return
+		}
+		seq, err := st.tx.KeysWhere(constraint)
 		if err != nil {
 			write(respErr(reqID, err.Error()))
 			return

@@ -682,13 +682,13 @@ var rowSecured = map[string]string{
 	"opArchiveAggregateStats": "constraint", "opArchiveAggregateNamed": "constraint",
 	"opArchiveAggregateTyped": "constraint", "opArchiveAggregateGroupExpr": "constraint",
 	"opArchiveAggregateExpr": "constraint",
-	"opWatch":                "per event", "opWatchWire": "per event", "opWatchHead": "no rows (a cursor)",
-	"opSnapshot": "refused", "opDiag": "refused", "opExplain": "constraint", "opAttrTypes": "no rows (schema)",
+	"opWatch":                "per event", "opWatchWire": "per event", "opWatchHead": "refused",
+	"opSnapshot": "refused", "opDiag": "refused", "opExplain": "constraint; counts withheld", "opAttrTypes": "refused",
 	"opPrimaryKey":  "no rows (definition)",
 	"opMatchTables": "constraint (both sides)", "opMatchExplain": "constraint (both sides)",
 	"opInsertSelect": "constraint (source) + commit check (target)", "opInsertSelectExpr": "constraint (source) + commit check (target)",
 	"opInsertRows":  "constraint (source) + commit check (target)",
-	"opDeleteWhere": "constraint (DELETE policies)", "opCreateView": "reads through the view are held to the base",
+	"opDeleteWhere": "constraint (DELETE policies)", "opCreateView": "a definition; reading the view is refused under its base table's policies",
 	"opLookupAd": "per row", "opLookupAttr": "per row", "opTxnQuery": "constraint", "opTxnQueryKeys": "constraint",
 	"opJoin": "constraint (each arm)", "opJoinWire": "constraint (each arm)", "opJoinChain": "constraint (each arm)",
 	"opJoinChainWire": "constraint (each arm)", "opJoinExplain": "constraint (each arm)",
@@ -731,6 +731,7 @@ func TestRowSecurityInventory(t *testing.T) {
 	if seen < 50 {
 		t.Fatalf("found %d read ops in tableReadTargets; the parse is missing some", seen)
 	}
+	rowSecuredDispatched(t)
 }
 
 // BenchmarkWatchRowPolicy is the per-event, per-subscriber cost a watch under row-level security

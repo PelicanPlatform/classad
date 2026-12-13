@@ -240,7 +240,9 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 		return
 	}
 
-	constraint = scopedWhere(ctx, source, constraint)
+	if !scoped(ctx, reqID, source, &constraint, write) {
+		return
+	}
 	rows, err := s.reduceForInsert(ctx, reqID, source, constraint, groups, aggs, includePrivate, write)
 	if err != nil {
 		return // reduceForInsert already answered
@@ -261,10 +263,13 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 			write(respErr(reqID, berr.Error()))
 			return
 		}
-		if refused := checkDerivedRows(reqID, target, targetRef.db, ads, rs, decryptOnCtx(ctx, target, includePrivate)); refused != nil {
+		n, refused := writeRowsChecked(reqID, target, targetRef.db, ads, rs, decryptOnCtx(ctx, target, includePrivate))
+		if refused != nil {
 			write(refused)
 			return
 		}
+		write(putU64(resp(reqID, stOK), uint64(n)))
+		return
 	}
 	n, err := targetRef.db.InsertSelectInto(rows, db.InsertSpec{
 		GroupCols: groups, Aggs: aggs, Names: names,

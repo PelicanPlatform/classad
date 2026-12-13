@@ -703,7 +703,9 @@ func (s *Server) aggregate(ctx context.Context, reqID uint64, table, constraint 
 			}
 		}
 	}
-	constraint = scopedWhere(ctx, table, constraint)
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 
 	// A name resolves to whatever table it names, archives included.
 	//

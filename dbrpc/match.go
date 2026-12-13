@@ -125,10 +125,14 @@ func (s *Server) streamMatchTables(ctx context.Context, reqID uint64, r *reader,
 	// Each side is read under its own table's policies: a request or a resource they do not
 	// admit takes no part in the match.
 	if rowsFor(ctx, reqTable) != nil {
-		reqWhere = scopedWhere(ctx, reqTable, reqWhere)
+		if !scoped(ctx, reqID, reqTable, &reqWhere, write) {
+			return
+		}
 	}
 	if rowsFor(ctx, resTable) != nil {
-		targetWhere = scopedWhere(ctx, resTable, targetWhere)
+		if !scoped(ctx, reqID, resTable, &targetWhere, write) {
+			return
+		}
 	}
 	reqDB, ok := s.cat.Table(reqTable)
 	if !ok {

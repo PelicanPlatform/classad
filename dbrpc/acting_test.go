@@ -23,29 +23,7 @@ type actingFixture struct {
 func newActingFixture(t *testing.T, svcOpts ServeOptions) *actingFixture {
 	t.Helper()
 	f := &actingFixture{rlsFixture: newRLSFixture(t), allow: map[string]bool{"alice@x": true, "bob@x": true}}
-	svcOpts.Act = func(user string) (ServeOptions, error) {
-		f.mu.Lock()
-		f.acts = append(f.acts, user)
-		ok := f.allow[user]
-		f.mu.Unlock()
-		if !ok {
-			return ServeOptions{}, fmt.Errorf("service may not act for %s", user)
-		}
-		// The embedder's answer is deliberately too wide: dbrpc must bound it.
-		opts := ServeOptions{IncludePrivate: true, Privileged: true, Administrator: true}
-		switch user {
-		case "alice@x":
-			opts.TableAccess = f.rules.get
-		case "bob@x":
-			opts.TableAccess = func(table string) TableAccess {
-				if table == "jobs" {
-					return TableAccess{}
-				}
-				return fullTableAccess
-			}
-		}
-		return opts, nil
-	}
+	svcOpts.Act = f.actHook()
 	f.svc = f.serve(t, svcOpts)
 	return f
 }
@@ -246,5 +224,33 @@ func TestActingQueryLog(t *testing.T) {
 	defer mu.Unlock()
 	if len(logs) != 1 || logs[0].User != "svc@x" || logs[0].ActingUser != "alice@x" {
 		t.Fatalf("query log = %+v", logs)
+	}
+}
+
+// actHook is the service connection's Act: alice held to rlsPolicies, bob with no SELECT on jobs,
+// anyone else refused. Its answer is deliberately too wide; dbrpc must bound it.
+func (f *actingFixture) actHook() func(string) (ServeOptions, error) {
+	return func(user string) (ServeOptions, error) {
+		f.mu.Lock()
+		f.acts = append(f.acts, user)
+		ok := f.allow[user]
+		f.mu.Unlock()
+		if !ok {
+			return ServeOptions{}, fmt.Errorf("service may not act for %s", user)
+		}
+		// The embedder's answer is deliberately too wide: dbrpc must bound it.
+		opts := ServeOptions{IncludePrivate: true, Privileged: true, Administrator: true}
+		switch user {
+		case "alice@x":
+			opts.TableAccess = f.rules.get
+		case "bob@x":
+			opts.TableAccess = func(table string) TableAccess {
+				if table == "jobs" {
+					return TableAccess{}
+				}
+				return fullTableAccess
+			}
+		}
+		return opts, nil
 	}
 }
