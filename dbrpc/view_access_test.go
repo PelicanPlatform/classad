@@ -59,6 +59,57 @@ func TestTableAccessViewReadsCheckBase(t *testing.T) {
 	}
 }
 
+// TestTableAccessViewWatchEndsWhenBaseChanges: a watch through a view ends once the decision for
+// its base table changes, as it does for the view's own.
+func TestTableAccessViewWatchEndsWhenBaseChanges(t *testing.T) {
+	f := newAccessFixture(t)
+	if err := f.cat.CreateView("pv", accessViewSpec("pub")); err != nil {
+		t.Fatal(err)
+	}
+	c := f.serve(t, ServeOptions{TableAccess: f.rules.get})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	head, err := c.WatchHead(ctx, "pv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, frames, _, err := c.callStream(ctx, func(rid uint64) []byte {
+		return putBytes(putStr(req(rid, opWatch), "pv"), head)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rules.set("pub", TableAccess{Insert: true, Update: true, Delete: true}) // SELECT on the base revoked
+	d, _ := f.cat.Table("pub")
+	tx := d.Begin()
+	tx.NewClassAd("n", mustAd(t, `K = "n"`+"\nOwner = \"zed\""))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case frame, ok := <-frames:
+			if !ok {
+				t.Fatal("stream closed with no frame")
+			}
+			_, status, body, _ := respHeader(frame)
+			switch status {
+			case stErr:
+				if msg := body.str(); msg != accessChangedMsg("pub") {
+					t.Fatalf("watch through a view ended with %q, want the base's access-changed error", msg)
+				}
+				return
+			case stStream:
+				if kind := body.u8(); kind <= byte(db.WatchDelete) {
+					t.Fatal("a row event was delivered through the view after its base stopped being readable")
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("the watch did not end")
+		}
+	}
+}
+
 // TestTableAccessDeleteWhereNeedsSelect: DeleteWhere with a constraint reads the rows it tests,
 // so it needs SELECT as well as DELETE; with no constraint it needs DELETE alone.
 func TestTableAccessDeleteWhereNeedsSelect(t *testing.T) {

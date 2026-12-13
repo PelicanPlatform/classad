@@ -131,6 +131,8 @@ func TestTableAccessGateFailsClosed(t *testing.T) {
 		{"Query naming no table", req(1, opQuery), "bad request"},
 		{"MatchTables naming one table", putStr(req(1, opMatchTables), "pub"), "bad request"},
 		{"DeleteWhere naming no table", req(1, opDeleteWhere), "bad request"},
+		{"SetPrimaryKey naming no table", req(1, opSetPrimaryKey), "bad request"},
+		{"ArchiveAppend naming no table", req(1, opArchiveAppend), "bad request"},
 	}
 	for _, c := range cases {
 		_, o, body, ok := reqHeader(c.frame)
