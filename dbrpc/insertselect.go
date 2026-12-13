@@ -240,6 +240,7 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 		return
 	}
 
+	constraint = scopedWhere(ctx, source, constraint)
 	rows, err := s.reduceForInsert(ctx, reqID, source, constraint, groups, aggs, includePrivate, write)
 	if err != nil {
 		return // reduceForInsert already answered
@@ -251,6 +252,19 @@ func (s *Server) serveInsertSelect(ctx context.Context, reqID uint64, r *reader,
 	if cerr := ctx.Err(); cerr != nil {
 		write(respErr(reqID, "INSERT ... SELECT cancelled before its write: "+cerr.Error()))
 		return
+	}
+	if rs := writeRows(ctx, target); rs != nil {
+		// The rows are built here as the write will build them, so each can be judged against
+		// the target's policies before any is written.
+		ads, berr := db.BuildInsertAds(rows, db.InsertSpec{GroupCols: groups, Aggs: aggs, Names: names})
+		if berr != nil {
+			write(respErr(reqID, berr.Error()))
+			return
+		}
+		if refused := checkDerivedRows(reqID, target, targetRef.db, ads, rs, decryptOnCtx(ctx, target, includePrivate)); refused != nil {
+			write(refused)
+			return
+		}
 	}
 	n, err := targetRef.db.InsertSelectInto(rows, db.InsertSpec{
 		GroupCols: groups, Aggs: aggs, Names: names,

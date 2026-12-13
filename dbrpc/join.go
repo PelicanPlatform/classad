@@ -275,6 +275,7 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
+	scopeJoin(ctx, &jr.Spec)
 
 	jc, ok := s.cat.(joinCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {
@@ -364,6 +365,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
+	scopeJoin(ctx, &jr.Spec)
 	jc, ok := s.cat.(joinWireCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {
 		write(respBad(reqID)) // this catalog serves no such join; the client takes the text one
@@ -584,7 +586,7 @@ type joinExplainCatalog interface {
 // It goes through the same private-attribute gate the join itself does. The report names
 // the plan's expressions back to the caller, so a caller barred from referencing a private
 // attribute in a condition must not be able to get it echoed out of the explainer either.
-func (s *Server) explainJoin(reqID uint64, r *reader, includePrivate bool, layout joinLayout) []byte {
+func (s *Server) explainJoin(ctx context.Context, reqID uint64, r *reader, includePrivate bool, layout joinLayout) []byte {
 	jr, ok := readJoinRequest(r, layout)
 	if !ok {
 		return respBad(reqID)
@@ -607,6 +609,7 @@ func (s *Server) explainJoin(reqID uint64, r *reader, includePrivate bool, layou
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, catch) {
 		return refused
 	}
+	scopeJoin(ctx, &jr.Spec)
 	ex, err := cat.ExplainJoin(jr.Spec, jr.Limits)
 	if err != nil {
 		return respErr(reqID, err.Error())

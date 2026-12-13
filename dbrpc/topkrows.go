@@ -277,6 +277,7 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 			}
 		}
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 
 	ref := s.resolveTable(table)
 	var rows []db.TopKRowsWireGroup

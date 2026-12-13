@@ -105,6 +105,9 @@ func (ls *LocalSession) ScanColumns(ctx context.Context, table, constraint strin
 	if gerr := privateConstraintError(constraint, priv); gerr != nil {
 		return gerr
 	}
+	if rs := readRows(ls.opts.TableAccess, ls.s.cat, table); rs != nil {
+		constraint = conjoinWhere(rs.where(phaseSelect), constraint) // row-level security, as over the wire
+	}
 
 	start := time.Now()
 	ref := ls.s.resolveTable(table)

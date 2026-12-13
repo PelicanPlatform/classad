@@ -123,6 +123,7 @@ func (s *Server) streamTopKOpt(ctx context.Context, reqID uint64, r *reader, inc
 	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 	if !includePrivate {
 		if bad := firstPrivateAttr(attrs, orderAttr); bad != "" {
 			write(respErr(reqID, "cannot reference private attribute "+bad))

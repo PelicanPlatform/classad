@@ -341,7 +341,7 @@ func TestCancelFramesTheServerCannotUse(t *testing.T) {
 // TestRegisterRefusesADuplicateID: two requests in flight under one id cannot both be
 // cancellable, since a cancel could not say which it meant; the first keeps the name.
 func TestRegisterRefusesADuplicateID(t *testing.T) {
-	sc := &serverConn{s: &Server{}, reqs: map[uint64]*reqWriter{}}
+	sc := &serverConn{s: &Server{}, connState: &connState{reqs: map[uint64]*reqWriter{}}}
 	a := &reqWriter{sc: sc, reqID: 5}
 	b := &reqWriter{sc: sc, reqID: 5}
 	if !sc.register(a) {
@@ -369,7 +369,7 @@ func TestCancelWriterEdges(t *testing.T) {
 		writeHook.Store(&h)
 		defer writeHook.Store(nil)
 		conn := &scriptConn{refuse: func([]byte) error { return nil }}
-		rw := &reqWriter{sc: &serverConn{s: &Server{}, conn: conn}, reqID: 7, cancel: func() {}}
+		rw := &reqWriter{sc: &serverConn{s: &Server{}, connState: &connState{conn: conn}}, reqID: 7, cancel: func() {}}
 		rw.cancelByClient()
 		if hooked.Load() != 1 || len(conn.framesOf(7)) != 1 {
 			t.Fatalf("hook saw %d terminators, transport carried %v", hooked.Load(), conn.framesOf(7))
@@ -378,7 +378,7 @@ func TestCancelWriterEdges(t *testing.T) {
 	t.Run("write fails", func(t *testing.T) {
 		conn := &scriptConn{refuse: func([]byte) error { return errors.New("connection reset by peer") }}
 		var cancelled atomic.Bool
-		rw := &reqWriter{sc: &serverConn{s: &Server{}, conn: conn}, reqID: 7, cancel: func() { cancelled.Store(true) }}
+		rw := &reqWriter{sc: &serverConn{s: &Server{}, connState: &connState{conn: conn}}, reqID: 7, cancel: func() { cancelled.Store(true) }}
 		rw.cancelByClient()
 		if !conn.closed {
 			t.Fatal("a failed cancel write left the connection open")
@@ -408,7 +408,7 @@ func TestTraceStatusForLostFrames(t *testing.T) {
 		}
 		return errors.New("connection reset by peer")
 	}}
-	rw := &reqWriter{sc: &serverConn{s: &Server{}, conn: conn}, reqID: 7, cancel: func() {}}
+	rw := &reqWriter{sc: &serverConn{s: &Server{}, connState: &connState{conn: conn}}, reqID: 7, cancel: func() {}}
 	var traced TraceResult
 	rt := &requestTrace{rw: rw, finish: func(r TraceResult) { traced = r }}
 	rt.writeFrame(respHead(7, stStream))

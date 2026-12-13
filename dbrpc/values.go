@@ -505,6 +505,7 @@ func (s *Server) streamQueryValues(ctx context.Context, reqID uint64, r *reader,
 	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 
 	ref := s.resolveTable(table)
 	if ref.seals() {

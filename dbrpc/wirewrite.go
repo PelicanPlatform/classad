@@ -189,7 +189,7 @@ func oldTextName(name string) bool {
 }
 
 // archiveAppendWire answers opArchiveAppendWire.
-func (s *Server) archiveAppendWire(reqID uint64, r *reader) []byte {
+func (s *Server) archiveAppendWire(ctx context.Context, reqID uint64, r *reader) []byte {
 	name := r.str()
 	b := r.bytesRef()
 	if r.err != nil {
@@ -200,6 +200,9 @@ func (s *Server) archiveAppendWire(reqID uint64, r *reader) []byte {
 		return respErr(reqID, "no such archive: "+name)
 	}
 	ad, err := decodeWireWrite("ArchiveAppend", name, b)
+	if rs := writeRows(ctx, name); err == nil && rs != nil && !rs.admits(phaseInsert, ad) {
+		return rowRefusal(reqID, name, phaseInsert, "", rs, ad)
+	}
 	if err == nil {
 		err = a.Append(ad)
 	}

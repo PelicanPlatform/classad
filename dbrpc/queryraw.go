@@ -197,6 +197,7 @@ func (s *Server) streamQueryRaw(ctx context.Context, reqID uint64, r *reader, in
 	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 	// opQueryRaw reads whole ads; a sealed view's other half is reachable here only as
 	// parsed ads, which is what the plain query op already serves. Decline rather than
 	// answer from the backing alone.
@@ -317,6 +318,7 @@ func (s *Server) streamQueryRawProjectOpt(ctx context.Context, reqID uint64, r *
 	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 	// A continuous aggregate's sealed buckets are not in its backing, so the projection runs
 	// over both halves and the sealed one is streamed after the live one. Without this the op
 	// returns the unsealed tail and silently omits everything older.
@@ -437,6 +439,7 @@ func (s *Server) streamQueryRawProjectSeq(ctx context.Context, reqID uint64, r *
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 
 	ref := s.resolveTable(table)
 	switch ref.kind {
@@ -724,6 +727,7 @@ func (s *Server) streamQueryRawWireOpt(ctx context.Context, reqID uint64, r *rea
 	if refusePrivateConstraintTimed(ph, reqID, constraint, includePrivate, write) {
 		return
 	}
+	constraint = scopedWhere(ctx, table, constraint)
 	ref := s.resolveTable(table)
 	if ref.seals() {
 		// A continuous aggregate that has sealed holds half its rows in its backing table

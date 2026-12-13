@@ -124,6 +124,10 @@ type frameExt struct {
 	// malformed is a flagged request whose trailer does not fit the frame. Its body
 	// boundary is unknown, so it is answered as a bad request rather than served.
 	malformed bool
+
+	// acting is the user an opAs request runs as (see acting.go). It is not an extension
+	// entry: the read loop sets it when it unwraps the request.
+	acting string
 }
 
 // splitExt separates a flagged request's payload (everything after the op byte) into its

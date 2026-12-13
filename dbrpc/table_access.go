@@ -36,6 +36,10 @@ type TableAccess struct {
 	// Version changes whenever the decision for this table may have changed. A watch records it
 	// when it opens and ends when it differs.
 	Version uint64
+	// Rows, when non-nil, holds this connection to row-level security on the table: the
+	// policies that apply to it, bound to its identity (see RowSecurity). Nil reads and writes
+	// every row its privileges allow.
+	Rows *RowSecurity
 }
 
 // VirtualTables serves read-only catalog tables computed on each read.
@@ -282,7 +286,10 @@ func namesNoTable(o op) bool {
 		// The exporter registry stores definitions and opaque state; a definition names no table.
 		opListExporters, opCreateExporter, opDropExporter, opGetExporter, opPutExporterState, opGetExporterState,
 		// The server's own query statistics, not a table's rows. Exemplars are DAEMON-only.
-		opQueryStats:
+		opQueryStats,
+		// Acting identities name a user, not a table. opAs never reaches the gate: the read
+		// loop unwraps it, and its inner request is gated as itself.
+		opSetRole, opAs:
 		return true
 	}
 	return false
@@ -362,6 +369,8 @@ type requestGate struct {
 	// vc is the overlay's catalog when s is an overlay. The request releases it when it ends,
 	// unless a transaction took it over (Begin on a virtual table).
 	vc *virtualCatalog
+	// rows is the request's row-level security (see row_security.go); nil when TableAccess is.
+	rows *rowScope
 }
 
 // release frees what the request materialized.
@@ -467,6 +476,7 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		g.s = vc.server(sc.s)
 	}
 
+	named := stored
 	stored = withViewBases(sc.s.cat, stored)
 	if sc.opts.OnRead != nil && len(stored) > 0 {
 		if refused := sc.opts.OnRead(o.String(), stored); refused != "" {
@@ -494,6 +504,11 @@ func (sc *serverConn) gateAccess(reqID uint64, o op, body *reader, write func([]
 		priv = decryptOn(&sc.opts, modTable)
 	}
 	g.priv = priv
+	g.rows = rowScopeFor(&sc.opts, sc.s.cat, named)
+	if t, what := unscopable(o, g.rows, named); t != "" {
+		write(respTableNotReadable(reqID, t, what))
+		return g, false
+	}
 
 	if isTxnRead(o) && !priv {
 		// A transaction opened while the table was DECRYPTed reads with the key. Once that is

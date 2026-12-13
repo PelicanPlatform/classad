@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"slices"
 	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -106,9 +107,30 @@ func (s *Server) serveInsertRows(ctx context.Context, reqID uint64, r *reader, i
 		return
 	}
 
-	rows, srcSealed, err := s.scanForCopy(reqID, source, constraint, includePrivate, write)
+	rows, srcSealed, err := s.scanForCopy(reqID, source, scopedWhere(ctx, source, constraint), includePrivate, write)
 	if err != nil {
 		return // scanForCopy already answered
+	}
+	if rs := writeRows(ctx, target); rs != nil {
+		// Each row is judged against the target's policies before any is written, so the rows
+		// are held here (CopyRowsInto holds them anyway until it commits; CopyLimits bound both).
+		var held []*classad.ClassAd
+		lim := db.DefaultCopyLimits()
+		for src := range rows {
+			if len(held) >= lim.MaxRows {
+				break // CopyRowsInto refuses the copy for its size
+			}
+			held = append(held, src)
+		}
+		projected := make([]*classad.ClassAd, len(held))
+		for i, src := range held {
+			projected[i] = copyProjection(src, attrs, names)
+		}
+		if refused := checkDerivedRows(reqID, target, targetRef.db, projected, rs, decryptOnCtx(ctx, target, includePrivate)); refused != nil {
+			write(refused)
+			return
+		}
+		rows = slices.Values(held)
 	}
 	// Only a privileged read can move a sealed value, because an unprivileged one never
 	// sees it; see db.CheckSealedCopy.

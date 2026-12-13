@@ -307,7 +307,13 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 	}
 	c.pending[id] = p
 	c.mu.Unlock()
-	frame := build(id)
+	frame, aerr := c.actingFrame(ctx, build(id))
+	if aerr != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, CallStats{}, aerr
+	}
 	if c.sendExt {
 		frame = c.attachExt(ctx, frame)
 	}

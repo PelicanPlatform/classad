@@ -708,6 +708,13 @@ const (
 	opNewAdWire op = 96
 	// [txnID][n i32]{[key][wireAd]} -> [nReject i32]{[index i32][errMsg]}; mutating
 	opNewAdBatchWire op = 97
+
+	// Acting identities (FeatActingUser; see acting.go).
+	//
+	// [user] -> status. Sets the connection's acting identity; an empty user clears it.
+	opSetRole op = 98
+	// [user][op u8][body] -> the inner request's response. Runs one request as user.
+	opAs op = 99
 )
 
 // joinLayout names a join request body: which spelling it uses, and whether it carries
@@ -986,6 +993,10 @@ func (o op) String() string {
 		return "NewClassAdWire"
 	case opNewAdBatchWire:
 		return "NewClassAdBatchWire"
+	case opSetRole:
+		return "SetRole"
+	case opAs:
+		return "As"
 	case opArchiveCreate:
 		return "ArchiveCreate"
 	case opArchiveList:

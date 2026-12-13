@@ -117,7 +117,7 @@ func TestTxnIDsAreNotSequential(t *testing.T) {
 // frame is too short to name its table -- instead of passing it through with nothing decided.
 func TestTableAccessGateFailsClosed(t *testing.T) {
 	f := newAccessFixture(t)
-	sc := &serverConn{s: f.s, opts: ServeOptions{TableAccess: f.rules.get}, txns: map[uint64]struct{}{}}
+	sc := &serverConn{s: f.s, opts: ServeOptions{TableAccess: f.rules.get}, connState: &connState{txns: map[uint64]struct{}{}}}
 	cases := []struct {
 		name  string
 		frame []byte

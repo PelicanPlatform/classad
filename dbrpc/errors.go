@@ -83,6 +83,10 @@ func (e *ServerError) Is(target error) bool {
 	switch target {
 	case ErrTableReadOnly:
 		return strings.HasPrefix(e.Msg, readOnlyTablePrefix)
+	case ErrActingUserRefused:
+		return isActingRefusedMsg(e.Msg)
+	case ErrRowPolicy:
+		return isRowPolicyMsg(e.Msg)
 	case ErrTableNotReadable:
 		return strings.HasPrefix(e.Msg, notReadableTablePrefix)
 	case ErrArchiveTable:

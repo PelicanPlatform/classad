@@ -558,7 +558,7 @@ func TestCancelRacingTheEnd(t *testing.T) {
 	var cancelWon, endWon int
 	for i := range 2000 {
 		conn := &scriptConn{refuse: func([]byte) error { return nil }}
-		sc := &serverConn{s: &Server{}, conn: conn}
+		sc := &serverConn{s: &Server{}, connState: &connState{conn: conn}}
 		var cancelled atomic.Bool
 		rw := &reqWriter{sc: sc, reqID: 7, cancel: func() { cancelled.Store(true) }}
 		var wg sync.WaitGroup
