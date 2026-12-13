@@ -307,7 +307,13 @@ func (c *Client) sendIDTimed(ctx context.Context, id uint64, build func(reqID ui
 	}
 	c.pending[id] = p
 	c.mu.Unlock()
-	frame := build(id)
+	frame, aerr := c.actingFrame(ctx, build(id))
+	if aerr != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, CallStats{}, aerr
+	}
 	if c.sendExt {
 		frame = c.attachExt(ctx, frame)
 	}
@@ -1035,6 +1041,12 @@ func (c *Client) WatchTable(ctx context.Context, table string, cursor []byte) (<
 					return
 				}
 				_, status, body, ok := respHeader(frame)
+				if ok && status == stErr {
+					// The server ended the watch (its table's access changed, say): the
+					// stream carries nothing more, and the closed channel says so.
+					stop()
+					return
+				}
 				if !ok || status != stStream {
 					continue
 				}

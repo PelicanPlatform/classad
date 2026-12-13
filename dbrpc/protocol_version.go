@@ -39,7 +39,7 @@ import (
 // caller should branch on is a Feature, because a server may be built without
 // one. Bump it when an opcode is added or an existing opcode's reply changes
 // shape, and add a Feature for anything a client would otherwise probe for.
-const ProtocolVersion = 17
+const ProtocolVersion = 18
 
 // Session attribute names carried in the CEDAR post-authentication ad. The
 // application wires these through: a server publishes ServerSessionAttrs() as
@@ -336,6 +336,7 @@ var serverFeatures = []Feature{
 	FeatQuantiles,
 	FeatArchiveAppendWire,
 	FeatWireWrites,
+	FeatActingUser,
 }
 
 // ServerSessionAttrs is what a dbrpc BUILD implements. Pass it as the cedar

@@ -255,7 +255,7 @@ func TestStreamTerminatorCountIsChecked(t *testing.T) {
 func TestServerFinishEndsAnOpenStream(t *testing.T) {
 	newRW := func() (*reqWriter, *scriptConn) {
 		conn := &scriptConn{refuse: func([]byte) error { return nil }}
-		return &reqWriter{sc: &serverConn{s: &Server{}, conn: conn}, reqID: 7, cancel: func() {}, stream: true}, conn
+		return &reqWriter{sc: &serverConn{s: &Server{}, connState: &connState{conn: conn}}, reqID: 7, cancel: func() {}, stream: true}, conn
 	}
 	t.Run("stopped silently", func(t *testing.T) {
 		rw, conn := newRW()

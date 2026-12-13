@@ -276,6 +276,10 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		write(respErr(reqID, err.Error()))
+		return
+	}
 
 	jc, ok := s.cat.(joinCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {
@@ -297,7 +301,7 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 	// below: a client stops reading at an error, so a trailer written after one would never
 	// be seen -- and a join that stopped at a limit is the one whose access path a reader
 	// most wants to know.
-	writeJoinStats(reqID, wantStats, stats, write)
+	writeJoinStats(reqID, wantStats && !joinPoliced(ctx, jr.Spec), stats, write) // counts rows the policies hide
 	// A limit met part way through has already had rows sent, so it cannot be reported as a
 	// refusal. It goes out as an error AFTER them, which the streaming client surfaces on a
 	// partial result -- the alternative is a truncated join that reads as a complete one.
@@ -432,6 +436,10 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		write(respErr(reqID, err.Error()))
+		return
+	}
 	jc, ok := s.cat.(joinWireCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {
 		write(respBad(reqID)) // this catalog serves no such join; the client takes the text one
@@ -494,7 +502,7 @@ func (s *Server) streamJoinWire(ctx context.Context, reqID uint64, r *reader, in
 		rows++
 	}
 	flush()
-	writeJoinStats(reqID, wantStats, stats, write)
+	writeJoinStats(reqID, wantStats && !joinPoliced(ctx, jr.Spec), stats, write) // counts rows the policies hide
 	// A limit met part way through has already had rows sent, so it cannot be a refusal. It
 	// goes out as an error AFTER them, which the streaming client surfaces on a partial
 	// result -- the alternative is a truncated join that reads as a complete one.
@@ -652,7 +660,7 @@ type joinExplainCatalog interface {
 // It goes through the same private-attribute gate the join itself does. The report names
 // the plan's expressions back to the caller, so a caller barred from referencing a private
 // attribute in a condition must not be able to get it echoed out of the explainer either.
-func (s *Server) explainJoin(reqID uint64, r *reader, includePrivate bool, layout joinLayout) []byte {
+func (s *Server) explainJoin(ctx context.Context, reqID uint64, r *reader, includePrivate bool, layout joinLayout) []byte {
 	jr, ok := readJoinRequest(r, layout)
 	if !ok {
 		return respBad(reqID)
@@ -675,9 +683,15 @@ func (s *Server) explainJoin(reqID uint64, r *reader, includePrivate bool, layou
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, catch) {
 		return refused
 	}
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		return respErr(reqID, err.Error())
+	}
 	ex, err := cat.ExplainJoin(jr.Spec, jr.Limits)
 	if err != nil {
 		return respErr(reqID, err.Error())
+	}
+	if joinPoliced(ctx, jr.Spec) {
+		redactJoinExplain(&ex)
 	}
 	data, err := json.Marshal(ex)
 	if err != nil {

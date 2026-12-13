@@ -2,6 +2,8 @@ package dbrpc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"iter"
@@ -23,9 +25,10 @@ import (
 // requests are dispatched as they arrive and responses carry the request id, so a
 // slow call never head-of-line-blocks others.
 type Server struct {
-	cat    Catalog
+	cat Catalog
+	// txns holds every open transaction by id. An id is random (newTxnID), and a transaction is
+	// used only on the connection that began it (serverConn.loadTxn, serverConn.takeTxn).
 	txns   sync.Map // txnID(uint64) -> *serverTxn
-	nextID atomic.Uint64
 	stopBG []func()
 	// bgWG tracks the background maintenance goroutines StartMaintenance launched, so Close
 	// can WAIT for an in-flight Maintain/Compact pass to finish -- not merely signal it to
@@ -161,7 +164,24 @@ type serverTxn struct {
 	// so Commit can refuse to apply writes to a table that stopped being writable after
 	// they were buffered (ServeOptions.TableWritable).
 	wrote bool
+	// touched records, per key, what the transaction did to it (touchWrite, touchDestroy), for
+	// the per-key write kinds Commit decides (refuseCommitAccess). Non-nil only when the
+	// connection that began it had a TableAccess; recording otherwise is cost for nothing.
+	touched map[string]uint8
+	// priv says the transaction reads with the key: begun for a session served private
+	// attributes on its table. See gateAccess for what happens when that is revoked.
+	priv bool
+	// virtual marks a transaction over a virtual table's rows, materialized at Begin; release
+	// frees them when the transaction ends. Nothing may be written through it.
+	virtual bool
+	release func()
+	// hidden, when set, reports whether a write to key (a destroy when destroy is set) touches a
+	// committed row the session's row-level security does not let it touch (refuseHiddenWrite).
+	hidden func(key string, destroy bool) bool
 
+	// acting is the user the transaction was begun acting for ("" for none); only requests
+	// acting for the same user use it.
+	acting string
 	// conn owns this transaction; when that connection closes, its still-open
 	// transactions are aborted (a client that drops mid-transaction -- e.g. a
 	// transient network reset -- must not leak the server-side txn + its write-set).
@@ -274,6 +294,7 @@ type ServeOptions struct {
 	// so no remote peer -- Privileged included -- can change that table underneath
 	// the writer. Reads, watches, snapshots and read-only transactions on the table
 	// are unaffected. Nil means every table is writable (the historical behavior).
+	// With TableAccess set, row writes are TableAccess's to decide and this gates the rest.
 	//
 	// Gated: ad writes in a transaction on the table and a Commit that carries them,
 	// CommitIdempotent (it writes a marker), DeleteWhere, ArchiveAppend, ArchiveRotate,
@@ -288,6 +309,56 @@ type ServeOptions struct {
 	// not block. It may change its answer over time: a Commit re-checks it, so writes
 	// buffered while a table was writable do not land after it stops being so.
 	TableWritable func(table string) bool
+
+	// TableAccess, if non-nil, decides per table what this connection may do there; see
+	// TableAccess. Nil is the historical behaviour: every table may be read and written, and
+	// private attributes are served per IncludePrivate.
+	//
+	// Reads: every opcode that reads a table needs Select on it -- each arm of a join, both
+	// tables of a match, the source of an INSERT ... SELECT, the table of a transaction read --
+	// or is refused with an error the client sees as ErrTableNotReadable. ListTables, ListViews
+	// and ArchiveList list only what may be read.
+	//
+	// Private attributes are served to a request when IncludePrivate is set, or when every
+	// table it reads has Decrypt. That is decided per request, and it is also what decides
+	// whether a constraint may name a private attribute.
+	//
+	// Writes: a transaction's ad writes need Insert for a key the table does not hold, Update
+	// for one it does, and Delete for DestroyClassAd, decided per key at Commit; DeleteWhere
+	// needs Delete, ArchiveAppend Insert, and INSERT ... SELECT / InsertRows Insert plus Update
+	// (their rows replace any row with the same primary key). A refusal is the one
+	// TableWritable gives, ErrTableReadOnly. Table definition and data removal (create, drop,
+	// truncate, rotate, retention, primary key) are not decided here; TableWritable and the
+	// levels decide them as before.
+	//
+	// A watch ends with the error `access to table "<T>" changed` at its next event once
+	// TableAccess(T).Version differs from what it was when the watch opened.
+	//
+	// When TableAccess is set, row writes (ad writes through a transaction and their Commit,
+	// CommitIdempotent, DeleteWhere, ArchiveAppend, INSERT ... SELECT, InsertRows) are decided by
+	// it alone and TableWritable is not consulted for them, so an owner can grant another session
+	// INSERT; TableWritable still gates everything else it gates.
+	//
+	// Called on every request that names a table, concurrently; it must be safe for that and
+	// cheap (a lock-free snapshot read).
+	TableAccess func(table string) TableAccess
+
+	// OnRead, if set, is called with the opcode's name and the catalog tables a request reads
+	// (a view's base table included), before the request's read is decided. It returns the name
+	// of a table this request may not read -- the request is then refused as TableAccess refuses
+	// one, with ErrTableNotReadable -- or "". It may also change what TableAccess answers for
+	// that very request. Listing tables is not a read, and a request that reads only virtual
+	// tables does not call it. It is consulted only when TableAccess or Virtual is set. Called
+	// concurrently from request goroutines; it must be safe for that and must not block.
+	OnRead func(op string, tables []string) (refused string)
+
+	// Virtual, if non-nil, serves read-only tables computed on each read (VirtualTables). Their
+	// names, matched case-insensitively, shadow catalog tables of the same name for reads. They
+	// are not listed by ListTables, and neither is a catalog table one shadows: a client that
+	// copies every listed table (a replica, an exporter) could not watch them. Every write, definition, admin action, watch or snapshot naming
+	// one is refused as a write to a read-only table. TableAccess is not consulted for them:
+	// Names is what decides whether this connection sees one.
+	Virtual VirtualTables
 
 	// QueryLog, if set, is called once per streamed query with a summary of what
 	// the client asked for and what it cost. It is an opt-in query log for
@@ -326,6 +397,20 @@ type ServeOptions struct {
 	// Called from request goroutines concurrently; it must be safe for that and must not
 	// block.
 	TraceRequest func(ctx context.Context, req TracedRequest) func(TraceResult)
+
+	// Act, if set, lets this connection run requests as another user (SetRole, WithActingUser):
+	// it decides whether the connection may act for user and returns the options such a request
+	// is served under. Nil refuses every acting request. An error refuses it with the error's
+	// text, which the client sees as ErrActingUserRefused.
+	//
+	// The options returned are bounded by the connection's own: an acting request is never
+	// Privileged, never served private attributes through IncludePrivate (TableAccess's Decrypt
+	// still applies), is ReadOnly when the connection is, and is Administrator only when both
+	// are. The embedder decides the rest -- TableAccess, TableWritable, Virtual -- and should
+	// make each no wider than both the connection's and the user's. Its answer is kept per
+	// connection and user, so TableAccess must re-decide whatever may change (a revoked right
+	// to act for the user) on each call.
+	Act func(user string) (ServeOptions, error)
 }
 
 // QueryLog is one observed query, passed to ServeOptions.QueryLog.
@@ -373,6 +458,9 @@ type QueryLog struct {
 	// User is the connection's authenticated identity (ServeOptions.Peer), or empty when
 	// the front end did not name one.
 	User string
+	// ActingUser is the user the query ran as (SetRole, WithActingUser), or empty when it ran
+	// as User.
+	ActingUser string
 
 	// Groups and Aggs describe an AGGREGATE query: the GROUP BY columns (each with its
 	// bucket width, where it has one) and the functions reduced over each group. Both are
@@ -719,7 +807,9 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 	// is how it reaches this connection's watches and scans.
 	ctx, cancel := context.WithCancel(s.root())
 	defer cancel() // stop this connection's watches when it closes
-	sc := &serverConn{s: s, ctx: ctx, opts: opts, watches: make(map[uint64]context.CancelFunc), reqs: make(map[uint64]*reqWriter), txns: make(map[uint64]struct{})}
+	sc := &serverConn{connState: &connState{watches: make(map[uint64]context.CancelFunc), reqs: make(map[uint64]*reqWriter), txns: make(map[uint64]struct{})},
+		s: s, ctx: ctx, opts: opts}
+	sc.root = sc
 	if !s.addConn(sc, conn) {
 		return ErrServerClosed
 	}
@@ -747,6 +837,32 @@ func (s *Server) ServeConnOpts(conn MsgConn, opts ServeOptions) error {
 		if !ok {
 			s.endRequest() // unparseable header: cannot even address a response
 			continue
+		}
+		if o == opAs && !ext.malformed {
+			// One request run as a user: the inner request is served as itself, on a view
+			// acting for the user (dispatch). One that cannot be is refused unserved.
+			user, inner, uok := unwrapActing(body)
+			if !uok {
+				sc.write(respBad(reqID))
+				s.endRequest()
+				continue
+			}
+			o, ext.acting = inner, user
+		}
+		// SET ROLE is applied here, in frame order, and every other request takes the role in
+		// force when its frame was read: a request sent after a SET ROLE runs as the new role,
+		// and one sent before it as the old, however the goroutines are scheduled.
+		if o == opSetRole {
+			if ext.malformed {
+				sc.write(respBad(reqID))
+			} else {
+				sc.write(sc.setRole(reqID, body))
+			}
+			s.endRequest()
+			continue
+		}
+		if ext.acting == "" {
+			ext.acting = sc.currentRole()
 		}
 		// Restore-upload frames are handled inline (synchronously) so their chunks are
 		// spooled in receive order; every other op dispatches concurrently.
@@ -829,12 +945,12 @@ func isRestoreOp(o op) bool {
 // the connection closes, the live watches (by their request id) so opWatchStop
 // and connection close can cancel them, and the live streams so opCancel can.
 type serverConn struct {
+	// connState is the connection's own: its transport, watches, streams, transactions and
+	// acting identities. A view acting for another user (see acting.go) shares it.
+	*connState
 	s    *Server
 	ctx  context.Context
 	opts ServeOptions
-	// conn is the transport, written only by send, under outMu.
-	conn  MsgConn
-	outMu sync.Mutex
 	// write is the connection's own writer, for the frames written outside a dispatched
 	// request (the read loop's refusals, the inline restore ops). A dispatched request
 	// writes through its reqWriter instead; see send.
@@ -844,6 +960,18 @@ type serverConn struct {
 	// aggregation and then the caller's own ServeOptions.QueryLog hook. Built once per
 	// connection so the query ops need not know about either.
 	qlog func(QueryLog)
+
+	// root is the connection itself; a view acting for a user points at the connection it
+	// is a view of, and acting names that user ("" on the connection itself).
+	root   *serverConn
+	acting string
+}
+
+// connState is what a connection and its acting views share.
+type connState struct {
+	// conn is the transport, written only by send, under outMu.
+	conn  MsgConn
+	outMu sync.Mutex
 
 	wmu     sync.Mutex
 	watches map[uint64]context.CancelFunc
@@ -862,6 +990,9 @@ type serverConn struct {
 	// to a temp file. Only touched from the single read-loop goroutine (restore frames are
 	// handled inline), so it needs no lock. See snapshot.go.
 	restore *restoreUpload
+
+	// acts holds the connection's acting identity (SET ROLE) and its views, by user.
+	acts actingState
 }
 
 // dispatch serves one request on its own goroutine. ctx and rw are the request's, made by the
@@ -887,6 +1018,13 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		write(respBad(reqID))
 		return
 	}
+	// A request acting for a user runs on a view of the connection with that user's options.
+	if v, refused := sc.actingView(reqID, ext); refused != nil {
+		write(refused)
+		return
+	} else if v != nil {
+		sc, qlog = v, v.qlog
+	}
 	if ext.hasTrace {
 		ctx = ContextWithTraceContext(ctx, ext.trace)
 		if h := sc.opts.TraceRequest; h != nil {
@@ -904,94 +1042,108 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 		write(respErr(reqID, "read-only connection: "+o.String()+" not permitted"))
 		return
 	}
-	if sc.opts.TableWritable != nil {
+	// Under TableAccess a row write is decided by its Insert/Update/Delete alone (gateAccess,
+	// refuseCommitAccess): a table's owner may grant them to another session. TableWritable still
+	// gates everything else it gates -- definition, data removal, durability.
+	if sc.opts.TableWritable != nil && (sc.opts.TableAccess == nil || !isRowWrite(o)) {
 		if table, what, ok := sc.tableWriteTarget(o, body); ok && !sc.opts.TableWritable(table) {
 			write(respTableReadOnly(reqID, table, what))
 			return
 		}
 	}
-	priv := sc.opts.IncludePrivate
+	// The handlers run on s and are served private attributes per priv: the connection's own
+	// server and IncludePrivate, unless TableAccess or Virtual decide otherwise for this request.
+	s, priv := sc.s, sc.opts.IncludePrivate
+	if sc.opts.TableAccess != nil || sc.opts.Virtual != nil {
+		g, ok := sc.gateAccess(reqID, o, body, write)
+		defer g.release()
+		if !ok {
+			return
+		}
+		s, priv = g.s, g.priv
+		ctx = withRowScope(ctx, g.rows)
+	}
 	switch o {
 	case opQuery:
-		sc.s.streamQuery(ctx, reqID, body, priv, write, qlog)
+		s.streamQuery(ctx, reqID, body, priv, write, qlog)
 	case opQueryAsOf:
-		sc.s.streamQueryAsOf(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryAsOf(ctx, reqID, body, priv, write, qlog)
 	case opQueryRaw:
-		sc.s.streamQueryRaw(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRaw(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProj:
-		sc.s.streamQueryRawProject(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProject(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjSeq:
-		sc.s.streamQueryRawProjectSeq(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectSeq(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefs:
-		sc.s.streamQueryRawProjectRefs(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectRefs(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawProjRefsStats:
-		sc.s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawProjectRefsStats(ctx, reqID, body, priv, write, qlog)
 	case opTopK:
-		sc.s.streamTopK(ctx, reqID, body, priv, write, qlog)
+		s.streamTopK(ctx, reqID, body, priv, write, qlog)
 	case opTopKStats:
-		sc.s.streamTopKStats(ctx, reqID, body, priv, write, qlog)
+		s.streamTopKStats(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWire:
-		sc.s.streamQueryRawWire(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawWire(ctx, reqID, body, priv, write, qlog)
 	case opQueryRawWireOpts:
-		sc.s.streamQueryRawWireOpts(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryRawWireOpts(ctx, reqID, body, priv, write, qlog)
 	case opJoin:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChain:
-		sc.s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoin(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinChainWire:
-		sc.s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
+		s.streamJoinWire(ctx, reqID, body, priv, joinOpLayout(o), write, qlog)
 	case opJoinAgg:
-		sc.s.streamJoinAggregate(ctx, reqID, body, priv, write, qlog)
+		s.streamJoinAggregate(ctx, reqID, body, priv, write, qlog)
 	case opJoinExplain:
-		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(s.explainJoin(ctx, reqID, body, priv, joinOpLayout(o)))
 	case opJoinChainExplain:
-		write(sc.s.explainJoin(reqID, body, priv, joinOpLayout(o)))
+		write(s.explainJoin(ctx, reqID, body, priv, joinOpLayout(o)))
 	// The banded opcodes lead with their layout, so the byte is read here and a value this
 	// build does not define is refused before any of it is interpreted as a plan.
 	case opJoinBand:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoin(ctx, reqID, body, priv, l, write, qlog)
+			s.streamJoin(ctx, reqID, body, priv, l, write, qlog)
 		} else {
 			write(respBad(reqID))
 		}
 	case opJoinBandWire:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			sc.s.streamJoinWire(ctx, reqID, body, priv, l, write, qlog)
+			s.streamJoinWire(ctx, reqID, body, priv, l, write, qlog)
 		} else {
 			write(respBad(reqID))
 		}
 	case opJoinBandExplain:
 		if l, ok := readJoinLayout(body, layoutBand); ok {
-			write(sc.s.explainJoin(reqID, body, priv, l))
+			write(s.explainJoin(ctx, reqID, body, priv, l))
 		} else {
 			write(respBad(reqID))
 		}
 	case opQueryValues:
-		sc.s.streamQueryValues(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryValues(ctx, reqID, body, priv, write, qlog)
 	case opMatchSorted:
-		sc.s.streamMatchSorted(ctx, reqID, body, priv, write)
+		s.streamMatchSorted(ctx, reqID, body, priv, write)
 	case opOrdered:
-		sc.s.streamOrdered(ctx, reqID, body, priv, write)
+		s.streamOrdered(ctx, reqID, body, priv, write)
 	case opAggregate:
-		sc.s.streamAggregate(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregate(ctx, reqID, body, priv, write, qlog)
 	case opAggregateFiltered:
-		sc.s.streamAggregateFiltered(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateFiltered(ctx, reqID, body, priv, write, qlog)
 	case opAggregateBucketed:
-		sc.s.streamAggregateBucketed(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateBucketed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateNamed:
-		sc.s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opAggregateTyped:
-		sc.s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opAggregateGroupExpr:
-		sc.s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
 	case opAggregateExpr:
-		sc.s.streamAggregateExpr(ctx, reqID, body, priv, write, qlog)
+		s.streamAggregateExpr(ctx, reqID, body, priv, write, qlog)
 	case opTopKRows:
-		sc.s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
+		s.streamTopKRows(ctx, reqID, body, priv, write, qlog)
 	case opMatchTables:
-		sc.s.streamMatchTables(ctx, reqID, body, priv, write)
+		s.streamMatchTables(ctx, reqID, body, priv, write)
 	case opWatch:
 		sc.streamWatch(ctx, reqID, body, false, write)
 	case opWatchWire:
@@ -999,42 +1151,44 @@ func (sc *serverConn) dispatch(ctx context.Context, rw *reqWriter, o op, body *r
 	case opSnapshot:
 		sc.streamSnapshot(ctx, reqID, body, write)
 	case opArchiveQuery:
-		sc.streamArchiveQuery(ctx, reqID, body, write, qlog)
+		sc.streamArchiveQuery(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregate:
-		sc.streamArchiveAggregate(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregate(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateFiltered:
-		sc.streamArchiveAggregateFiltered(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateFiltered(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateStats:
-		sc.streamArchiveAggregateStats(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateStats(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateNamed:
-		sc.streamArchiveAggregateNamed(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateNamed(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateTyped:
-		sc.streamArchiveAggregateTyped(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateTyped(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateGroupExpr:
-		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateGroupExpr(ctx, reqID, body, priv, write, qlog)
 	case opArchiveAggregateExpr:
-		sc.streamArchiveAggregateExpr(ctx, reqID, body, write, qlog)
+		sc.streamArchiveAggregateExpr(ctx, reqID, body, priv, write, qlog)
 	case opPrimaryKey:
-		sc.s.servePrimaryKey(reqID, body, write)
+		s.servePrimaryKey(reqID, body, write)
 	case opSetPrimaryKey:
-		sc.s.serveSetPrimaryKey(reqID, body, write)
+		s.serveSetPrimaryKey(reqID, body, write)
 	case opInsertSelect:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, false)
+		s.serveInsertSelect(ctx, reqID, body, priv, write, false)
 	case opInsertSelectExpr:
-		sc.s.serveInsertSelect(ctx, reqID, body, priv, write, true)
+		s.serveInsertSelect(ctx, reqID, body, priv, write, true)
 	case opInsertRows:
-		sc.s.serveInsertRows(ctx, reqID, body, priv, write)
+		s.serveInsertRows(ctx, reqID, body, priv, write)
 	case opQueryKeys:
-		sc.s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
+		s.streamQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opTxnQuery:
-		sc.s.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
+		sc.streamTxnQuery(ctx, reqID, body, priv, write, qlog)
 	case opTxnQueryKeys:
-		sc.s.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
+		sc.streamTxnQueryKeys(ctx, reqID, body, priv, write, qlog)
 	case opWatchStop:
 		sc.stopWatch(body.u64())
 		write(resp(reqID, stOK))
+	case opSetRole:
+		write(sc.setRole(reqID, body)) // only reached by a caller that bypasses the read loop
 	default:
-		write(sc.s.handle(sc, reqID, o, body, priv, sc.opts.authz()))
+		write(s.handle(ctx, sc, reqID, o, body, priv, sc.opts.authz()))
 	}
 }
 
@@ -1085,6 +1239,26 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 	var seq iter.Seq[db.WatchEvent]
 	var err error
 	priv := sc.opts.IncludePrivate
+	// Under TableAccess the decision the watch opens with is the one it streams under: it is read
+	// once here, and the watch ends at its next event once the table's Version moves on.
+	// A watch of a view is decided against its base table too (withViewBases).
+	access := sc.opts.TableAccess
+	var decided []string
+	var opened []TableAccess
+	if access != nil {
+		decided = withViewBases(sc.s.cat, []string{table})
+		decrypt := true
+		for _, t := range decided {
+			a := access(t)
+			if !a.Select {
+				write(respTableNotReadable(reqID, t, opWatch.String()))
+				return
+			}
+			decrypt = decrypt && a.Decrypt
+			opened = append(opened, a)
+		}
+		priv = priv || decrypt
+	}
 	switch ref := sc.s.resolveTable(table); ref.kind {
 	case kindTable, kindView:
 		if priv {
@@ -1107,16 +1281,32 @@ func (sc *serverConn) streamWatch(ctx context.Context, reqID uint64, r *reader, 
 		return
 	}
 	seesSystem := sc.opts.authz().seesSystemKeys()
+	// Row-level security is bound when the watch opens, as every other decision here is: a change
+	// to the policies moves the table's Version, which ends the watch below.
+	rows := readRows(access, table)
 	for ev := range seq {
 		if !seesSystem && db.IsSystemKey(ev.Key) {
 			continue
 		}
+		for i, t := range decided {
+			if now := access(t); now.Version != opened[i].Version || !now.Select {
+				write(respErr(reqID, accessChangedMsg(t)))
+				return
+			}
+		}
+		if rows != nil && ev.Kind == db.WatchUpsert && !rows.admits(phaseSelect, ev.Ad) {
+			// A row the policies do not admit is delivered as a delete of its key, so one that
+			// leaves the subscriber's view disappears from its copy. Deletes go out for every key
+			// (no per-watch record of what was delivered), so a subscriber may see the delete of a
+			// key it never saw.
+			ev.Kind, ev.Ad = db.WatchDelete, nil
+		}
 		b := putU8(respHead(reqID, stStream), byte(ev.Kind))
 		b = putStr(b, ev.Key)
 		if wireForm {
-			b = putBytes(b, watchAdWire(ev.Ad, sc.opts.IncludePrivate))
+			b = putBytes(b, watchAdWire(ev.Ad, priv))
 		} else if ev.Ad != nil {
-			b = putStr(b, adString(ev.Ad, sc.opts.IncludePrivate))
+			b = putStr(b, adString(ev.Ad, priv))
 		} else {
 			b = putStr(b, "")
 		}
@@ -1172,6 +1362,9 @@ func (s *Server) streamQueryKeys(ctx context.Context, reqID uint64, r *reader, i
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 	d, ok := s.tableOr(reqID, opQueryKeys, table, write)
 	if !ok {
 		return
@@ -1211,6 +1404,9 @@ func (s *Server) streamQuery(ctx context.Context, reqID uint64, r *reader, inclu
 		return
 	}
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
+		return
+	}
+	if !scoped(ctx, reqID, table, &constraint, write) {
 		return
 	}
 	d, ok := s.tableOr(reqID, opQuery, table, write)
@@ -1296,6 +1492,9 @@ func (s *Server) streamQueryAsOf(ctx context.Context, reqID uint64, r *reader, i
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 	d, ok := s.tableOr(reqID, opQueryAsOf, table, write)
 	if !ok {
 		return
@@ -1346,6 +1545,26 @@ func (s *Server) streamMatchSorted(ctx context.Context, reqID uint64, r *reader,
 	if !includePrivate {
 		matchSorted = d.MatchSortedRedacted
 	}
+	if rs := rowsFor(ctx, table); rs != nil {
+		// Under row-level security the slots are ranked among those the read policies admit:
+		// the policy rides as the resource-side filter, so LIMIT counts admitted slots.
+		filtered := d.MatchSortedRankedFiltered
+		if !includePrivate {
+			filtered = d.MatchSortedRankedFilteredRedacted
+		}
+		where := rs.where(phaseSelect)
+		matchSorted = func(job *classad.ClassAd, limit int) []*classad.ClassAd {
+			ranked, err := filtered(job, where, limit)
+			if err != nil {
+				return nil
+			}
+			out := make([]*classad.ClassAd, len(ranked))
+			for i := range ranked {
+				out[i] = ranked[i].Ad
+			}
+			return out
+		}
+	}
 	for _, ad := range matchSorted(job, int(limit)) {
 		// The ranking is done; rendering each match to text is the work left to stop.
 		if cancelled(ctx) {
@@ -1385,9 +1604,13 @@ func (s *Server) streamOrdered(ctx context.Context, reqID uint64, r *reader, inc
 		}
 		ordered = d.OrderedRedacted // read with no key rather than decrypt-then-filter
 	}
+	rs := rowsFor(ctx, table)
 	for oa := range ordered(int(index), partition, db.OrderCursor{}) {
 		if cancelled(ctx) {
 			return
+		}
+		if rs != nil && !rs.admits(phaseSelect, oa.Ad) {
+			continue // an ordered partition carries no constraint, so the read policies filter here
 		}
 		b := putU64(respHead(reqID, stStream), oa.Signature)
 		b = putStr(b, adString(oa.Ad, includePrivate))
@@ -1398,7 +1621,7 @@ func (s *Server) streamOrdered(ctx context.Context, reqID uint64, r *reader, inc
 
 // handle executes one request and returns its response frame. includePrivate
 // controls whether ads returned by lookups carry their private attributes.
-func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePrivate bool, auth authz) []byte {
+func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op, r *reader, includePrivate bool, auth authz) []byte {
 	switch o {
 	case opBegin:
 		table := r.str()
@@ -1409,18 +1632,31 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !ok {
 			return respErr(reqID, "no such table: "+table)
 		}
-		id := s.nextID.Add(1)
 		// The transaction carries the session's entitlement, so every read through it -- opLookupAd,
 		// opTxnQuery -- reads with no key for an unprivileged session. Its SetAttribute and
 		// DeleteAttribute change only the attribute named and never open a sealed value (see
 		// db.DB.BeginRedacted).
+		priv := decryptOn(&sc.opts, table)
 		begin := d.Begin
-		if !sc.opts.IncludePrivate {
+		if !priv {
 			begin = d.BeginRedacted
 		}
-		st := &serverTxn{tx: begin(), table: table, conn: sc}
+		st := &serverTxn{tx: begin(), table: table, conn: sc.self(), acting: sc.acting, priv: priv}
+		if vc, isOverlay := s.cat.(*virtualCatalog); isOverlay {
+			if canon, v := vc.virtual(table); v {
+				// The materialized rows live as long as the transaction reading them.
+				st.table, st.virtual, st.release, st.priv = canon, true, vc.close, false
+				vc.kept = true
+			}
+		}
+		if sc.opts.TableAccess != nil && !st.virtual {
+			st.touched = make(map[string]uint8)
+			st.hidden = hiddenWriteCheck(sc.opts.TableAccess, sc.s.cat, st.table, priv, st)
+		}
 		st.lastTouch.Store(nowNano())
-		s.txns.Store(id, st)
+		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and
+		// the transaction must be found by the ops that follow, which run on the real one.
+		id := sc.s.storeTxn(st)
 		sc.addTxn(id)
 		return putU64(resp(reqID, stOK), id)
 
@@ -1478,7 +1714,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		// its own second call and its own concatenation.
 		//
 		// Views stay out: they have their own op (opListViews) and their own lifecycle.
-		names := mergeSorted(s.cat.Tables(), s.cat.ArchiveTables())
+		names := sc.listedTables(mergeSorted(s.cat.Tables(), s.cat.ArchiveTables()))
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -1511,7 +1747,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		return resp(reqID, stOK)
 
 	case opListViews:
-		names := s.cat.Views()
+		names := sc.listedViews(s.cat.Views())
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -1637,12 +1873,24 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 
 	case opCommit:
 		id := r.u64()
-		st, ok := s.take(id)
+		st, ok := sc.takeTxn(id)
 		if !ok {
 			return respErr(reqID, "no such transaction")
 		}
 		sc.removeTxn(id)
+		defer st.finish()
+		if st.virtual {
+			// Nothing was written through it (gateAccess); there is nothing to commit.
+			st.tx.Abort()
+			return resp(reqID, stOK)
+		}
 		if refused := sc.refuseCommit(reqID, st); refused != nil {
+			return refused
+		}
+		if refused := sc.refuseCommitAccess(reqID, st); refused != nil {
+			return refused
+		}
+		if refused := sc.refuseCommitRows(reqID, st); refused != nil {
 			return refused
 		}
 		// Consistent-HA routing: propose the accumulated writes through consensus (raft)
@@ -1674,11 +1922,18 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if r.err != nil {
 			return respBad(reqID)
 		}
-		st, ok := s.take(id)
+		st, ok := sc.takeTxn(id)
 		if !ok {
 			return respErr(reqID, "no such transaction")
 		}
 		sc.removeTxn(id)
+		defer st.finish()
+		if refused := sc.refuseCommitAccess(reqID, st); refused != nil {
+			return refused
+		}
+		if refused := sc.refuseCommitRows(reqID, st); refused != nil {
+			return refused
+		}
 		// Consensus routing has its own write path (the local txn is not the writer),
 		// so the in-txn marker does not apply; fall back to a plain proposed commit.
 		if s.propose != nil {
@@ -1728,20 +1983,24 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 
 	case opAbort:
 		id := r.u64()
-		if st, ok := s.take(id); ok {
+		if st, ok := sc.takeTxn(id); ok {
 			sc.removeTxn(id)
 			st.tx.Abort()
+			st.finish()
 		}
 		return resp(reqID, stOK)
 
 	case opNewAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, adText := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
 			}
 			if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			// Wire-native ingest: the ad arrived as text and is stored as wire bytes, so
 			// building an ast.ClassAd in between is pure overhead. NewClassAdOld declines
@@ -1766,7 +2025,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opNewAdBatch:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			n := r.i32()
 			if r.err != nil || n < 0 {
 				return respBad(reqID)
@@ -1785,6 +2044,11 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 				if msg := systemKeyRefusal("NewClassAd", key); msg != "" {
 					rejIdx = append(rejIdx, i)
 					rejMsg = append(rejMsg, msg)
+					continue
+				}
+				if st.hiddenWrite(key, false) {
+					rejIdx = append(rejIdx, i)
+					rejMsg = append(rejMsg, rowHiddenMsg(st.table, key))
 					continue
 				}
 				// As opNewAd: wire-native first, parse only where that declines -- which is
@@ -1814,13 +2078,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDestroyAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key := r.str()
 			if r.err != nil {
 				return respBad(reqID)
 			}
 			if msg := systemKeyRefusal("DestroyClassAd", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, true) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			st.wrote = true
 			st.tx.DestroyClassAd(key)
@@ -1829,13 +2096,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opSetAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name, expr := r.str(), r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
 			}
 			if msg := systemKeyRefusal("SetAttribute", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			st.wrote = true
 			if err := st.tx.SetAttribute(key, name, expr); err != nil {
@@ -1846,13 +2116,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opDeleteAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
 			}
 			if msg := systemKeyRefusal("DeleteAttribute", key); msg != "" {
 				return respErr(reqID, msg)
+			}
+			if st.hiddenWrite(key, false) {
+				return rowHiddenRefusal(reqID, st.table, key)
 			}
 			st.wrote = true
 			st.tx.DeleteAttribute(key, name)
@@ -1861,10 +2134,16 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAttr:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			key, name := r.str(), r.str()
 			if r.err != nil {
 				return respBad(reqID)
+			}
+			if rs := rowsFor(ctx, st.table); rs != nil {
+				// A row the read policies do not admit is not there for this session.
+				if ad, ok := st.tx.LookupClassAd(key); !ok || !rs.admits(phaseSelect, ad) {
+					return resp(reqID, stMissing)
+				}
 			}
 			v, ok := st.tx.LookupAttr(key, name)
 			if !ok {
@@ -1874,10 +2153,13 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		})
 
 	case opLookupAd:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte {
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte {
 			ad, ok := st.tx.LookupClassAd(r.str())
 			if !ok {
 				return resp(reqID, stMissing)
+			}
+			if rs := rowsFor(ctx, st.table); rs != nil && !rs.admits(phaseSelect, ad) {
+				return resp(reqID, stMissing) // not admitted: reads as not found
 			}
 			return putStr(resp(reqID, stOK), adString(ad, includePrivate))
 		})
@@ -1991,6 +2273,9 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if reset {
 			qs.reset()
 		}
+		if !auth.daemon && sc != nil {
+			sc.scopeQueryStats(&rep)
+		}
 		data, err := json.Marshal(rep)
 		if err != nil {
 			return respErr(reqID, err.Error())
@@ -2021,6 +2306,15 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !includePrivate {
 			deleteWhere = d.DeleteWhereRedacted
 		}
+		if rs := writeRows(ctx, table); rs != nil {
+			// Rows the DELETE policies do not admit are skipped, as PostgreSQL skips rows its
+			// DELETE cannot see.
+			c, err := conjoinWhere(rs.where(phaseDelete), constraint)
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			constraint = c
+		}
 		removed, err := deleteWhere(constraint)
 		if err != nil {
 			return respErr(reqID, err.Error())
@@ -2045,6 +2339,14 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		// catalog reported `.explain` on a history table as a nonexistent table -- while
 		// queries against it worked. Both types can explain. A view is not answered here,
 		// as in opDiag.
+		rs := rowsFor(ctx, table)
+		if rs != nil {
+			c, err := conjoinWhere(rs.where(phaseSelect), constraint) // the plan the read would run
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			constraint = c
+		}
 		var ex db.QueryExplain
 		var err error
 		switch ref := s.resolveTable(table); ref.kind {
@@ -2058,7 +2360,7 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}
-		data, err := json.Marshal(ex)
+		data, err := explainJSON(ex, table, rs)
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}
@@ -2095,7 +2397,18 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !includePrivate {
 			query = reqDB.QueryRedacted // which request matches, and the values baked into its plan
 		}
-		seq, err := query(orTrue(selector))
+		if rs := rowsFor(ctx, resTable); rs != nil {
+			tw, err := conjoinWhere(rs.where(phaseSelect), targetWhere)
+			if err != nil {
+				return respErr(reqID, err.Error())
+			}
+			targetWhere = tw
+		}
+		sel, err := scopedWhere(ctx, reqTable, orTrue(selector))
+		if err != nil {
+			return respErr(reqID, err.Error())
+		}
+		seq, err := query(sel)
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}
@@ -2107,7 +2420,11 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if job == nil {
 			return respErr(reqID, "no request ad matches "+selector)
 		}
-		data, err := json.Marshal(resDB.ExplainMatch(job, targetWhere))
+		mex := resDB.ExplainMatch(job, targetWhere)
+		if rowsFor(ctx, resTable) != nil || rowsFor(ctx, reqTable) != nil {
+			redactMatchExplain(&mex)
+		}
+		data, err := json.Marshal(mex)
 		if err != nil {
 			return respErr(reqID, err.Error())
 		}
@@ -2176,22 +2493,31 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 		if !ok {
 			return respErr(reqID, "no such archive: "+name)
 		}
+		if rs := writeRows(ctx, name); rs != nil {
+			ad, err := classad.ParseOld(adText)
+			if err != nil {
+				return respErr(reqID, refusalMsg(err))
+			}
+			if refused := rowWriteRefusal(reqID, name, phaseInsert, "", rs, ad); refused != nil {
+				return refused
+			}
+		}
 		if err := a.AppendOld(adText); err != nil {
 			return respErr(reqID, refusalMsg(err))
 		}
 		return resp(reqID, stOK)
 
 	case opArchiveAppendWire:
-		return s.archiveAppendWire(reqID, r)
+		return s.archiveAppendWire(ctx, reqID, r)
 
 	case opNewAdWire:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte { return s.newAdWire(reqID, r, st) })
 
 	case opNewAdBatchWire:
-		return s.withTxn(reqID, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
+		return sc.withTxn(reqID, o, r, func(st *serverTxn) []byte { return s.newAdBatchWire(reqID, r, st) })
 
 	case opArchiveList:
-		names := s.cat.ArchiveTables()
+		names := sc.listedTables(s.cat.ArchiveTables())
 		b := putI32(resp(reqID, stOK), int32(len(names)))
 		for _, n := range names {
 			b = putStr(b, n)
@@ -2216,20 +2542,24 @@ func (s *Server) handle(sc *serverConn, reqID uint64, o op, r *reader, includePr
 	return respBad(reqID)
 }
 
-// withTxn resolves the leading txnID field, locks the transaction (serializing
-// pipelined ops on it), and runs fn.
-func (s *Server) withTxn(reqID uint64, r *reader, fn func(*serverTxn) []byte) []byte {
+// withTxn resolves the leading txnID field to a transaction this connection began, locks it
+// (serializing pipelined ops on it), decides op o on it under TableAccess (txnAccessRefusal),
+// and runs fn.
+func (sc *serverConn) withTxn(reqID uint64, o op, r *reader, fn func(*serverTxn) []byte) []byte {
 	id := r.u64()
 	if r.err != nil {
 		return respBad(reqID)
 	}
-	st, ok := s.loadTxn(id)
+	st, ok := sc.loadTxn(id)
 	if !ok {
 		return respErr(reqID, "no such transaction")
 	}
 	st.lastTouch.Store(nowNano())
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if refused := sc.txnAccessRefusal(reqID, o, st); refused != nil {
+		return refused
+	}
 	return fn(st)
 }
 
@@ -2268,6 +2598,7 @@ func (sc *serverConn) abortTxns() {
 			st.mu.Lock()
 			st.tx.Abort()
 			st.mu.Unlock()
+			st.finish()
 		}
 	}
 }
@@ -2291,6 +2622,7 @@ func (s *Server) reapIdleTxns(maxIdle time.Duration) int {
 			taken.mu.Lock()
 			taken.tx.Abort()
 			taken.mu.Unlock()
+			taken.finish()
 			if taken.conn != nil {
 				taken.conn.removeTxn(id)
 			}
@@ -2329,9 +2661,10 @@ func (s *Server) StartTxnReaper(interval, maxIdle time.Duration) (stop func()) {
 	return stop
 }
 
-// record appends a write op to the transaction's batch when the server routes commits
-// through consensus (propose set); a no-op otherwise.
+// record notes a write op for the per-key write kinds (touch), and appends it to the
+// transaction's batch when the server routes commits through consensus (propose set).
 func (st *serverTxn) record(s *Server, op WriteOp) {
+	st.touch(op.Key, op.Kind)
 	if s.propose != nil {
 		st.batch = append(st.batch, op)
 	}
@@ -2347,6 +2680,51 @@ func (s *Server) loadTxn(id uint64) (*serverTxn, bool) {
 	}
 	st, ok := v.(*serverTxn)
 	return st, ok
+}
+
+// storeTxn registers st under a fresh id and returns it. Ids are random, so one names nothing
+// about how many transactions came before it; a collision with a live id draws again.
+func (s *Server) storeTxn(st *serverTxn) uint64 {
+	for {
+		id := newTxnID()
+		if _, taken := s.txns.LoadOrStore(id, st); !taken {
+			return id
+		}
+	}
+}
+
+// newTxnID is a random non-zero transaction id.
+func newTxnID() uint64 {
+	var b [8]byte
+	for {
+		_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error
+		if id := binary.LittleEndian.Uint64(b[:]); id != 0 {
+			return id
+		}
+	}
+}
+
+// loadTxn returns the live transaction with this id when this connection began it. Another
+// connection's transaction is reported as absent, as an unknown id is: an id is only ever
+// meaningful on the connection it was handed to.
+func (sc *serverConn) loadTxn(id uint64) (*serverTxn, bool) {
+	st, ok := sc.s.loadTxn(id)
+	if !ok || st.conn != sc.self() || st.acting != sc.acting {
+		// A transaction is used under the identity that began it: one begun acting for a
+		// user is not there for the connection's own requests, nor for another user's.
+		return nil, false
+	}
+	return st, true
+}
+
+// takeTxn removes and returns the transaction with this id, for Commit and Abort, when this
+// connection began it; another connection's is left alone and reported as absent.
+func (sc *serverConn) takeTxn(id uint64) (*serverTxn, bool) {
+	st, ok := sc.loadTxn(id)
+	if !ok || !sc.s.txns.CompareAndDelete(id, st) {
+		return nil, false
+	}
+	return st, true
 }
 
 // take removes and returns a transaction (for commit/abort).

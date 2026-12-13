@@ -106,6 +106,10 @@ func (c *Client) WatchWireTable(ctx context.Context, table string, cursor []byte
 						return
 					}
 					_, st, b, ok := respHeader(frame)
+					if ok && st == stErr {
+						stop() // the server ended the watch; see WatchTable
+						return
+					}
 					if !ok || st != stStream {
 						continue
 					}

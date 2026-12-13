@@ -277,6 +277,9 @@ func (s *Server) streamTopKRows(ctx context.Context, reqID uint64, r *reader, in
 			}
 		}
 	}
+	if !scoped(ctx, reqID, table, &constraint, write) {
+		return
+	}
 
 	ref := s.resolveTable(table)
 	var rows []db.TopKRowsWireGroup

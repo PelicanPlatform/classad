@@ -643,7 +643,7 @@ func TestReplyWriterFailsTheRequestOnce(t *testing.T) {
 			}
 			return nil
 		}}
-		sc := &serverConn{s: &Server{}, conn: conn}
+		sc := &serverConn{s: &Server{}, connState: &connState{conn: conn}}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		rw := &reqWriter{sc: sc, reqID: 7, cancel: cancel}
@@ -688,7 +688,7 @@ func TestReplyWriterFailsTheRequestOnce(t *testing.T) {
 			}
 			return nil
 		}}
-		sc := &serverConn{s: &Server{}, conn: conn}
+		sc := &serverConn{s: &Server{}, connState: &connState{conn: conn}}
 		sc.send(big(9), nil)
 		if got, want := fmt.Sprint(conn.framesOf(9)), fmt.Sprint([]int32{stErr, stStreamEnd}); got != want {
 			t.Fatalf("wrote %s, want %s", got, want)
@@ -704,7 +704,7 @@ func TestReplyWriterFailsTheRequestOnce(t *testing.T) {
 			}
 			return nil
 		}}
-		sc := &serverConn{s: &Server{}, conn: conn}
+		sc := &serverConn{s: &Server{}, connState: &connState{conn: conn}}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		rw := &reqWriter{sc: sc, reqID: 7, cancel: cancel}

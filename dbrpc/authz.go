@@ -144,3 +144,14 @@ func (a authz) authorizeAdmin(action string) error {
 	}
 	return a.require(fmt.Sprintf("admin action %q", action), need)
 }
+
+// boundActing bounds the options a request acting for a user runs under (ServeOptions.Act) by its
+// connection's own, whatever the embedder answered: never Privileged and never served private
+// attributes through IncludePrivate (TableAccess's Decrypt still applies), ReadOnly when the
+// connection is, and Administrator only when both are.
+func boundActing(opts, conn *ServeOptions) {
+	opts.Privileged = false
+	opts.IncludePrivate = false
+	opts.ReadOnly = opts.ReadOnly || conn.ReadOnly
+	opts.Administrator = opts.Administrator && conn.Administrator
+}

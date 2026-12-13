@@ -3,6 +3,7 @@ package dbrpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 
@@ -106,6 +107,9 @@ func (s *Server) serveInsertRows(ctx context.Context, reqID uint64, r *reader, i
 		return
 	}
 
+	if !scoped(ctx, reqID, source, &constraint, write) {
+		return
+	}
 	rows, srcSealed, err := s.scanForCopy(reqID, source, constraint, includePrivate, write)
 	if err != nil {
 		return // scanForCopy already answered
@@ -117,6 +121,38 @@ func (s *Server) serveInsertRows(ctx context.Context, reqID uint64, r *reader, i
 			write(respErr(reqID, sealErr.Error()))
 			return
 		}
+	}
+	if rs := writeRows(ctx, target); rs != nil {
+		// Under the target's row-level security every row is judged inside the transaction
+		// that writes it, against the row its key holds in that transaction (writeRowsChecked).
+		// The rows are held for that, as CopyRowsInto holds them until it commits, and the same
+		// row limit applies.
+		spec := db.CopySpec{Attrs: attrs, Names: names}
+		if verr := spec.Validate(); verr != nil {
+			write(respErr(reqID, verr.Error()))
+			return
+		}
+		maxRows := rowCopyMaxRows
+		var held []*classad.ClassAd
+		for src := range rows {
+			if ctx.Err() != nil {
+				write(respErr(reqID, "copy: cancelled; nothing was written"))
+				return
+			}
+			if len(held) >= maxRows {
+				write(respErr(reqID, fmt.Sprintf("copy: more than %d rows match; narrow it with a WHERE "+
+					"clause and copy in parts (the parts compose, because each row's key comes from the row)", maxRows)))
+				return
+			}
+			held = append(held, copyProjection(src, attrs, names))
+		}
+		n, refused := writeRowsChecked(reqID, target, targetRef.db, held, rs, decryptOnCtx(ctx, target, includePrivate))
+		if refused != nil {
+			write(refused)
+			return
+		}
+		write(putU64(resp(reqID, stOK), uint64(n)))
+		return
 	}
 
 	n, err := targetRef.db.CopyRowsInto(rows, db.CopySpec{Attrs: attrs, Names: names},
@@ -224,3 +260,7 @@ func concatAds(a, b iter.Seq[*classad.ClassAd]) iter.Seq[*classad.ClassAd] {
 		}
 	}
 }
+
+// rowCopyMaxRows bounds the rows a row copy under the target's row-level security holds: the
+// store's own copy limit (tests lower it).
+var rowCopyMaxRows = db.DefaultCopyLimits().MaxRows

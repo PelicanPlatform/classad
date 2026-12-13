@@ -21,6 +21,8 @@ import (
 //   - ErrTableReadOnly (a *ServerError): the table belongs to another writer on the
 //     server, so this connection may read it but not modify it. Deterministic; do not
 //     retry.
+//   - ErrTableNotReadable (a *ServerError): this connection may not read the table
+//     (ServeOptions.TableAccess). Deterministic; do not retry.
 //   - ErrSystemKey (a *ServerError): a write named a system key (db.SystemKey), which only
 //     the server writes (CommitIdempotent's marker among them). Deterministic; do not retry.
 //   - ErrInternal (a *ServerError): serving the request panicked -- a server bug. The
@@ -81,6 +83,12 @@ func (e *ServerError) Is(target error) bool {
 	switch target {
 	case ErrTableReadOnly:
 		return strings.HasPrefix(e.Msg, readOnlyTablePrefix)
+	case ErrActingUserRefused:
+		return isActingRefusedMsg(e.Msg)
+	case ErrRowPolicy:
+		return isRowPolicyMsg(e.Msg)
+	case ErrTableNotReadable:
+		return strings.HasPrefix(e.Msg, notReadableTablePrefix)
 	case ErrArchiveTable:
 		return strings.HasPrefix(e.Msg, archiveTablePrefix)
 	case ErrCursorExpired:
@@ -144,6 +152,12 @@ func refusalMsg(err error) string {
 // as a mirror of another store. It arrives as a *ServerError and, like every ServerError,
 // is deterministic: replaying the write fails the same way, so surface it, never retry.
 var ErrTableReadOnly = errors.New("dbrpc: table is read-only")
+
+// ErrTableNotReadable reports that the server refused to read a table this connection holds
+// no Select on (ServeOptions.TableAccess). It arrives as a *ServerError; a client that predates
+// it sees that *ServerError, which is likewise deterministic: replaying the read fails the same
+// way, so surface it, never retry.
+var ErrTableNotReadable = errors.New("dbrpc: table is not readable")
 
 // ErrArchiveTable reports that the named table exists and is an append-only archive, and
 // that the op the caller used does not serve one. It arrives as a *ServerError whose

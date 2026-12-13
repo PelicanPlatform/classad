@@ -109,8 +109,11 @@ func adminRemovesData(action string) bool {
 // ops are gated as they arrive, so this only trips when TableWritable changed its answer
 // after writes were accepted -- without it those buffered writes would land on a table the
 // owner had already taken over. A transaction with no writes (a read snapshot) commits.
+//
+// Under TableAccess the writes a transaction carries are row writes, decided by
+// refuseCommitAccess instead, so this does not apply.
 func (sc *serverConn) refuseCommit(reqID uint64, st *serverTxn) []byte {
-	if sc.opts.TableWritable == nil {
+	if sc.opts.TableWritable == nil || sc.opts.TableAccess != nil {
 		return nil
 	}
 	st.mu.Lock()

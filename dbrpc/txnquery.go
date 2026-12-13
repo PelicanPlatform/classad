@@ -63,7 +63,7 @@ func txnReadErr(err error) error {
 
 // streamTxnQuery is the server side of opTxnQuery: the transaction's own view of a
 // constraint query, streamed like opQuery.
-func (s *Server) streamTxnQuery(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
+func (sc *serverConn) streamTxnQuery(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
 	start := time.Now()
 	id := r.u64()
 	limit := int(r.i32())
@@ -75,7 +75,7 @@ func (s *Server) streamTxnQuery(ctx context.Context, reqID uint64, r *reader, in
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
-	s.withTxnStream(reqID, id, write, func(st *serverTxn) {
+	sc.withTxnStream(reqID, opTxnQuery, id, write, func(st *serverTxn) {
 		// Logged like the connection-level query it mirrors, and under the transaction's
 		// own table -- a scan is a scan whether or not a transaction's write buffer is
 		// overlaid on it, and a writer that reads its staged rows back with an expensive
@@ -86,6 +86,9 @@ func (s *Server) streamTxnQuery(ctx context.Context, reqID uint64, r *reader, in
 				qlog(QueryLog{Op: "TxnQuery", Table: st.table, Constraint: constraint,
 					Limit: limit, Rows: n, Duration: time.Since(start)})
 			}()
+		}
+		if !scoped(ctx, reqID, st.table, &constraint, write) {
+			return
 		}
 		seq, err := st.tx.Query(constraint)
 		if err != nil {
@@ -107,7 +110,7 @@ func (s *Server) streamTxnQuery(ctx context.Context, reqID uint64, r *reader, in
 }
 
 // streamTxnQueryKeys is the server side of opTxnQueryKeys.
-func (s *Server) streamTxnQueryKeys(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
+func (sc *serverConn) streamTxnQueryKeys(ctx context.Context, reqID uint64, r *reader, includePrivate bool, write func([]byte), qlog func(QueryLog)) {
 	start := time.Now()
 	id := r.u64()
 	constraint := r.str()
@@ -118,13 +121,16 @@ func (s *Server) streamTxnQueryKeys(ctx context.Context, reqID uint64, r *reader
 	if refusePrivateConstraint(reqID, constraint, includePrivate, write) {
 		return
 	}
-	s.withTxnStream(reqID, id, write, func(st *serverTxn) {
+	sc.withTxnStream(reqID, opTxnQueryKeys, id, write, func(st *serverTxn) {
 		n := 0
 		if qlog != nil {
 			defer func() {
 				qlog(QueryLog{Op: "TxnQueryKeys", Table: st.table, Constraint: constraint,
 					Rows: n, Duration: time.Since(start)})
 			}()
+		}
+		if !scoped(ctx, reqID, st.table, &constraint, write) {
+			return
 		}
 		seq, err := st.tx.KeysWhere(constraint)
 		if err != nil {
@@ -148,8 +154,8 @@ func (s *Server) streamTxnQueryKeys(ctx context.Context, reqID uint64, r *reader
 // ops write many. The lock is held for the whole stream because db.Txn is not safe for
 // concurrent use -- a write op pipelined onto the same transaction mid-scan would race
 // the scan's read of the write buffer.
-func (s *Server) withTxnStream(reqID, id uint64, write func([]byte), fn func(*serverTxn)) {
-	st, ok := s.loadTxn(id)
+func (sc *serverConn) withTxnStream(reqID uint64, o op, id uint64, write func([]byte), fn func(*serverTxn)) {
+	st, ok := sc.loadTxn(id)
 	if !ok {
 		write(respErr(reqID, "no such transaction"))
 		return
@@ -157,5 +163,9 @@ func (s *Server) withTxnStream(reqID, id uint64, write func([]byte), fn func(*se
 	st.lastTouch.Store(nowNano())
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if refused := sc.txnAccessRefusal(reqID, o, st); refused != nil {
+		write(refused)
+		return
+	}
 	fn(st)
 }
