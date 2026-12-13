@@ -176,11 +176,7 @@ func (sc *serverConn) view(user string) (*serverConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Never more than the connection itself, whatever the embedder answered.
-	opts.Privileged = false
-	opts.IncludePrivate = false
-	opts.ReadOnly = opts.ReadOnly || root.opts.ReadOnly
-	opts.Administrator = opts.Administrator && root.opts.Administrator
+	boundActing(&opts, &root.opts)
 	opts.Act = nil
 	opts.Peer = root.opts.Peer
 	if opts.QueryLog == nil {
