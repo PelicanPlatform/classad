@@ -576,6 +576,12 @@ func (sc *serverConn) writeKindRefusal(o op, table string) string {
 		if !a.Insert {
 			return "insert"
 		}
+	case opArchiveRotate:
+		if a.Rows != nil {
+			// Rotating removes the oldest segments, rows the session may not see among them, and
+			// answers how many it removed.
+			return "rotate under row-level security"
+		}
 	case opInsertSelect, opInsertSelectExpr, opInsertRows:
 		if !a.Insert {
 			return "insert"

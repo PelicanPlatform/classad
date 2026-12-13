@@ -129,6 +129,10 @@ type battery struct {
 	run     func(ctx context.Context) (string, error)
 }
 
+// badConstraint names the battery entries whose request carries a constraint that cannot combine
+// with the policies: any refusal is right, and an answer is wrong.
+var badConstraint = map[string]bool{}
+
 func TestRowSecurityBehaviour(t *testing.T) {
 	f := newMKFixture(t)
 	full := f.client(t, f.s.SessionAttrs())
@@ -414,12 +418,73 @@ func TestRowSecurityBehaviour(t *testing.T) {
 				GroupCols: []db.GroupCol{{Attr: "j.Tag"}}, Aggs: []db.AggSpec{{Func: db.AggCount, Arg: "*"}}}}))
 		}},
 	}
+	// The multi-arm and multi-constraint ops again, each with a constraint on the arm under
+	// policies that does not combine with them: refused, never answered with any arm unscoped.
+	const escape = `true) || (true`
+	withLeft := func(spec db.JoinSpec, c string) db.JoinSpec {
+		spec.Left.Constraint = c
+		return spec
+	}
+	withRight := func(spec db.JoinSpec, c string) db.JoinSpec { // band: mk is the right arm
+		spec.Right.Constraint = c
+		return spec
+	}
+	ops = append(ops,
+		battery{name: "Join refused", run: func(ctx context.Context) (string, error) {
+			return str(full.JoinRows(ctx, JoinRequest{Spec: withLeft(join, escape)}))
+		}},
+		battery{name: "JoinWire refused", run: func(ctx context.Context) (string, error) {
+			return wire(func(y func([]byte) bool) error {
+				return full.JoinWire(ctx, JoinRequest{Spec: withLeft(join, escape)}, true, y)
+			})
+		}},
+		battery{name: "JoinChain refused", run: func(ctx context.Context) (string, error) {
+			return str(full.JoinRows(ctx, JoinRequest{Spec: withLeft(chain, escape)}))
+		}},
+		battery{name: "JoinBand refused", run: func(ctx context.Context) (string, error) {
+			return str(full.JoinRows(ctx, JoinRequest{Spec: withRight(band, escape)}))
+		}},
+		battery{name: "JoinBandWire refused", run: func(ctx context.Context) (string, error) {
+			return wire(func(y func([]byte) bool) error {
+				return full.JoinWire(ctx, JoinRequest{Spec: withRight(band, escape)}, true, y)
+			})
+		}},
+		battery{name: "JoinExplain refused", run: func(ctx context.Context) (string, error) {
+			return str(full.ExplainJoin(ctx, JoinRequest{Spec: withLeft(join, escape)}))
+		}},
+		battery{name: "JoinAgg refused", run: func(ctx context.Context) (string, error) {
+			return str(full.JoinAggregate(ctx, JoinAggRequest{Spec: db.JoinAggSpec{Join: withLeft(join, escape),
+				GroupCols: []db.GroupCol{{Attr: "j.Tag"}}, Aggs: []db.AggSpec{{Func: db.AggCount, Arg: "*"}}}}))
+		}},
+		battery{name: "MatchTables refused", run: func(ctx context.Context) (string, error) {
+			return str(full.MatchTables(ctx, "mk", "mkusers", "K", escape, "", 100, nil))
+		}},
+		battery{name: "MatchTables resource refused", run: func(ctx context.Context) (string, error) {
+			return str(full.MatchTables(ctx, "mkusers", "mk", "Owner", "true", escape, 100, nil))
+		}},
+		battery{name: "MatchExplain refused", run: func(ctx context.Context) (string, error) {
+			return str(full.MatchExplain(ctx, "mkusers", "true", "mk", escape))
+		}},
+		battery{name: "InsertRows source refused", run: func(ctx context.Context) (string, error) {
+			_, err := full.InsertRows(ctx, "mkpk", "mk", escape, nil, nil)
+			return f.dump(t, "mkpk"), err
+		}},
+		battery{name: "Join inf literal", run: func(ctx context.Context) (string, error) {
+			return str(full.JoinRows(ctx, JoinRequest{Spec: withLeft(join, `1e999 > 0`)}))
+		}},
+	)
+	for _, n := range []string{"Join refused", "JoinWire refused", "JoinChain refused", "JoinBand refused", "JoinBandWire refused", "JoinExplain refused", "JoinAgg refused", "MatchTables refused", "MatchTables resource refused", "MatchExplain refused", "InsertRows source refused"} {
+		badConstraint[n] = true
+	}
 	for _, b := range ops {
 		t.Run(b.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			out, err := b.run(ctx)
 			switch {
+			case badConstraint[b.name] && err == nil:
+				t.Fatalf("%s: answered %.200s, want a refusal", b.name, out)
+			case badConstraint[b.name]:
 			case b.refused && !errors.Is(err, ErrTableNotReadable):
 				t.Fatalf("%s: err = %v, want a refusal under row-level security", b.name, err)
 			case b.refused:

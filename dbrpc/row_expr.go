@@ -3,6 +3,7 @@ package dbrpc
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,7 +76,10 @@ func conjoinWhere(policy, constraint string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bad constraint %q: %w", c, err)
 	}
-	combined := printExpr(andExpr(pAST, cAST))
+	// The constraint is kept as the client wrote it -- reprinting it could change it (a real too
+	// large for a float64 parses as +Inf, which has no literal) -- and the combined text is parsed
+	// back and checked to be exactly the policy and that constraint.
+	combined := "(" + printExpr(pAST) + ") && (" + c + ")"
 	back, err := parseOne(combined)
 	if err != nil {
 		return "", fmt.Errorf("bad constraint %q: %w", c, err)
@@ -220,8 +224,13 @@ func literalNode(n ast.Expr) bool {
 func printExpr(n ast.Expr) string {
 	switch x := n.(type) {
 	case *ast.RealLiteral:
+		if math.IsInf(x.Value, 0) || math.IsNaN(x.Value) {
+			// No literal spells it. A policy holding one cannot be stored (the embedder refuses
+			// it); printed here, it reads as error, which admits nothing.
+			return "error"
+		}
 		s := strconv.FormatFloat(x.Value, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".eEn") { // NaN and Inf print as words
+		if !strings.ContainsAny(s, ".eE") {
 			s += ".0"
 		}
 		return s

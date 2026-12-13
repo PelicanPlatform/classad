@@ -880,32 +880,37 @@ func copyProjection(src *classad.ClassAd, attrs, names []string) *classad.ClassA
 // scopeJoin holds every arm of spec to the read policies of its table: each side's constraint
 // is conjoined with them, so a row its table's policies do not admit takes no part in the join.
 func scopeJoin(ctx context.Context, spec *db.JoinSpec) error {
-	side := func(s *db.JoinSide) error {
-		if s.Table == "" || rowsFor(ctx, s.Table) == nil {
-			return nil
-		}
-		c, err := scopedWhere(ctx, s.Table, s.Constraint)
-		if err != nil {
-			return err
-		}
-		s.Constraint = c
-		return nil
-	}
-	if err := side(&spec.Left); err != nil {
-		return err
-	}
-	if err := side(&spec.Right); err != nil {
-		return err
-	}
+	// Every arm is decided before any is changed, and a refusal leaves every arm under the
+	// policies admitting nothing: a caller that went on regardless would read no row.
+	sides := []*db.JoinSide{&spec.Left, &spec.Right}
 	if len(spec.Steps) > 0 {
 		spec.Steps = slices.Clone(spec.Steps)
 		for i := range spec.Steps {
-			if err := side(&spec.Steps[i].Side); err != nil {
-				return err
-			}
+			sides = append(sides, &spec.Steps[i].Side)
 		}
 	}
-	return nil
+	scopedC := make([]string, len(sides))
+	var refused error
+	for i, s := range sides {
+		scopedC[i] = s.Constraint
+		if s.Table == "" || rowsFor(ctx, s.Table) == nil {
+			continue
+		}
+		c, err := scopedWhere(ctx, s.Table, s.Constraint)
+		if err != nil && refused == nil {
+			refused = err
+		}
+		scopedC[i] = c
+	}
+	for i, s := range sides {
+		switch {
+		case refused != nil && s.Table != "" && rowsFor(ctx, s.Table) != nil:
+			s.Constraint = rowFalse
+		case refused == nil:
+			s.Constraint = scopedC[i]
+		}
+	}
+	return refused
 }
 
 // --- writes to rows the session cannot see ---
@@ -915,11 +920,26 @@ func scopeJoin(ctx context.Context, spec *db.JoinSpec) error {
 // not admit it to SELECT and to UPDATE (DELETE for a destroy) -- as PostgreSQL's UPDATE and
 // DELETE never reach a row their policies hide. Otherwise the transaction could write a hidden
 // row and read its own write back. The row is read as the session reads it.
-func hiddenWriteCheck(access func(string) TableAccess, cat Catalog, table string, priv bool) func(string, bool) bool {
+//
+// The row is judged twice: as committed now, and as the transaction's own snapshot holds it. The
+// transaction reads at its snapshot, so a row deleted (or changed out of the session's view) since
+// the snapshot was taken would otherwise be written as an insert and then read back with its old
+// attributes beneath the new ones. The snapshot image is judged only on the transaction's first
+// write to the key; after that the transaction's view of the key is its own writes.
+func hiddenWriteCheck(access func(string) TableAccess, cat Catalog, table string, priv bool, st *serverTxn) func(string, bool) bool {
 	return func(key string, destroy bool) bool {
 		rs := access(table).Rows
 		if rs == nil {
 			return false
+		}
+		phase := phaseUpdateUsing
+		if destroy {
+			phase = phaseDelete
+		}
+		if st != nil && st.touched != nil && st.touched[key] == 0 {
+			if snap, ok := st.tx.LookupClassAd(key); ok && !rs.admits(phase, snap) {
+				return true
+			}
 		}
 		d, ok := cat.Table(table)
 		if !ok {
@@ -934,10 +954,7 @@ func hiddenWriteCheck(access func(string) TableAccess, cat Catalog, table string
 		if !existed {
 			return false // an insert: its row is judged at Commit
 		}
-		if destroy {
-			return !rs.admits(phaseDelete, old)
-		}
-		return !rs.admits(phaseUpdateUsing, old)
+		return !rs.admits(phase, old)
 	}
 }
 

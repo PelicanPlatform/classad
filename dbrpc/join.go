@@ -275,7 +275,10 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 	if refusePrivateJoinRef(reqID, jr.Spec, includePrivate, write) {
 		return
 	}
-	scopeJoin(ctx, &jr.Spec)
+	if err := scopeJoin(ctx, &jr.Spec); err != nil {
+		write(respErr(reqID, err.Error()))
+		return
+	}
 
 	jc, ok := s.cat.(joinCatalog)
 	if !ok || !joinCatalogServes(s.cat, layout) {

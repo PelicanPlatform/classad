@@ -1651,7 +1651,7 @@ func (s *Server) handle(ctx context.Context, sc *serverConn, reqID uint64, o op,
 		}
 		if sc.opts.TableAccess != nil && !st.virtual {
 			st.touched = make(map[string]uint8)
-			st.hidden = hiddenWriteCheck(sc.opts.TableAccess, sc.s.cat, st.table, priv)
+			st.hidden = hiddenWriteCheck(sc.opts.TableAccess, sc.s.cat, st.table, priv, st)
 		}
 		st.lastTouch.Store(nowNano())
 		// The connection's server, not s: s is an overlay when table is virtual (gateAccess), and

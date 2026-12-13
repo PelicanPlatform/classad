@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/collections"
 	"github.com/PelicanPlatform/classad/db"
 )
@@ -325,5 +327,163 @@ func TestRowSecurityHiddenTargetRow(t *testing.T) {
 	want := rowHiddenMsg("tgt", keys[0])
 	if !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), "policy") || strings.Contains(err.Error(), "update") {
 		t.Fatalf("copy over a hidden target row: %q, want the generic %q", err, want)
+	}
+}
+
+// TestRowSecurityJoinArmsRefused: every op combining several arms or constraints refuses a
+// constraint that does not combine with an arm's policies, and with none refused runs each arm
+// under its policies -- including a constraint whose literal has no printed form (1e999 parses as
+// +Inf).
+func TestRowSecurityJoinArmsRefused(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	jobsUsers := func(left, right string) db.JoinSpec {
+		return db.JoinSpec{Kind: db.JoinInner,
+			Left:  db.JoinSide{Table: "jobs", Alias: "j", Constraint: left, Project: []string{"K", "Owner"}},
+			Right: db.JoinSide{Table: "users", Alias: "u", Constraint: right, Project: []string{"Owner", "Dept"}},
+			Cond:  []string{"j.Owner == u.Owner"}, Equi: []db.JoinEqui{{Left: "Owner", Right: "Owner"}}}
+	}
+	usersJobs := func(left, right string) db.JoinSpec { // jobs as a later arm
+		return db.JoinSpec{Left: db.JoinSide{Table: "users", Alias: "u", Constraint: left, Project: []string{"Owner", "Dept"}},
+			Steps: []db.JoinStep{{Kind: db.JoinInner, Side: db.JoinSide{Table: "jobs", Alias: "j", Constraint: right, Project: []string{"K", "Owner"}},
+				Cond: []string{"j.Owner == u.Owner"}, Equi: []db.JoinEqui{{Left: "Owner", Right: "Owner"}}}}}
+	}
+	visible := 0
+	for _, r := range rlsRows() {
+		if rlsVisible(r) {
+			visible++
+		}
+	}
+	type run func(spec db.JoinSpec) (int, error)
+	runs := map[string]run{
+		"Join": func(spec db.JoinSpec) (int, error) {
+			rows, err := f.subject.JoinRows(ctx, JoinRequest{Spec: spec})
+			return len(rows), err
+		},
+		"JoinWire": func(spec db.JoinSpec) (int, error) {
+			n := 0
+			err := f.subject.JoinWire(ctx, JoinRequest{Spec: spec}, true, func([]byte) bool { n++; return true })
+			return n, err
+		},
+		"JoinExplain": func(spec db.JoinSpec) (int, error) {
+			_, err := f.subject.ExplainJoin(ctx, JoinRequest{Spec: spec})
+			return -1, err
+		},
+		"JoinAgg": func(spec db.JoinSpec) (int, error) {
+			rows, err := f.subject.JoinAggregate(ctx, JoinAggRequest{Spec: db.JoinAggSpec{Join: spec,
+				Aggs: []db.AggSpec{{Func: db.AggCount, Arg: "*"}}}})
+			if err != nil || len(rows) != 1 {
+				return 0, err
+			}
+			var n int
+			_, _ = fmt.Sscan(rows[0].Values[0], &n)
+			return n, nil
+		},
+	}
+	for name, r := range runs {
+		for shape, spec := range map[string]func(l, r string) db.JoinSpec{"jobs first": jobsUsers, "jobs later": usersJobs} {
+			jobsArm := func(c string) db.JoinSpec {
+				if shape == "jobs first" {
+					return spec(c, "")
+				}
+				return spec("", c)
+			}
+			// The arm under policies refuses a constraint that does not combine with them; an arm
+			// under none passes its constraint to the store as it would without policies.
+			for _, bad := range []string{`true) || (true`, `(true`} {
+				if n, err := r(jobsArm(bad)); err == nil {
+					t.Errorf("%s (%s), constraint %q on the jobs arm: answered %d, want a refusal", name, shape, bad, n)
+				}
+			}
+			n, err := r(jobsArm(`1e999 > 0`))
+			if err != nil {
+				t.Errorf("%s (%s) with 1e999 > 0: %v", name, shape, err)
+			} else if n >= 0 && n != visible {
+				t.Errorf("%s (%s) with 1e999 > 0: %d rows, want the %d visible ones", name, shape, n, visible)
+			}
+		}
+	}
+	// Matches: both sides' constraints.
+	for _, c := range [][2]string{{`true) || (true`, ""}, {"", `true) || (true`}} {
+		// jobs as the request side, then as the resource side: the side under policies refuses.
+		if _, err := f.subject.MatchTables(ctx, "jobs", "users", "K", orTrue(c[0]), "", 100, nil); c[0] != "" && err == nil {
+			t.Errorf("MatchTables with request constraint %q: want a refusal", c[0])
+		}
+		if _, err := f.subject.MatchTables(ctx, "users", "jobs", "Owner", "true", c[1], 100, nil); c[1] != "" && err == nil {
+			t.Errorf("MatchTables with resource constraint %q: want a refusal", c[1])
+		}
+		if _, err := f.subject.MatchExplain(ctx, "jobs", orTrue(c[0]), "users", ""); c[0] != "" && err == nil {
+			t.Errorf("MatchExplain with selector %q: want a refusal", c[0])
+		}
+		if _, err := f.subject.MatchExplain(ctx, "users", "true", "jobs", c[1]); c[1] != "" && err == nil {
+			t.Errorf("MatchExplain with resource constraint %q: want a refusal", c[1])
+		}
+	}
+	if rows, err := f.subject.QueryTable(ctx, "jobs", `1e999 > 0`, 0); err != nil || len(rows) != visible {
+		t.Errorf("query 1e999 > 0: %d rows %v, want %d", len(rows), err, visible)
+	}
+}
+
+// TestRowSecurityTxnSnapshotHidden: a transaction cannot write, and so read back, a row its own
+// snapshot holds but the session may not see -- one deleted since the snapshot, or one hidden at
+// the snapshot and visible now.
+func TestRowSecurityTxnSnapshotHidden(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	d, _ := f.cat.Table("jobs")
+	tx, err := f.subject.BeginTable(ctx, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Abort(ctx) }()
+	if _, err := tx.Query(ctx, "true", 0); err != nil { // pin the snapshot
+		t.Fatal(err)
+	}
+	w := d.Begin()
+	w.DestroyClassAd("j04") // bob's, hidden to alice
+	r := rlsRows()[21]      // j21: alice's, Hidden at the snapshot
+	r.hidden, r.prio = false, 99
+	w.NewClassAd(r.key, mustAd(t, r.text()))
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if ad, ok, _ := tx.LookupClassAd(ctx, "j21"); ok {
+		t.Fatalf("the transaction reads j21, hidden in its snapshot: %s", ad)
+	}
+	for _, key := range []string{"j04", "j21"} {
+		if err := tx.SetAttribute(ctx, key, "Owner", `"alice"`); !errors.Is(err, ErrRowPolicy) {
+			t.Errorf("SetAttribute on %s, hidden in the snapshot: %v, want a refusal", key, err)
+		}
+		_ = tx.SetAttribute(ctx, key, "Hidden", "false")
+		if ad, ok, _ := tx.LookupClassAd(ctx, key); ok {
+			t.Errorf("the snapshot row %s read back: %s", key, ad)
+		}
+	}
+	rows, err := tx.Query(ctx, `K == "j04" || K == "j21"`, 0)
+	if err != nil || len(rows) != 0 {
+		t.Errorf("transaction query of the snapshot rows: %v %v", rows, err)
+	}
+}
+
+// TestRowSecurityArchiveRotate: rotating an archive under row-level security is refused to a
+// subject (it removes rows the subject may not see and says how many).
+func TestRowSecurityArchiveRotate(t *testing.T) {
+	f := newRLSFixture(t)
+	ctx := context.Background()
+	if n, err := f.subject.ArchiveRotate(ctx, "jobsarch"); !errors.Is(err, ErrTableReadOnly) {
+		t.Fatalf("ArchiveRotate under policies: %d, %v; want a refusal", n, err)
+	}
+}
+
+// TestPrintExprNonFinite: a real with no literal prints as error (which admits nothing) rather
+// than as text the store would read as something else.
+func TestPrintExprNonFinite(t *testing.T) {
+	for _, v := range []float64{math.Inf(1), math.Inf(-1), math.NaN()} {
+		if got := printExpr(&ast.RealLiteral{Value: v}); got != "error" {
+			t.Errorf("printExpr(%v) = %q, want error", v, got)
+		}
+	}
+	if got := printExpr(&ast.RealLiteral{Value: 2}); got != "2.0" {
+		t.Errorf("printExpr(2.0) = %q", got)
 	}
 }
