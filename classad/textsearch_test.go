@@ -172,7 +172,13 @@ func TestParseTextQuerySubstring(t *testing.T) {
 		{`" *gone over "`, []TextTerm{{Tokens: []string{"gone", "over"}, Suffix: true}}},
 		// A * applies to the nearest token across separators; between words it is a separator.
 		{"*.edu", []TextTerm{{Tokens: []string{"edu"}, Suffix: true}}},
+		{".*edu", []TextTerm{{Tokens: []string{"edu"}, Suffix: true}}},
+		{"edu*.", []TextTerm{{Tokens: []string{"edu"}, Prefix: true}}},
+		{"@*wisc.edu.*", []TextTerm{{Tokens: []string{"wisc", "edu"}, Prefix: true, Suffix: true}}},
+		{" *edu", []TextTerm{{Tokens: []string{"edu"}, Suffix: true}}},
+		{".edu", []TextTerm{{Tokens: []string{"edu"}}}},
 		{"foo*bar", []TextTerm{{Tokens: []string{"foo", "bar"}}}},
+		{"*foo*bar*", []TextTerm{{Tokens: []string{"foo", "bar"}, Prefix: true, Suffix: true}}},
 		{"*Über*", []TextTerm{{Tokens: []string{"über"}, Prefix: true, Suffix: true}}},
 		// Terms with no token are dropped.
 		{"*", nil},
