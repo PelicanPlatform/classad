@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/vm"
 	"github.com/PelicanPlatform/classad/db"
@@ -290,7 +291,7 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 		if cancelled(ctx) {
 			return // client gone: stop the join
 		}
-		write(putStr(respHead(reqID, stStream), adString(ad, includePrivate)))
+		write(putStr(respHead(reqID, stStream), joinRowString(ad, includePrivate)))
 	}
 	// The statistics go out BEFORE whatever ends the stream, including before the error
 	// below: a client stops reading at an error, so a trailer written after one would never
@@ -305,6 +306,73 @@ func (s *Server) streamJoin(ctx context.Context, reqID uint64, r *reader, includ
 		return
 	}
 	write(respHead(reqID, stStreamEnd))
+}
+
+// joinRowString renders a joined row for the wire.
+//
+// A joined row's top-level attributes are the aliases, and each one's value is the ad its side
+// contributed -- so the private attributes of a side are one level down, where adString, which
+// withholds them from the top of an ad, does not look. Here they are withheld from each member
+// as they would be from the top of that side's own reply, which is also what opJoinWire does by
+// narrowing each side's projection, so the text and wire forms carry the same attributes.
+//
+// Only the members are redacted, not every ad nested anywhere: a value inside a member is the
+// value of one of that side's attributes, which is not private unless its name is, and a
+// nested ad reusing a private name for something else (a GPU's compute Capability) is data.
+func joinRowString(row *classad.ClassAd, includePrivate bool) string {
+	if includePrivate {
+		return row.StringWithPrivate()
+	}
+	node := row.AST()
+	if node == nil {
+		return row.String()
+	}
+	var out []*ast.AttributeAssignment // nil until a member is found to need redaction
+	for i, a := range node.Attributes {
+		v := a.Value
+		switch m := v.(type) {
+		case *ast.RecordLiteral:
+			if pub := publicMember(m.ClassAd); pub != m.ClassAd {
+				v = &ast.RecordLiteral{ClassAd: pub}
+			}
+		case *ast.ClassAd:
+			if pub := publicMember(m); pub != m {
+				v = pub
+			}
+		}
+		if v != a.Value && out == nil {
+			out = make([]*ast.AttributeAssignment, i, len(node.Attributes))
+			copy(out, node.Attributes[:i])
+		}
+		if out != nil {
+			out = append(out, &ast.AttributeAssignment{Name: a.Name, Value: v})
+		}
+	}
+	if out == nil {
+		return row.String()
+	}
+	return classad.FromAST(&ast.ClassAd{Attributes: out}).String()
+}
+
+// publicMember is m without its private attributes, or m itself when it has none.
+func publicMember(m *ast.ClassAd) *ast.ClassAd {
+	if m == nil {
+		return nil
+	}
+	for i, a := range m.Attributes {
+		if !classad.IsPrivateAttribute(a.Name) {
+			continue
+		}
+		kept := make([]*ast.AttributeAssignment, i, len(m.Attributes)-1)
+		copy(kept, m.Attributes[:i])
+		for _, b := range m.Attributes[i+1:] {
+			if !classad.IsPrivateAttribute(b.Name) {
+				kept = append(kept, b)
+			}
+		}
+		return &ast.ClassAd{Attributes: kept}
+	}
+	return m
 }
 
 // writeJoinStats sends the statistics trailer when the request asked for one. It is called at
