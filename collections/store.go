@@ -599,6 +599,9 @@ type Collection struct {
 	// never happen, and everything that rewrites a sealed segment relies on it.
 	collapseMu    sync.Mutex
 	collapseRetry map[string]struct{}
+	// collapseUnresolved holds keys whose chain would not materialize for a reason a retry cannot
+	// change (see rememberUnresolved). Guarded by collapseMu, as collapseRetry is.
+	collapseUnresolved map[string]struct{}
 	// regionCodecCache holds the dictionary-less codec a columnar block's regions are compressed
 	// with (see regionCodec). Created on first use and never swapped, so a block built at any point
 	// in this collection's life decodes with the same codec.

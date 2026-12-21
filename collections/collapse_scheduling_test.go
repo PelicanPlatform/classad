@@ -85,3 +85,112 @@ func TestPutSchedulesItsOwnCollapseDrain(t *testing.T) {
 		}
 	}
 }
+
+// A key whose chain has lost its whole record cannot be collapsed, and retrying it fixes nothing.
+// It used to go back on the retry set after every failure, and the retry set schedules a pass --
+// so every commit ran a collapse, each pass read the whole active segment three times per such
+// key looking for the missing record, and walked every active segment for good measure.
+func TestUnresolvableChainDoesNotCollapseEveryCommit(t *testing.T) {
+	const n, hot, batch, stranded = 3000, 300, 30, 3
+	s := openSteadyStore(t, n, hot, stranded)
+	defer s.c.Close()
+	c := s.c
+
+	// A pass that sees the stranded keys, as a seal or a rewrite would.
+	c.collapseLiveChains(true)
+	if got := c.UnresolvedCollapses(); got != stranded {
+		t.Fatalf("%d keys unresolved after a full pass, want %d", got, stranded)
+	}
+	c.collapseMu.Lock()
+	retry := len(c.collapseRetry)
+	c.collapseMu.Unlock()
+	if retry != 0 {
+		t.Fatalf("%d unresolvable keys were put on the retry set, which schedules a pass per commit", retry)
+	}
+
+	acts := func() []*segment {
+		out := make([]*segment, len(c.shards))
+		for i, sh := range c.shards {
+			sh.mu.RLock()
+			out[i] = sh.act
+			sh.mu.RUnlock()
+		}
+		return out
+	}
+	p0, a0 := collapsePasses.Load(), deltaActScans.Load()
+	seals := 0
+	for r := 0; r < 40; r++ {
+		before := acts()
+		s.commit(t, 2+r, r*batch, batch, hot)
+		for i, a := range acts() {
+			if a != before[i] {
+				seals++
+			}
+		}
+	}
+	passes, scans := collapsePasses.Load()-p0, deltaActScans.Load()-a0
+	if passes > int64(seals) {
+		t.Errorf("%d collapse passes over 40 commits and %d seals: unresolvable keys still schedule passes", passes, seals)
+	}
+	if seals == 0 && scans != 0 {
+		t.Errorf("%d active-segment scans over 40 commits that sealed nothing", scans)
+	}
+
+	// The next seal retries each of them once: one materialize, so at most one scan, per key.
+	c.shards[0].sealedPending.Store(true)
+	a0 = deltaActScans.Load()
+	c.collapseSealedChains()
+	if got := deltaActScans.Load() - a0; got > stranded {
+		t.Errorf("a seal pass scanned the active segment %d times for %d unresolvable keys", got, stranded)
+	}
+	if got := c.UnresolvedCollapses(); got != stranded {
+		t.Errorf("%d keys unresolved after the seal pass, want %d still remembered", got, stranded)
+	}
+}
+
+// A pass run only for a parked key must not collapse the chains open in the active segments:
+// those belong to their segment's seal, and collapsing them early writes a whole record per key
+// per commit.
+func TestParkedKeyPassLeavesActiveChainsOpen(t *testing.T) {
+	c, _ := openDelta(t, 16)
+	defer c.Close()
+
+	tx := c.Begin()
+	tx.Put([]byte("1.0"), jobAd(1, nil))
+	tx.Put([]byte("2.0"), jobAd(2, nil))
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("seed conflicted")
+	}
+	p := classad.New()
+	p.InsertAttr("JobStatus", int64(5))
+	tx = c.Begin()
+	tx.PatchAttrs([]byte("2.0"), p, nil)
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("patch conflicted")
+	}
+	if !c.endsInDelta([]byte("2.0")) {
+		t.Fatal("2.0 does not end in a delta: nothing for the test to watch")
+	}
+
+	c.rememberCollapse([]byte("1.0"))
+	for _, sh := range c.shards {
+		sh.sealedPending.Store(false)
+	}
+	p0 := collapsePasses.Load()
+	tx = c.Begin()
+	tx.Put([]byte("3.0"), jobAd(3, nil))
+	tx.Commit()
+	if collapsePasses.Load() == p0 {
+		t.Fatal("the parked key scheduled no pass")
+	}
+	if !c.endsInDelta([]byte("2.0")) {
+		t.Error("a pass for a parked key collapsed an open chain in the active segment")
+	}
+	got, ok := c.Get([]byte("2.0"))
+	if !ok {
+		t.Fatal("2.0 does not read")
+	}
+	if v, _ := got.EvaluateAttrInt("JobStatus"); v != 5 {
+		t.Errorf("2.0 JobStatus = %d, want 5", v)
+	}
+}
