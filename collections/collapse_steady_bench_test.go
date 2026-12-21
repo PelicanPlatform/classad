@@ -55,7 +55,7 @@ func openSteadyStore(tb testing.TB, n, hot, stranded int) *steadyStore {
 
 // strandDeltaBases leaves each key ending in a delta whose whole record is gone: the base is
 // written into a segment that holds nothing else live, the key is patched, and the segment --
-// now all superseded -- is reclaimed.
+// now all superseded -- is reclaimed as a build without keepDeltaChainVersions reclaimed it.
 func strandDeltaBases(tb testing.TB, c *Collection, keys [][]byte) {
 	tb.Helper()
 	filler := 0
@@ -118,10 +118,14 @@ func strandDeltaBases(tb testing.TB, c *Collection, keys [][]byte) {
 	if r := tx.Commit(); r.Conflicted() {
 		tb.Fatal("patch conflicted")
 	}
+	// The reclaim no longer unlinks a segment a live chain still reads; the stores this models
+	// were left by one that did.
+	reclaimIgnoresDeltaChains = true
 	reclaimed := 0
 	for _, sh := range c.shards {
 		reclaimed += c.reclaimDeadShard(sh)
 	}
+	reclaimIgnoresDeltaChains = false
 	lost := 0
 	for _, k := range keys {
 		if _, ok := c.Get(k); !ok {
