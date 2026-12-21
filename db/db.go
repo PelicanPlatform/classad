@@ -1937,6 +1937,10 @@ func LastNoBaseDetail() (versions int, chainBroken bool, sealedSkipped int) {
 	return collections.LastNoBaseDetail()
 }
 
+// DeltaChainGapsUnclosed reports how many delta reads were refused because the chain was missing a
+// version between its whole record and its newest. See collections.DeltaChainGapsUnclosed.
+func DeltaChainGapsUnclosed() int64 { return collections.DeltaChainGapsUnclosed() }
+
 // SealedProbesSkipped reports how many sealed-segment key probes were skipped because the
 // segment's key index is not built yet.
 func SealedProbesSkipped() int64 { return collections.SealedProbesSkipped() }

@@ -294,6 +294,9 @@ var (
 	// deltaChainGapScans counts delta reads whose versions did not join up and that read the
 	// active segment directly to find the rest (see deltaChainGap). Zero on a healthy store.
 	deltaChainGapScans atomic.Int64
+	// deltaChainGapsUnclosed counts delta reads refused because the gap stayed open after the
+	// active segment was read (failDeltaChainGap). Zero on a healthy store.
+	deltaChainGapsUnclosed atomic.Int64
 	// deltaActScans counts every direct read of the active segment a chain walk made, for either
 	// reason (no whole record found, or a gap). Each one is a linear pass over the write target, so
 	// it should be rare: on a healthy store the chain and the sealed probe find every version.
@@ -319,6 +322,11 @@ var (
 	// rebuilt (see resealSegmentsAs).
 	resealDroppedDeltas atomic.Int64
 )
+
+// DeltaChainGapsUnclosed reports, process-wide, how many delta reads were refused because a version
+// between the chain's whole record and its newest record could not be found (reason
+// "delta-chain-gap"). Zero on a healthy store; such a key reads as absent until it is written whole.
+func DeltaChainGapsUnclosed() int64 { return deltaChainGapsUnclosed.Load() }
 
 // DeltaAnomalies reports the three things that should all stay zero in a healthy delta store:
 // live deltas met by compaction, superseded deltas dropped from the travel window, and records
@@ -444,10 +452,14 @@ func deltaBase(vers []deltaVer) int {
 // not reach -- or it is a duplicate a crash recovery retired at its own sequence, which a second
 // look costs only time to rule out. The newest version needs no such check: it is the one the
 // caller found visible, by the same chain.
+//
+// A version recovery retired at its own sequence had its stamp rewritten, so it says nothing about
+// its successor and is not checked: with an unclosed gap now a read failure, checking it would
+// refuse a chain that merges correctly.
 func deltaChainGap(vers []deltaVer) bool {
 	for i := 0; i+1 < len(vers); i++ {
 		v, next := vers[i], vers[i+1].seq
-		if sup := recSuperseded(v.seg.data, v.off); next != v.seq && sup != next {
+		if sup := recSuperseded(v.seg.data, v.off); next != v.seq && sup != next && sup != v.seq {
 			return true
 		}
 	}
@@ -693,6 +705,13 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 			return nil, -1, failDeltaIndexPending
 		}
 		return nil, -1, failDeltaNoBase
+	}
+	if deltaChainGap(vers[base:]) {
+		// A version between the base and the newest is missing even after reading the active
+		// segment. Merging what was found serves an older state of the key as its current one:
+		// the newest whole record found need not be the key's newest whole record.
+		deltaChainGapsUnclosed.Add(1)
+		return nil, -1, failDeltaChainGap
 	}
 	return vers, base, failNone
 }
