@@ -1301,7 +1301,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 		}
 	}
 	// Rebuild the directory from every current record: destination live copies still
-	// current, plus current records in post-barrier segments (written during the copy).
+	// current, plus the records in post-barrier segments (written during the copy).
 	newDir := make(map[uint64]loc, sh.count)
 	count, sysCount := 0, 0
 	for i := range moved {
@@ -1331,14 +1331,24 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			if total == 0 {
 				break
 			}
-			if !recIsMarker(seg.data, o) && recSuperseded(seg.data, o) == seqMax {
+			// Every record, not only the current ones. A key written during the copy can have
+			// several versions here -- a whole record and the deltas over it -- and the bucket
+			// chain is the only route to them while this is the write target: the sealed probe
+			// skips the active segment. Linking just the current record to the directory cut it
+			// off from the versions behind it, so every read of the key, and its collapse at the
+			// next seal, fell back to reading the whole segment. In offset order each record
+			// links to the bucket's previous one, which ends the chain at the moved copies, as
+			// relinkActiveChains lays out the write target at open.
+			if !recIsMarker(seg.data, o) {
 				key := recKey(seg.data, o)
 				h := c.h.Hash(key)
 				setRecNext(seg.data, o, dirGetOr(newDir, h))
 				newDir[h] = loc{seg: seg.id, off: o}
-				count++
-				if isSystemKeyBytes(key) {
-					sysCount++
+				if recSuperseded(seg.data, o) == seqMax {
+					count++
+					if isSystemKeyBytes(key) {
+						sysCount++
+					}
 				}
 			}
 			off += int(total)

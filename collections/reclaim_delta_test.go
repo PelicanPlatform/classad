@@ -111,3 +111,65 @@ func TestReclaimKeepsTheBaseOfALiveDelta(t *testing.T) {
 		t.Errorf("JobStatus = %d after the collapse, want 4", v)
 	}
 }
+
+// A key written while compaction copies -- a whole record and deltas over it, all in the write
+// target -- must still be reachable along its bucket chain afterwards. The directory rebuild used
+// to link only each key's current record, cutting it off from the versions behind it; the sealed
+// probe skips the write target, so every read of such a key read the whole segment to find them.
+func TestCompactionKeepsChainsWrittenDuringTheCopy(t *testing.T) {
+	c, _ := openReclaimDelta(t)
+	defer c.Close()
+
+	const n = 300
+	// Rewriting half the keys leaves every segment half superseded: over the compaction threshold,
+	// and not reclaimable whole.
+	churn := func(r, step int) {
+		tx := c.Begin()
+		for i := 0; i < n; i += step {
+			tx.Put([]byte(fmt.Sprintf("%d.0", i)), jobAd(i, map[string]int64{"Round": int64(r)}))
+		}
+		if res := tx.Commit(); res.Conflicted() {
+			t.Fatal("churn conflicted")
+		}
+	}
+	churn(0, 1)
+	fired := false
+	compactPhase2Hook = func([]*segment) {
+		if fired {
+			return
+		}
+		fired = true
+		tx := c.Begin()
+		tx.Put([]byte("new.0"), jobAd(9999, nil))
+		if r := tx.Commit(); r.Conflicted() {
+			t.Error("write during the copy conflicted")
+		}
+		patchInt(t, c, "new.0", "First", 1)
+		patchInt(t, c, "new.0", "Second", 2)
+	}
+	defer func() { compactPhase2Hook = nil }()
+	for r := 1; r <= 10 && !fired; r++ {
+		churn(r, 2)
+		c.Compact()
+	}
+	if !fired {
+		t.Fatal("no compaction rewrote the shard: nothing was written during a copy")
+	}
+	if !c.endsInDelta([]byte("new.0")) {
+		t.Fatal("new.0 does not end in a delta: the chain under test was collapsed")
+	}
+
+	a0 := deltaActScans.Load()
+	got, ok := c.Get([]byte("new.0"))
+	if !ok {
+		t.Fatal("new.0 does not read")
+	}
+	if scans := deltaActScans.Load() - a0; scans != 0 {
+		t.Errorf("reading new.0 scanned the active segment %d times: its chain does not reach its versions", scans)
+	}
+	for attr, want := range map[string]int64{"ClusterId": 9999, "First": 1, "Second": 2} {
+		if v, _ := got.EvaluateAttrInt(attr); v != want {
+			t.Errorf("%s = %d, want %d", attr, v, want)
+		}
+	}
+}
