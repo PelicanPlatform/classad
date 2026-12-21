@@ -1376,10 +1376,12 @@ type collapseFailure struct {
 }
 
 // collapseFailureTransient reports whether a materialize failure can clear without the key being
-// written again: a sealed segment whose key index is still being built, or a link into a segment a
-// concurrent reclaim has just removed. Every other reason is a property of the bytes on disk.
+// written again: a sealed segment whose key index is still being built, which the next reindex
+// ends. Every other reason is a property of the bytes on disk. That includes a link into a segment
+// that is gone: chainVersions reports it only when neither the sealed probe nor the active segment
+// held a whole record either, so the base is lost, and retrying it ran a pass on every commit.
 func collapseFailureTransient(why readFail) bool {
-	return why == failDeltaIndexPending || why == failDeltaChainBroken
+	return why == failDeltaIndexPending
 }
 
 // Batch bounds. A batch buffers each key's MERGED ad until it commits, so the byte bound is what

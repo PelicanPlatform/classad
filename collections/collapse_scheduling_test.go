@@ -194,3 +194,47 @@ func TestParkedKeyPassLeavesActiveChainsOpen(t *testing.T) {
 		t.Errorf("2.0 JobStatus = %d, want 5", v)
 	}
 }
+
+// A chain that ends at a link into a segment that is gone, with no whole record found by the probe
+// or the active-segment read either, is a lost base, not a race. It was parked for retry, and the
+// retry set schedules a pass -- with an active-segment read -- on every commit.
+func TestDanglingChainLinkIsNotRetriedEveryCommit(t *testing.T) {
+	c, sh := openReclaimDelta(t)
+	defer c.Close()
+	tx := c.Begin()
+	tx.Put([]byte("k.0"), jobAd(1, nil))
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("seed conflicted")
+	}
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	patchInt(t, c, "k.0", "JobStatus", 5)
+	reclaimIgnoresDeltaChains = true
+	n := c.reclaimDeadShard(sh)
+	reclaimIgnoresDeltaChains = false
+	if n == 0 {
+		t.Fatal("no segment reclaimed: k.0's base is still there")
+	}
+	h := c.h.Hash([]byte("k.0"))
+	sh.mu.Lock()
+	l, ok := sh.findCurrent(sh.dirGet(h), []byte("k.0"))
+	if ok {
+		setRecNext(sh.segs[l.seg].data, l.off, loc{seg: 1 << 20})
+	}
+	sh.mu.Unlock()
+	if !ok {
+		t.Fatal("k.0 has no current record")
+	}
+	if _, _, why := func() ([]deltaVer, int, readFail) {
+		sh.mu.RLock()
+		defer sh.mu.RUnlock()
+		return sh.chainVersions([]byte("k.0"), h, seqMax)
+	}(); why != failDeltaChainBroken {
+		t.Fatalf("chainVersions: %v, want delta-chain-broken: the state under test was not created", why)
+	}
+
+	c.collapseLiveChains(true)
+
+	if retry, unresolved := parkedCount(c); retry != 0 || unresolved != 1 {
+		t.Errorf("after a collapse: retry %d, unresolved %d; want 0 and 1", retry, unresolved)
+	}
+}
