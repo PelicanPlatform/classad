@@ -1666,7 +1666,8 @@ func (t *Txn) CommitNondurable() error {
 func (t *Txn) Abort() { t.done = true }
 
 // NewClassAd stores ad under key (classad_log.h LogNewClassAd). An existing ad at
-// key is replaced.
+// key is replaced, without being read, so this also repairs a key whose stored record cannot be
+// read and whose SetAttribute writes are refused (an UnappliedError).
 func (t *Txn) NewClassAd(key string, ad *classad.ClassAd) {
 	// A whole new ad: nothing about it derives from a stored base, so neither this write nor
 	// any later write to the same key in this transaction may be stored as a delta.

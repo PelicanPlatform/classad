@@ -1490,9 +1490,29 @@ func (c *Collection) rememberUnresolved(key []byte) {
 	collapseDeferred.Add(1)
 }
 
+// forgetParked drops keys from collapseRetry and collapseUnresolved because each was just written
+// whole, or deleted: either way its chain has nothing left to collapse. A whole write is how a key
+// whose chain lost its base is repaired, and leaving it parked kept UnresolvedCollapses counting
+// it, and kept it in the next pass.
+func (c *Collection) forgetParked(keys [][]byte) {
+	if len(keys) == 0 {
+		return
+	}
+	c.collapseMu.Lock()
+	defer c.collapseMu.Unlock()
+	if len(c.collapseRetry) == 0 && len(c.collapseUnresolved) == 0 {
+		return
+	}
+	for _, k := range keys {
+		delete(c.collapseRetry, string(k))
+		delete(c.collapseUnresolved, string(k))
+	}
+}
+
 // UnresolvedCollapses reports how many keys end in a delta chain the collapse could not
 // materialize for a reason a retry will not fix -- usually a chain whose whole record is gone, so
-// the key no longer reads. They stay in the set and are tried again at each seal.
+// the key no longer reads. They stay in the set, tried again at each seal, until the key is written
+// whole (which repairs it) or deleted.
 func (c *Collection) UnresolvedCollapses() int {
 	c.collapseMu.Lock()
 	defer c.collapseMu.Unlock()

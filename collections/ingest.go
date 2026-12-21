@@ -60,6 +60,11 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)
 	}
+	keys := make([][]byte, len(batch))
+	for i := range batch {
+		keys[i] = batch[i].Key
+	}
+	c.forgetParked(keys)     // written whole: see forgetParked
 	c.indexSealedSegments()  // see Collection.Put
 	c.collapseSealedChains() // see Collection.Put: a seal here must schedule its own drain
 	c.noteWritten()          // see Collection.Put

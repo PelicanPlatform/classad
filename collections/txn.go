@@ -804,6 +804,9 @@ func (tx *Txn) PutPatch(key []byte, ad *classad.ClassAd, changed []string, remov
 }
 
 // Put buffers an insert or update of key. Nothing is written until Commit.
+//
+// The ad is stored whole, without reading the key's stored record, so Put also repairs a key whose
+// delta chain cannot be read (a patch to it is refused as unreadable).
 func (tx *Txn) Put(key []byte, ad *classad.ClassAd) {
 	tx.snapOf(tx.c.shardOf(key, tx.c.h.Hash(key)))
 	tx.writes[string(key)] = &txnBuf{key: append([]byte(nil), key...), ad: ad}
@@ -1103,6 +1106,9 @@ func (tx *Txn) Commit() CommitResult {
 		res.Conflicts = append(res.Conflicts, atomicConflicts...)
 		return res
 	}
+	// Keys this commit wrote whole or deleted: nothing of theirs is left for a collapse.
+	var whole [][]byte
+	defer func() { tx.c.forgetParked(whole) }()
 	for _, c := range commits {
 		if c.changed {
 			tx.c.shards[c.idx].publishTxn(tx.c, c.ws, c.seq)
@@ -1119,6 +1125,9 @@ func (tx *Txn) Commit() CommitResult {
 				continue
 			}
 			res.Committed++
+			if w.del || !w.delta {
+				whole = append(whole, w.key)
+			}
 			if w.del {
 				tx.c.removeOrdered(w.key)
 			} else if tx.c.hasOrdered() {
