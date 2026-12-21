@@ -132,8 +132,10 @@ func TestUnresolvableChainDoesNotCollapseEveryCommit(t *testing.T) {
 	if passes > int64(seals) {
 		t.Errorf("%d collapse passes over 40 commits and %d seals: unresolvable keys still schedule passes", passes, seals)
 	}
-	if seals == 0 && scans != 0 {
-		t.Errorf("%d active-segment scans over 40 commits that sealed nothing", scans)
+	// A seal retries each unresolvable key once, and each retry reads the active segment once;
+	// nothing else may. With no seal that is no scan at all.
+	if scans > int64(seals*stranded) {
+		t.Errorf("%d active-segment scans over 40 commits and %d seals: more than one per unresolvable key per seal", scans, seals)
 	}
 
 	// The next seal retries each of them once: one materialize, so at most one scan, per key.

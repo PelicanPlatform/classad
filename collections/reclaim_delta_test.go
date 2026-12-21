@@ -179,9 +179,11 @@ func TestCompactionKeepsChainsWrittenDuringTheCopy(t *testing.T) {
 
 // End to end: the mirror's write pattern -- batches of small patches to a hot set, attribute
 // removals, jobs leaving and arriving -- with Compact running concurrently and a reopen halfway.
-// Every key must still read at the end, and no chain may be left that the collapse cannot finish.
-// Before the reclaim kept the versions live chains read, a run like this lost a dozen or more keys
-// in roughly a third of runs; which runs depends on how the compactions interleave with the commits.
+// Every key must read back exactly what was written, every deleted key must stay deleted, and no
+// chain may be left that the collapse cannot finish. Before the reclaim kept the versions live
+// chains read, a run like this lost a dozen or more keys in roughly a third of runs; which runs
+// depends on how the compactions interleave with the commits, so the mechanisms are pinned
+// deterministically by the tests above and this one checks values, not just presence.
 func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 	if testing.Short() {
 		t.Skip("seconds of writes with concurrent compaction")
@@ -192,10 +194,19 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { c.Close() }()
+	// want is what each live key must read as: ClusterId, LastJobLeaseRenewal and ImageSize (0
+	// when absent), and whether Pad03 is still there.
+	type want struct {
+		cluster, lease, image int64
+		pad03                 bool
+	}
+	model := map[string]want{}
+	var gone [][]byte
 	const n, hot, batch = 20000, 2000, 50
 	keys := make([][]byte, n)
 	for i := range keys {
 		keys[i] = []byte(fmt.Sprintf("%d.0", i))
+		model[string(keys[i])] = want{cluster: int64(i), lease: 100, pad03: true}
 	}
 	tx := c.Begin()
 	for i, k := range keys {
@@ -204,18 +215,53 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 	if r := tx.Commit(); r.Conflicted() {
 		t.Fatal("seed conflicted")
 	}
+	check := func(when string) {
+		t.Helper()
+		bad := 0
+		for _, k := range keys {
+			w := model[string(k)]
+			ad, ok := c.Get(k)
+			if !ok {
+				bad++
+				continue
+			}
+			cl, _ := ad.EvaluateAttrInt("ClusterId")
+			lease, _ := ad.EvaluateAttrInt("LastJobLeaseRenewal")
+			image, _ := ad.EvaluateAttrInt("ImageSize")
+			_, pad := ad.Lookup("Pad03")
+			if got := (want{cl, lease, image, pad}); got != w {
+				if bad < 5 {
+					t.Errorf("%s: %s = %+v, want %+v", when, k, got, w)
+				}
+				bad++
+			}
+		}
+		for _, k := range gone {
+			if _, ok := c.Get(k); ok {
+				if bad < 5 {
+					t.Errorf("%s: deleted key %s reads", when, k)
+				}
+				bad++
+			}
+		}
+		if bad > 0 {
+			t.Fatalf("%s: %d keys wrong, missing or resurrected", when, bad)
+		}
+	}
 	rng := rand.New(rand.NewSource(7))
 	next := n
 	var wg sync.WaitGroup
 	for r := 1; r <= 40; r++ {
 		if r == 20 {
 			wg.Wait()
+			check("before the reopen")
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if c, err = Open(opts); err != nil {
 				t.Fatal(err)
 			}
+			check("after the reopen")
 		}
 		if r%5 == 2 {
 			wg.Add(1)
@@ -223,26 +269,34 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 		}
 		for i := 0; i < hot; i += batch {
 			// Decide the batch once, then commit it until it lands: Compact's own collapse writes
-			// keys too, and a commit can lose to it.
+			// keys too, and a commit can lose to it. Every op is idempotent, so a retry re-applying
+			// the writes that did land changes nothing.
 			var ops []func(*Txn)
 			renamed := map[int][]byte{}
+			updates := map[string]want{}
 			for j := i; j < i+batch; j++ {
 				k := keys[j]
+				w := model[string(k)]
 				switch x := rng.Intn(100); {
 				case x < 2: // a job leaves and another arrives
 					nk := []byte(fmt.Sprintf("%d.0", next))
 					id := next
 					next++
 					renamed[j] = nk
+					updates[string(nk)] = want{cluster: int64(id), pad03: true}
 					ops = append(ops, func(tx *Txn) { tx.Delete(k); tx.Put(nk, jobAd(id, nil)) })
 				case x < 5: // an attribute removed: a whole record
 					p := classad.New()
 					p.InsertAttr("LastJobLeaseRenewal", int64(100+r))
+					w.lease, w.pad03 = int64(100+r), false
+					updates[string(k)] = w
 					ops = append(ops, func(tx *Txn) { tx.PatchAttrs(k, p, []string{"Pad03"}) })
 				default:
 					p := classad.New()
 					p.InsertAttr("LastJobLeaseRenewal", int64(100+r))
 					p.InsertAttr("ImageSize", int64(r*7))
+					w.lease, w.image = int64(100+r), int64(r*7)
+					updates[string(k)] = w
 					ops = append(ops, func(tx *Txn) { tx.PatchAttrs(k, p, nil) })
 				}
 			}
@@ -254,25 +308,26 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 				for _, op := range ops {
 					op(tx)
 				}
-				if !tx.Commit().Conflicted() {
+				res := tx.Commit()
+				if res.HasUnapplied() {
+					t.Fatalf("round %d: writes refused: %q %q", r, res.Unapplied, res.UnappliedReasons)
+				}
+				if !res.Conflicted() {
 					break
 				}
 			}
+			for k, w := range updates {
+				model[k] = w
+			}
 			for j, nk := range renamed {
+				gone = append(gone, keys[j])
+				delete(model, string(keys[j]))
 				keys[j] = nk
 			}
 		}
 	}
 	wg.Wait()
-	lost := 0
-	for _, k := range keys {
-		if _, ok := c.Get(k); !ok {
-			lost++
-		}
-	}
-	if lost > 0 {
-		t.Errorf("%d of %d keys no longer read", lost, len(keys))
-	}
+	check("at the end")
 	if u := c.UnresolvedCollapses(); u > 0 {
 		t.Errorf("%d keys end in a chain the collapse cannot materialize", u)
 	}
