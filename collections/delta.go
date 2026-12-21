@@ -447,7 +447,7 @@ func deltaBase(vers []deltaVer) int {
 func deltaChainGap(vers []deltaVer) bool {
 	for i := 0; i+1 < len(vers); i++ {
 		v, next := vers[i], vers[i+1].seq
-		if next != v.seq && recSuperseded(v.seg.data, v.off) != next {
+		if sup := recSuperseded(v.seg.data, v.off); next != v.seq && sup != next {
 			return true
 		}
 	}
@@ -662,11 +662,22 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 	}
 	vers = sortDeltaVers(vers)
 	base := deltaBase(vers)
-	if base >= 0 && !actScanned && sh.act != nil && deltaChainGap(vers[base:]) {
-		deltaChainGapScans.Add(1)
-		scanAct()
-		vers = sortDeltaVers(vers)
-		base = deltaBase(vers)
+	if !actScanned && sh.act != nil {
+		gap := base >= 0 && deltaChainGap(vers[base:])
+		if gap || !headVisible(vers, s0) {
+			if gap {
+				deltaChainGapScans.Add(1)
+			}
+			scanAct()
+			vers = sortDeltaVers(vers)
+			base = deltaBase(vers)
+		}
+	}
+	// The newest version must be the one live at s0. Every version at or below s0 is gathered
+	// whether or not it was superseded, so a key deleted at or before s0 still has all of them
+	// here: merging those brought a deleted key back, and the collapse stored it.
+	if !headVisible(vers, s0) {
+		return nil, -1, failNotVisible
 	}
 	if base < 0 {
 		// No whole record anywhere in the chain. Three different faults land here and the
@@ -684,6 +695,18 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 		return nil, -1, failDeltaNoBase
 	}
 	return vers, base, failNone
+}
+
+// headVisible reports whether the newest of a key's sorted versions is live at s0. Versions that
+// share the newest sequence are duplicates (see deltaChainGap), and any one of them will do.
+func headVisible(vers []deltaVer, s0 uint64) bool {
+	top := vers[len(vers)-1].seq
+	for i := len(vers) - 1; i >= 0 && vers[i].seq == top; i-- {
+		if sup := recSuperseded(vers[i].seg.data, vers[i].off); sup == seqMax || sup > s0 {
+			return true
+		}
+	}
+	return false
 }
 
 // readWant is the form a point read needs: the object, except for a redacting read, which must
@@ -1312,9 +1335,10 @@ func (c *Collection) collapseKeys(open [][]byte) {
 		c.rememberCollapse(key)
 	}
 	for _, f := range failed {
-		if f.why == failDeltaNoVersions {
+		if f.why == failDeltaNoVersions || f.why == failNotVisible {
 			// Nothing of the key is left anywhere -- the walk covers the chain, every sealed
-			// segment and the active one -- so there is no fragment to protect.
+			// segment and the active one -- or it was deleted at the collapse's snapshot: there
+			// is no live fragment to protect.
 			continue
 		}
 		c.deltas.mustCompose(c.h.Hash(f.key))
