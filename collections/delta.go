@@ -293,7 +293,15 @@ var deltaDecodeFailHook func() error
 var (
 	// deltaChainGapScans counts delta reads whose versions did not join up and that read the
 	// active segment directly to find the rest (see deltaChainGap). Zero on a healthy store.
-	deltaChainGapScans   atomic.Int64
+	deltaChainGapScans atomic.Int64
+	// deltaActScans counts every direct read of the active segment a chain walk made, for either
+	// reason (no whole record found, or a gap). Each one is a linear pass over the write target, so
+	// it should be rare: on a healthy store the chain and the sealed probe find every version.
+	deltaActScans atomic.Int64
+	// collapsePasses counts collapseLiveChains runs. A pass walks the active segments and
+	// materializes what it finds, so it is meant to happen at a seal or before a rewrite, not
+	// once per commit.
+	collapsePasses       atomic.Int64
 	compactLiveDeltas    atomic.Int64
 	compactDroppedDeltas atomic.Int64
 	deltaFlagMismatches  atomic.Int64
@@ -625,6 +633,7 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 	actScanned := false
 	scanAct := func() {
 		actScanned = true
+		deltaActScans.Add(1)
 		seg := sh.act
 		for off := uint32(0); off < uint32(seg.used); {
 			if end, ok := seg.damaged().skip(off); ok {
@@ -1241,6 +1250,7 @@ func (c *Collection) collapseSealedChains() {
 // stranded fragment into a lost row, and compaction is rare. The per-seal caller keeps the cheap
 // active-only scan, so the hot path is unchanged.
 func (c *Collection) collapseLiveChains(includeSealed bool) {
+	collapsePasses.Add(1)
 	open := c.liveDeltaKeys(includeSealed)
 	c.deltas.reset() // the tracker describes the active segment, which is now collapsed
 
