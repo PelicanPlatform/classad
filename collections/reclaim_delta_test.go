@@ -2,6 +2,8 @@ package collections
 
 import (
 	"fmt"
+	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/PelicanPlatform/classad/classad"
@@ -171,5 +173,106 @@ func TestCompactionKeepsChainsWrittenDuringTheCopy(t *testing.T) {
 		if v, _ := got.EvaluateAttrInt(attr); v != want {
 			t.Errorf("%s = %d, want %d", attr, v, want)
 		}
+	}
+}
+
+// End to end: the mirror's write pattern -- batches of small patches to a hot set, attribute
+// removals, jobs leaving and arriving -- with Compact running concurrently and a reopen halfway.
+// Every key must still read at the end, and no chain may be left that the collapse cannot finish.
+// Before the reclaim kept the versions live chains read, a run like this lost a dozen or more keys
+// in roughly a third of runs; which runs depends on how the compactions interleave with the commits.
+func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("seconds of writes with concurrent compaction")
+	}
+	opts := Options{Dir: t.TempDir(), Shards: 4, SegmentSize: 1 << 20, DeltaMax: 16}
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { c.Close() }()
+	const n, hot, batch = 20000, 2000, 50
+	keys := make([][]byte, n)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("%d.0", i))
+	}
+	tx := c.Begin()
+	for i, k := range keys {
+		tx.Put(k, jobAd(i, map[string]int64{"LastJobLeaseRenewal": 100}))
+	}
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("seed conflicted")
+	}
+	rng := rand.New(rand.NewSource(7))
+	next := n
+	var wg sync.WaitGroup
+	for r := 1; r <= 40; r++ {
+		if r == 20 {
+			wg.Wait()
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if c, err = Open(opts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r%5 == 2 {
+			wg.Add(1)
+			go func(c *Collection) { defer wg.Done(); c.Compact() }(c)
+		}
+		for i := 0; i < hot; i += batch {
+			// Decide the batch once, then commit it until it lands: Compact's own collapse writes
+			// keys too, and a commit can lose to it.
+			var ops []func(*Txn)
+			renamed := map[int][]byte{}
+			for j := i; j < i+batch; j++ {
+				k := keys[j]
+				switch x := rng.Intn(100); {
+				case x < 2: // a job leaves and another arrives
+					nk := []byte(fmt.Sprintf("%d.0", next))
+					id := next
+					next++
+					renamed[j] = nk
+					ops = append(ops, func(tx *Txn) { tx.Delete(k); tx.Put(nk, jobAd(id, nil)) })
+				case x < 5: // an attribute removed: a whole record
+					p := classad.New()
+					p.InsertAttr("LastJobLeaseRenewal", int64(100+r))
+					ops = append(ops, func(tx *Txn) { tx.PatchAttrs(k, p, []string{"Pad03"}) })
+				default:
+					p := classad.New()
+					p.InsertAttr("LastJobLeaseRenewal", int64(100+r))
+					p.InsertAttr("ImageSize", int64(r*7))
+					ops = append(ops, func(tx *Txn) { tx.PatchAttrs(k, p, nil) })
+				}
+			}
+			for attempt := 0; ; attempt++ {
+				if attempt == 10 {
+					t.Fatal("a batch conflicted ten times")
+				}
+				tx := c.Begin()
+				for _, op := range ops {
+					op(tx)
+				}
+				if !tx.Commit().Conflicted() {
+					break
+				}
+			}
+			for j, nk := range renamed {
+				keys[j] = nk
+			}
+		}
+	}
+	wg.Wait()
+	lost := 0
+	for _, k := range keys {
+		if _, ok := c.Get(k); !ok {
+			lost++
+		}
+	}
+	if lost > 0 {
+		t.Errorf("%d of %d keys no longer read", lost, len(keys))
+	}
+	if u := c.UnresolvedCollapses(); u > 0 {
+		t.Errorf("%d keys end in a chain the collapse cannot materialize", u)
 	}
 }
