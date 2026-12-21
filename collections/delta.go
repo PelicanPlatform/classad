@@ -1488,20 +1488,6 @@ func (c *Collection) rememberUnresolved(key []byte) {
 	collapseDeferred.Add(1)
 }
 
-// unresolvedCollapseKeys returns a copy of collapseUnresolved, or nil when it is empty.
-func (c *Collection) unresolvedCollapseKeys() map[string]struct{} {
-	c.collapseMu.Lock()
-	defer c.collapseMu.Unlock()
-	if len(c.collapseUnresolved) == 0 {
-		return nil
-	}
-	out := make(map[string]struct{}, len(c.collapseUnresolved))
-	for k := range c.collapseUnresolved {
-		out[k] = struct{}{}
-	}
-	return out
-}
-
 // UnresolvedCollapses reports how many keys end in a delta chain the collapse could not
 // materialize for a reason a retry will not fix -- usually a chain whose whole record is gone, so
 // the key no longer reads. They stay in the set and are tried again at each seal.

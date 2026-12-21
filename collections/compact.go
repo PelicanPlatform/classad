@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"log"
 	"slices"
 	"sync/atomic"
@@ -216,7 +217,6 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 	if !c.raiseHorizon(sh, horizonNeed) {
 		return 0
 	}
-	unresolved := c.unresolvedCollapseKeys()
 	sh.mu.Lock()
 	// A paged read's lease holds back the reclaim of a delta store: a superseded record here
 	// can be the base a delta the leased snapshot still reads merges from (seqlease.go).
@@ -248,7 +248,7 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 		}
 	}
 	if c.deltaRead && len(dead) > 0 && !reclaimIgnoresDeltaChains {
-		dead = sh.keepDeltaChainVersions(c, dead, unresolved)
+		dead = sh.keepDeltaChainVersions(c, dead)
 	}
 	if len(dead) == 0 {
 		sh.mu.Unlock()
@@ -333,21 +333,28 @@ func ReclaimKeptForDeltaChains() int64 { return reclaimKeptDeltaVersions.Load() 
 // chains whose whole record is gone. Production leaves it false.
 var reclaimIgnoresDeltaChains bool
 
-// keepDeltaChainVersions returns dead without the segments that hold a version of a key whose
-// current record is a delta. Every record in a dead segment is superseded, but a superseded
-// record can still be the whole record a live delta merges onto, or a delta between that record
-// and the live one: unlinking it leaves the key unreadable, or reading without what that version
-// set. Collapse before Compact does not cover it -- a delta written after that collapse, and
-// before this shard's turn, supersedes the last live record of a sealed segment and makes it
-// dead here. A segment kept now is reclaimed once the key's chain is collapsed, which its seal
-// does.
+// keepDeltaChainVersions returns dead without the segments that hold a record of a live delta
+// chain: the newest whole record of a key whose current record is a delta, or a delta after it.
+// Every record in a dead segment is superseded, but such a record is still what a read merges;
+// unlinking it leaves the key unreadable, or reading without what that version set. Collapse
+// before Compact does not cover it -- a delta written after that collapse, and before this shard's
+// turn, supersedes the last live record of a sealed segment and makes it dead here. A segment kept
+// now is reclaimed once the key's chain is collapsed, which its seal does.
 //
-// Keys in unresolved (rememberUnresolved) are not checked: their chains already would not
-// materialize, and keeping their old versions would hold segments back indefinitely.
+// Older versions of the same key are not kept: nothing reads them, and keeping them pinned every
+// segment a hot key had ever been written to. Nor is anything kept for a key with no whole record
+// left: its chain does not read, and only a whole write repairs it.
+//
+// Decided from the records alone, not from the collapse's unresolved set: a key there may since
+// have been rewritten whole, and a failure other than a missing base leaves the base on disk.
 //
 // Caller holds the shard write lock.
-func (sh *shard) keepDeltaChainVersions(c *Collection, dead []*segment, unresolved map[string]struct{}) []*segment {
-	open := map[string]bool{} // key -> its current record is a delta
+func (sh *shard) keepDeltaChainVersions(c *Collection, dead []*segment) []*segment {
+	type chain struct {
+		floor uint64 // seq of the key's newest whole record
+		live  bool   // the key ends in a delta and that record exists
+	}
+	open := map[string]chain{}
 	kept := dead[:0]
 	for _, seg := range dead {
 		feeds := false
@@ -362,12 +369,15 @@ func (sh *shard) keepDeltaChainVersions(c *Collection, dead []*segment, unresolv
 			}
 			if !recIsMarker(seg.data, off) {
 				k := recKey(seg.data, off)
-				live, seen := open[string(k)]
+				ch, seen := open[string(k)]
 				if !seen {
-					live = !mapHasBytes(unresolved, k) && sh.endsInDeltaLocked(k, c.h.Hash(k))
-					open[string(k)] = live
+					h := c.h.Hash(k)
+					if sh.endsInDeltaLocked(k, h) {
+						ch.floor, ch.live = sh.newestWholeSeqLocked(k, h)
+					}
+					open[string(k)] = ch
 				}
-				feeds = live
+				feeds = ch.live && recSeq(seg.data, off) >= ch.floor
 			}
 			off += tl
 		}
@@ -378,6 +388,34 @@ func (sh *shard) keepDeltaChainVersions(c *Collection, dead []*segment, unresolv
 		kept = append(kept, seg)
 	}
 	return kept
+}
+
+// newestWholeSeqLocked returns the sequence of key's newest whole (non-delta) record, found along
+// its bucket chain and by the sealed probe, and false when there is none. Caller holds the shard
+// lock.
+func (sh *shard) newestWholeSeqLocked(key []byte, h uint64) (uint64, bool) {
+	var newest uint64
+	found := false
+	note := func(seg *segment, off uint32) bool {
+		if !recIsDelta(seg.data, off) {
+			if s := recSeq(seg.data, off); !found || s > newest {
+				newest, found = s, true
+			}
+		}
+		return true
+	}
+	for l := sh.dirGet(h); l.valid(); {
+		seg := sh.segForLoc(l)
+		if seg == nil {
+			break
+		}
+		if bytes.Equal(recKey(seg.data, l.off), key) {
+			note(seg, l.off)
+		}
+		l = recNext(seg.data, l.off)
+	}
+	sh.forEachSealedRecord(key, h, note)
+	return newest, found
 }
 
 // Rewrite re-encodes every live ad with the current hot set (and match closure)

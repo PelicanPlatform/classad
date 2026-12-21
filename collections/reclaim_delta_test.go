@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -274,5 +275,126 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 	}
 	if u := c.UnresolvedCollapses(); u > 0 {
 		t.Errorf("%d keys end in a chain the collapse cannot materialize", u)
+	}
+}
+
+func shardSegments(sh *shard) int {
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	n := 0
+	for _, s := range sh.segs {
+		if s != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// A dead segment is kept only for a record of the key's LIVE chain: its newest whole record and the
+// deltas after it. Keeping one for any record of a key that ends in a delta pinned every older
+// version of a hot key, whose fresh whole record and delta sit in the active segment, and the
+// shard grew a segment per round without reclaiming one.
+func TestReclaimDropsVersionsOlderThanTheLiveChain(t *testing.T) {
+	c, sh := openReclaimDelta(t)
+	defer c.Close()
+	start := 0
+	for round := 0; round < 8; round++ {
+		tx := c.Begin()
+		tx.Put([]byte("k.0"), jobAd(round, nil))
+		if r := tx.Commit(); r.Conflicted() {
+			t.Fatal("put conflicted")
+		}
+		deleteAll(t, c, fillUntilRoll(t, c, sh, fmt.Sprintf("f%d.", round)))
+		// Compact's collapse, then writes before this shard's reclaim: a new whole record and a
+		// delta over it, both in the active segment.
+		c.collapseLiveChains(true)
+		tx = c.Begin()
+		tx.Put([]byte("k.0"), jobAd(100+round, nil))
+		if r := tx.Commit(); r.Conflicted() {
+			t.Fatal("put conflicted")
+		}
+		patchInt(t, c, "k.0", "JobStatus", int64(round))
+		if !c.endsInDelta([]byte("k.0")) {
+			t.Fatal("k.0 does not end in a delta: nothing for the test to watch")
+		}
+		c.reclaimDeadShard(sh)
+		if round == 0 {
+			start = shardSegments(sh)
+		}
+	}
+	if n := shardSegments(sh); n > start {
+		t.Errorf("the shard grew from %d to %d segments: dead segments holding only versions older than the live chain were kept", start, n)
+	}
+	got, ok := c.Get([]byte("k.0"))
+	if !ok {
+		t.Fatal("k.0 does not read")
+	}
+	for attr, want := range map[string]int64{"ClusterId": 107, "JobStatus": 7} {
+		if v, _ := got.EvaluateAttrInt(attr); v != want {
+			t.Errorf("%s = %d, want %d", attr, v, want)
+		}
+	}
+}
+
+// A collapse that fails for a reason other than a missing whole record -- here a decode failure
+// that then clears -- leaves the whole record on disk, and the reclaim must keep it. Exempting every
+// key parked as unresolved from the guard unlinked it, and the key was lost once the fault cleared.
+func TestReclaimKeepsTheBaseOfAKeyParkedForADecodeFailure(t *testing.T) {
+	// An ordered index makes the collapse decode the chain, which is where the fault is injected.
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 16, DeltaMax: 16,
+		Ordered: []OrderSpec{{Keys: []SortKey{{Expr: "ClusterId"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	sh := c.shards[0]
+	tx := c.Begin()
+	tx.Put([]byte("k.0"), jobAd(1, nil))
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("seed conflicted")
+	}
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	patchInt(t, c, "k.0", "JobStatus", 4)
+
+	deltaDecodeFailHook = func() error { return errors.New("injected decode failure") }
+	c.collapseLiveChains(false)
+	deltaDecodeFailHook = nil
+	if _, unresolved := parkedCount(c); unresolved != 1 {
+		t.Fatalf("%d keys unresolved, want k.0: the state under test was not created", unresolved)
+	}
+
+	c.reclaimDeadShard(sh)
+
+	got, ok := c.Get([]byte("k.0"))
+	if !ok {
+		t.Fatal("k.0 lost: the reclaim dropped its whole record because the key was parked")
+	}
+	if v, _ := got.EvaluateAttrInt("JobStatus"); v != 4 {
+		t.Errorf("JobStatus = %d, want 4", v)
+	}
+}
+
+// A key parked as unresolved that is then written whole and patched has a live chain again, whose
+// base the reclaim must keep even while the key is still named in the unresolved set.
+func TestReclaimKeepsTheNewBaseOfARepairedUnresolvedKey(t *testing.T) {
+	c, sh := openReclaimDelta(t)
+	defer c.Close()
+	tx := c.Begin()
+	tx.Put([]byte("k.0"), jobAd(1, nil))
+	if r := tx.Commit(); r.Conflicted() {
+		t.Fatal("seed conflicted")
+	}
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	patchInt(t, c, "k.0", "JobStatus", 4)
+	c.rememberUnresolved([]byte("k.0")) // as a pass that found no base would have
+
+	c.reclaimDeadShard(sh)
+
+	got, ok := c.Get([]byte("k.0"))
+	if !ok {
+		t.Fatal("k.0 lost: the reclaim trusted the unresolved set over the records")
+	}
+	if v, _ := got.EvaluateAttrInt("JobStatus"); v != 4 {
+		t.Errorf("JobStatus = %d, want 4", v)
 	}
 }
