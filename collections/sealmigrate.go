@@ -355,27 +355,13 @@ func (c *Collection) narrowSealProgressLocked(want string) {
 
 // swapResealed installs dst, the rewrite of src, in src's slot. It reports false, and drops dst, when
 // the slot no longer holds src or src has become the write target again -- the same defence the dict
-// transcode takes against a concurrent reseal or rotate.
+// transcode takes against a concurrent reseal or rotate. Supersedes that landed on src while dst was
+// built are carried across under the swap's lock.
 func (c *Collection) swapResealed(sh *shard, src, dst *segment) bool {
 	if sealMigrateHook != nil {
 		sealMigrateHook("resealed")
 	}
-	sh.mu.Lock()
-	if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
-		carrySupersedes(src, dst)
-		sh.segs[src.id] = dst
-		sh.segsChanged()
-		reap := src.retire()
-		sh.mu.Unlock()
-		if reap {
-			src.reapAndHook() //nolint:errcheck // munmap + unlink the superseded file, off-lock
-		}
-		return true
-	}
-	sh.mu.Unlock()
-	dst.retire()
-	dst.reapAndHook() //nolint:errcheck // slot moved under us: drop the fresh file rather than leak it
-	return false
+	return c.commitSegmentRewrite(sh, []*segment{src}, dst, func() { carrySupersedes(src, dst) }, nil)
 }
 
 // sealMigrateProgress reports a pass's progress through OpenProgressHook from its concurrent workers.

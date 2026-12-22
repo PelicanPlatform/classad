@@ -203,21 +203,7 @@ func (c *Collection) recodeSegment(sh *shard, src *segment, target Codec) bool {
 	if newseg == nil {
 		return false
 	}
-	sh.mu.Lock()
-	if int(src.id) >= len(sh.segs) || sh.segs[src.id] != src {
-		sh.mu.Unlock()
-		newseg.retire()
-		newseg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
-		return false
-	}
-	sh.segs[src.id] = newseg
-	sh.segsChanged()
-	retire := src.retire()
-	sh.mu.Unlock()
-	if retire {
-		src.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
-	}
-	return true
+	return c.commitSegmentRewrite(sh, []*segment{src}, newseg, nil, nil)
 }
 
 func loadUpgradeVerdicts(dir string) *upgradeVerdicts {

@@ -957,6 +957,8 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	// Complete any merge a crash interrupted, so the directory below is never a half-merged
 	// mixture of a merged segment and the sources it replaced.
 	finishPendingMerges(shardDir)
+	// Delete the segments a previous process retired but could not unlink before it exited.
+	finishPendingRetires(shardDir)
 	// Per-shard phase timing, folded into the collection's open diagnostic when the shard finishes,
 	// so a slow reopen names the phase (map segments / rebuild directory / recompute zones / ...).
 	var tm OpenTiming

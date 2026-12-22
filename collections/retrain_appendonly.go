@@ -38,34 +38,15 @@ func (c *Collection) resealAppendOnly(targetCodec Codec) {
 		sh.act = nil
 		sh.mu.Unlock()
 
-		var toReap []*segment
 		for _, src := range srcs {
 			newseg := c.resealOneSegment(sh, src, targetCodec)
 			if newseg == nil {
 				continue // reseal failed: leave the original in place (best-effort)
 			}
-			sh.mu.Lock()
-			// Swap only if the source still occupies its slot (append-only segments are
-			// not otherwise mutated, but stay defensive against a concurrent reseal).
-			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src {
-				sh.segs[src.id] = newseg
-				sh.segsChanged()
-				// The reseal wrote it whole: hand it to the seal-time worker so it is columnar
-				// again once this pass releases maintMu (rewrite_columnar.go).
-				sh.queueColSealLocked(newseg)
-				if src.retire() {
-					toReap = append(toReap, src)
-				}
-			} else {
-				// Slot moved under us: drop the freshly built segment's file rather than
-				// leak it.
-				newseg.retire()
-				newseg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
-			}
-			sh.mu.Unlock()
-		}
-		for _, seg := range toReap {
-			seg.reapAndHook() //nolint:errcheck // munmap + unlink the old segment file, off-lock
+			// The swap is skipped, and the new file dropped, if the source has left its slot.
+			// The reseal wrote the output whole: hand it to the seal-time worker so it is columnar
+			// again once this pass releases maintMu (rewrite_columnar.go).
+			c.commitSegmentRewrite(sh, []*segment{src}, newseg, nil, func() { sh.queueColSealLocked(newseg) })
 		}
 	}
 	// Rebuild the per-segment indexes (and seal sidecars) over the fresh segments, and
@@ -144,31 +125,17 @@ func (c *Collection) internSealedLocked() {
 		}
 		sh.mu.Unlock()
 
-		var toReap []*segment
 		for _, src := range srcs {
 			newseg := c.resealOneSegment(sh, src, codec) // interns (c.inline); reads src off-lock
 			if newseg == nil {
 				continue // transcode failed: leave the inline original in place (best-effort)
 			}
-			sh.mu.Lock()
-			// Swap only if the source still occupies its slot and is not the (new) active
-			// target -- defensive against a concurrent reseal/rotate.
-			if int(src.id) < len(sh.segs) && sh.segs[src.id] == src && sh.act != src {
-				sh.segs[src.id] = newseg
-				sh.segsChanged()
-				sh.replaceQueuedSealLocked(src, newseg) // columnarize the interned copy at seal (colseal.go)
+			// Skipped, with the new file dropped, if the source has left its slot or become the
+			// write target. The interned copy is columnarized at seal in the source's place
+			// (colseal.go).
+			if c.commitSegmentRewrite(sh, []*segment{src}, newseg, nil, func() { sh.replaceQueuedSealLocked(src, newseg) }) {
 				swapped = true
-				if src.retire() {
-					toReap = append(toReap, src)
-				}
-			} else {
-				newseg.retire()
-				newseg.reapAndHook() //nolint:errcheck // slot moved under us: drop the fresh file, don't leak it
 			}
-			sh.mu.Unlock()
-		}
-		for _, seg := range toReap {
-			seg.reapAndHook() //nolint:errcheck // munmap + unlink the old inline file, off-lock
 		}
 	}
 	if swapped {
@@ -192,8 +159,11 @@ type resealEntry struct {
 // hot set and recompressed under targetCodec, preserving order. It returns the new segment
 // (with the same logical id as src) or nil on any error. The source is immutable (sealed
 // or retired from the write path), so it is read without the shard lock.
+//
+// The output is staged under mergeTmpPrefix, so recovery ignores it until commitSegmentRewrite
+// names it; the caller swaps it in with commitSegmentRewrite.
 func (c *Collection) resealOneSegment(sh *shard, src *segment, targetCodec Codec) *segment {
-	return c.resealSegments(sh, []*segment{src}, targetCodec)
+	return c.resealSegmentsAs(sh, []*segment{src}, targetCodec, mergeTmpPrefix)
 }
 
 // resealSegments builds ONE new segment holding every record of srcs, in order, re-encoded
@@ -435,7 +405,6 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 	}
 	// Persistent segments: flush the written extent so recovery sees a complete segment.
 	if newseg.persistent {
-		newseg.synced = newseg.used
 		if err := newseg.flush(); err != nil {
 			return nil, 0
 		}

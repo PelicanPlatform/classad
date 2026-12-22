@@ -26,10 +26,14 @@ import (
 // no later cursor back. See docs/WATCH.md.
 func (c *Collection) Truncate() {
 	for _, sh := range c.shards {
-		var toReap []*segment
+		var toReap, retired []*segment
 		sh.mu.Lock()
 		for _, seg := range sh.segs {
-			if seg != nil && seg.retire() {
+			if seg == nil {
+				continue
+			}
+			retired = append(retired, seg)
+			if seg.retire() {
 				toReap = append(toReap, seg)
 			}
 		}
@@ -71,6 +75,7 @@ func (c *Collection) Truncate() {
 		for _, seg := range toReap {
 			_ = seg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 		}
+		sh.noteRetired(retired) // pinned ones are unlinked at their last unpin
 	}
 	for _, oi := range c.ordered {
 		oi.clear()

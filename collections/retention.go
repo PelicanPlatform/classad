@@ -121,7 +121,7 @@ func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
 	if c.ret.MinAgeAttr != "" && gcFloor > 0 && !sizeOnly {
 		minAgeID, minAgeOK = c.intern.LookupID(c.ret.MinAgeAttr)
 	}
-	var toReap []*segment
+	var toReap, retired []*segment
 	dropped := 0
 
 	// Value-ordered eviction runs before the positional rule, in three steps of rising cost.
@@ -166,7 +166,7 @@ func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
 				if seg == nil || seg == sh.act {
 					continue
 				}
-				sh.dropSegmentLocked(idx, &toReap)
+				sh.dropSegmentLocked(idx, &toReap, &retired)
 				dropped++
 				outOfOrderFloor = max(outOfOrderFloor, seg.maxSeq)
 			}
@@ -199,7 +199,7 @@ func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
 			if seg == nil || seg == sh.act {
 				continue
 			}
-			sh.dropSegmentLocked(idx, &toReap)
+			sh.dropSegmentLocked(idx, &toReap, &retired)
 			dropped++
 			outOfOrderFloor = max(outOfOrderFloor, seg.maxSeq)
 		}
@@ -215,7 +215,7 @@ func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
 		if !sh.overRetention(c.ret, idx, now, maxAgeID, maxAgeOK, minAgeID, minAgeOK, gcFloor) {
 			break
 		}
-		sh.dropSegmentLocked(idx, &toReap)
+		sh.dropSegmentLocked(idx, &toReap, &retired)
 		dropped++
 	}
 	if dropped > 0 {
@@ -236,6 +236,9 @@ func (c *Collection) rotateLocked(now float64, sizeOnly bool) (int, error) {
 			err = e
 		}
 	}
+	// A dropped segment a reader still pins is unlinked at its last unpin; until then a note
+	// names it, so an exit in between does not bring its records back at the next open.
+	sh.noteRetired(retired)
 	return dropped, err
 }
 
@@ -364,8 +367,9 @@ func segsByValueAsc(sh *shard, attr string) []int {
 // dropSegmentLocked retires the segment at idx, adjusting the shard's record counts and
 // leaving the slot nil so seg.id still equals its index (the segAt invariant). A segment
 // that no scan still pins is appended to toReap for unmapping outside the lock; otherwise
-// the last unpin reaps it. Caller holds sh.mu.
-func (sh *shard) dropSegmentLocked(idx int, toReap *[]*segment) {
+// the last unpin reaps it. Every dropped segment is appended to retired, for the caller to
+// pass to noteRetired once the lock is released. Caller holds sh.mu.
+func (sh *shard) dropSegmentLocked(idx int, toReap, retired *[]*segment) {
 	seg := sh.segs[idx]
 	if seg == nil {
 		return
@@ -384,6 +388,7 @@ func (sh *shard) dropSegmentLocked(idx int, toReap *[]*segment) {
 	if seg.retire() {
 		*toReap = append(*toReap, seg)
 	}
+	*retired = append(*retired, seg)
 	sh.segs[idx] = nil
 	sh.segsChanged()
 }

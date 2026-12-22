@@ -293,6 +293,9 @@ type segment struct {
 	retired bool // removed from the live set by compaction; awaiting reap
 	reaped  bool // reap()/close-unmap has run (guards against a double munmap)
 	closing bool // Archive.Close requested; unmap (no unlink) when pins drain
+	// retireNote, when set, is the durable record naming this retired segment's file for
+	// deletion (retire_note.go); the reap that unlinks the file settles it.
+	retireNote *retireNote
 
 	// onReap, if set, runs once right after reap() — used by the Archive to unmap a
 	// segment's mmap'd sidecar index at the same pin-drained moment its data is
@@ -544,6 +547,7 @@ func (s *segment) releaseStale() {
 func (s *segment) reapAndHook() error {
 	err := s.reap()
 	s.runReapHook()
+	s.settleRetireNote()
 	return err
 }
 
