@@ -1942,6 +1942,11 @@ func LastNoBaseDetail() (versions int, chainBroken bool, sealedSkipped int) {
 // version between its whole record and its newest. See collections.DeltaChainGapsUnclosed.
 func DeltaChainGapsUnclosed() int64 { return collections.DeltaChainGapsUnclosed() }
 
+// UnresolvedCollapses reports how many keys are parked because their delta chain could not be read
+// for a collapse. A whole write or a delete of such a key clears it. See
+// collections.Collection.UnresolvedCollapses.
+func (db *DB) UnresolvedCollapses() int { return db.c.UnresolvedCollapses() }
+
 // SealedProbesSkipped reports how many sealed-segment key probes were skipped because the
 // segment's key index is not built yet.
 func SealedProbesSkipped() int64 { return collections.SealedProbesSkipped() }
