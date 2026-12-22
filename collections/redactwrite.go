@@ -97,7 +97,7 @@ func (sh *shard) keylessParts(c *Collection, key []byte, h, s0 uint64) ([]keyles
 			return nil, failNotVisible
 		}
 	}
-	seg := sh.segForLoc(l)
+	seg := sh.segForLoc(l, siteResolve)
 	if seg == nil {
 		return nil, failSegGone
 	}
