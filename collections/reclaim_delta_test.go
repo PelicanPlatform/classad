@@ -255,7 +255,7 @@ func TestCompactionUnderWritesLosesNoDeltaChain(t *testing.T) {
 		if r == 20 {
 			wg.Wait()
 			check("before the reopen")
-			if err := c.Close(); err != nil {
+			if err = c.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if c, err = Open(opts); err != nil {
