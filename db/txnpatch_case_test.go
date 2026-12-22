@@ -79,7 +79,7 @@ func runCaseCompose(t *testing.T, st caseStore, sameTxn bool, txns [][]caseOp, w
 	if !sameTxn {
 		tx := d.Begin()
 		tx.NewClassAd("k", base)
-		if err := tx.Commit(); err != nil {
+		if err = tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -98,7 +98,7 @@ func runCaseCompose(t *testing.T, st caseStore, sameTxn bool, txns [][]caseOp, w
 		for _, op := range ops {
 			if op.del {
 				tx.DeleteAttribute("k", op.name)
-			} else if err := tx.SetAttribute("k", op.name, op.expr); err != nil {
+			} else if err = tx.SetAttribute("k", op.name, op.expr); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -106,12 +106,12 @@ func runCaseCompose(t *testing.T, st caseStore, sameTxn bool, txns [][]caseOp, w
 			v, ok := tx.LookupAttr("k", "A")
 			checkCaseAttr(t, "read-your-writes", v, ok, want)
 		}
-		if err := tx.Commit(); err != nil {
+		if err = tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	checkCaseAd(t, "after commit", d, want)
-	if err := d.Close(); err != nil {
+	if err = d.Close(); err != nil {
 		t.Fatal(err)
 	}
 	d, err = OpenConfig(st.cfg(dir))
