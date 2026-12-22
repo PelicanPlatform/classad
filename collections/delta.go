@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
@@ -618,7 +619,7 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 	}
 	chainBroke := false
 	for l := sh.dirGet(h); l.valid(); {
-		seg := sh.segForLoc(l)
+		seg := sh.segForLoc(l, siteChainVersions)
 		if seg == nil {
 			// A link into a segment that no longer exists ends the walk -- and with it every
 			// OLDER version, which is where a chain's whole record lives. Recorded because that
@@ -1351,20 +1352,23 @@ func (c *Collection) collapseKeys(open [][]byte) {
 		// chain -- see mustCompose -- and remember it so a later pass tries again; a key
 		// left ending in a delta is exactly what must not be forgotten.
 		c.deltas.mustCompose(c.h.Hash(key))
+		collapseConflictParks.Add(1)
 		c.rememberCollapse(key)
 	}
 	for _, f := range failed {
-		if f.why == failDeltaNoVersions || f.why == failNotVisible {
+		collapseFailures[f.why].Add(1)
+		switch collapseOutcomeOf(f.why) {
+		case collapseDropped:
 			// Nothing of the key is left anywhere -- the walk covers the chain, every sealed
 			// segment and the active one -- or it was deleted at the collapse's snapshot: there
 			// is no live fragment to protect.
-			continue
-		}
-		c.deltas.mustCompose(c.h.Hash(f.key))
-		if collapseFailureTransient(f.why) {
-			c.rememberCollapse(f.key)
-		} else {
-			c.rememberUnresolved(f.key)
+			c.forgetSince(f.key)
+		case collapseRetried:
+			c.deltas.mustCompose(c.h.Hash(f.key))
+			c.parkCollapse(f.key, f.why, false)
+		default:
+			c.deltas.mustCompose(c.h.Hash(f.key))
+			c.parkCollapse(f.key, f.why, true)
 		}
 	}
 }
@@ -1466,28 +1470,54 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 const collapseAttempts = 3
 
 // rememberCollapse records a key whose collapse did not complete, for a later pass to retry.
-func (c *Collection) rememberCollapse(key []byte) {
-	c.collapseMu.Lock()
-	if c.collapseRetry == nil {
-		c.collapseRetry = map[string]struct{}{}
-	}
-	c.collapseRetry[string(key)] = struct{}{}
-	c.collapseMu.Unlock()
-	collapseDeferred.Add(1)
-}
+func (c *Collection) rememberCollapse(key []byte) { c.parkCollapse(key, failNone, false) }
 
 // rememberUnresolved records a key whose chain could not be materialized for a reason another
 // attempt will not change -- most often a chain whose whole record is gone. It is tried again by
 // passes that run anyway (a seal, a rewrite), once each, and never schedules one: retrying it on
 // every commit cost a full read of the active segment per key per commit, and fixed nothing.
-func (c *Collection) rememberUnresolved(key []byte) {
+func (c *Collection) rememberUnresolved(key []byte) { c.parkCollapse(key, failNone, true) }
+
+// parkCollapse records key in collapseUnresolved (unresolved) or collapseRetry, with the reason it
+// was parked: why, or failNone for a commit that kept losing its conflict.
+func (c *Collection) parkCollapse(key []byte, why readFail, unresolved bool) {
+	now := time.Now()
+	k := string(key)
 	c.collapseMu.Lock()
-	if c.collapseUnresolved == nil {
-		c.collapseUnresolved = map[string]struct{}{}
+	set := &c.collapseRetry
+	if unresolved {
+		set = &c.collapseUnresolved
 	}
-	c.collapseUnresolved[string(key)] = struct{}{}
+	if *set == nil {
+		*set = map[string]readFail{}
+	}
+	(*set)[k] = why
+	if c.collapseSince == nil {
+		c.collapseSince = map[string]time.Time{}
+	}
+	if _, ok := c.collapseSince[k]; !ok {
+		c.collapseSince[k] = now
+	}
 	c.collapseMu.Unlock()
 	collapseDeferred.Add(1)
+}
+
+// forgetSince drops key's first-parked time once a pass has let it go, unless the key is parked
+// again (by a concurrent pass).
+func (c *Collection) forgetSince(key []byte) {
+	c.collapseMu.Lock()
+	defer c.collapseMu.Unlock()
+	if len(c.collapseSince) == 0 {
+		return
+	}
+	k := string(key)
+	if _, ok := c.collapseRetry[k]; ok {
+		return
+	}
+	if _, ok := c.collapseUnresolved[k]; ok {
+		return
+	}
+	delete(c.collapseSince, k)
 }
 
 // forgetParked drops keys from collapseRetry and collapseUnresolved because each was just written
@@ -1500,12 +1530,13 @@ func (c *Collection) forgetParked(keys [][]byte) {
 	}
 	c.collapseMu.Lock()
 	defer c.collapseMu.Unlock()
-	if len(c.collapseRetry) == 0 && len(c.collapseUnresolved) == 0 {
+	if len(c.collapseRetry) == 0 && len(c.collapseUnresolved) == 0 && len(c.collapseSince) == 0 {
 		return
 	}
 	for _, k := range keys {
 		delete(c.collapseRetry, string(k))
 		delete(c.collapseUnresolved, string(k))
+		delete(c.collapseSince, string(k))
 	}
 }
 
@@ -1559,7 +1590,7 @@ func (sh *shard) endsInDeltaLocked(key []byte, h uint64) bool {
 			return false // no live record at all
 		}
 	}
-	seg := sh.segForLoc(l)
+	seg := sh.segForLoc(l, siteResolve)
 	return seg != nil && recIsDelta(seg.data, l.off)
 }
 
@@ -1577,10 +1608,10 @@ func (c *Collection) keyExists(key []byte, h uint64) bool {
 	// nothing at all. That mistake made every write look like a new key and turned every
 	// delta back into a whole record -- silently, since the results stay correct.
 	if l, ok := sh.findCurrent(sh.dirGet(h), key); ok {
-		return sh.segForLoc(l) != nil
+		return sh.segForLoc(l, siteResolve) != nil
 	}
 	l, ok := sh.lookupSealed(key, h)
-	return ok && sh.segForLoc(l) != nil
+	return ok && sh.segForLoc(l, siteResolve) != nil
 }
 
 // liveDeltaKeys returns the keys whose CURRENT record is a delta, read from the active
@@ -1593,7 +1624,7 @@ func (c *Collection) liveDeltaKeys(includeSealed bool) [][]byte {
 	var out [][]byte
 	seen := map[string]struct{}{}
 	c.collapseMu.Lock()
-	for _, set := range []map[string]struct{}{c.collapseRetry, c.collapseUnresolved} {
+	for _, set := range []map[string]readFail{c.collapseRetry, c.collapseUnresolved} {
 		for k := range set {
 			if _, dup := seen[k]; !dup {
 				seen[k] = struct{}{}

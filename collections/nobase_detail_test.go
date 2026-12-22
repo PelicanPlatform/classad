@@ -70,7 +70,7 @@ func TestNoBaseNamesWhichFaultItWas(t *testing.T) {
 		}
 	}
 	head := sh.dirGet(h)
-	if seg := sh.segForLoc(head); seg != nil {
+	if seg := sh.segForLoc(head, siteOther); seg != nil {
 		setRecNext(seg.data, head.off, loc{seg: 1 << 30, off: 0})
 	}
 	sh.mu.Unlock()

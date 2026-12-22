@@ -66,7 +66,7 @@ func TestProbeFindsAKeyInAnIndexlessSegment(t *testing.T) {
 		}
 	}
 	head := sh.dirGet(h)
-	if seg := sh.segForLoc(head); seg != nil {
+	if seg := sh.segForLoc(head, siteOther); seg != nil {
 		setRecNext(seg.data, head.off, noLoc)
 	}
 	sh.mu.Unlock()

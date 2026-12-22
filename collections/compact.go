@@ -405,7 +405,7 @@ func (sh *shard) newestWholeSeqLocked(key []byte, h uint64) (uint64, bool) {
 		return true
 	}
 	for l := sh.dirGet(h); l.valid(); {
-		seg := sh.segForLoc(l)
+		seg := sh.segForLoc(l, siteNewestWhole)
 		if seg == nil {
 			break
 		}

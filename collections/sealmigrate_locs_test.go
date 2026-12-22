@@ -37,7 +37,7 @@ func TestFindVisibleSurvivesAnOutOfRangeOffset(t *testing.T) {
 		sh.mu.Unlock()
 		t.Fatal("the key is not in the directory, so this cannot exercise the chain walk")
 	}
-	seg := sh.segAt(head.seg)
+	seg := sh.segAt(head.seg, siteOther)
 	if seg == nil {
 		sh.mu.Unlock()
 		t.Fatal("the directory names a segment the shard does not have")

@@ -597,11 +597,19 @@ type Collection struct {
 	// segment sealed is in a segment no future scan looks at, and its live delta stays in a
 	// sealed segment forever. That is the one thing the seal-collapse invariant promises will
 	// never happen, and everything that rewrites a sealed segment relies on it.
+	//
+	// Each key maps to the reason it was parked: the materialize failure, or failNone for a
+	// commit that kept losing its conflict.
 	collapseMu    sync.Mutex
-	collapseRetry map[string]struct{}
+	collapseRetry map[string]readFail
 	// collapseUnresolved holds keys whose chain would not materialize for a reason a retry cannot
 	// change (see rememberUnresolved). Guarded by collapseMu, as collapseRetry is.
-	collapseUnresolved map[string]struct{}
+	collapseUnresolved map[string]readFail
+	// collapseSince is when each parked key was first parked. A pass takes its keys out of the
+	// two sets above and parks again what it could not finish, so the time is kept here, apart
+	// from them, and dropped only once the key leaves for good (see forgetParked). Guarded by
+	// collapseMu.
+	collapseSince map[string]time.Time
 	// regionCodecCache holds the dictionary-less codec a columnar block's regions are compressed
 	// with (see regionCodec). Created on first use and never swapped, so a block built at any point
 	// in this collection's life decodes with the same codec.

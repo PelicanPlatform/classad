@@ -62,7 +62,7 @@ func (sh *shard) findVisible(head loc, key []byte, s0 uint64) (loc, bool) {
 		// daemon down, and corruptChainLinks counts it so the anomaly is visible rather than silent. A count
 		// that climbs says a reader is walking a segment whose lifetime it does not hold -- getAt takes the
 		// shard read lock but no PIN, which is the next thing to look at if this fires.
-		seg := sh.segForLoc(l)
+		seg := sh.segForLoc(l, siteFindVisible)
 		if seg == nil {
 			return noLoc, false
 		}
@@ -101,7 +101,7 @@ func (sh *shard) getAtWhy(c *Collection, h uint64, key []byte, s0 uint64, want m
 	}
 	// segForLoc, not segAt: l can come from the sealed KEY INDEX as well as the chain, and a sidecar
 	// describing a segment that has since been rewritten names offsets that no longer hold records.
-	seg := sh.segForLoc(l)
+	seg := sh.segForLoc(l, siteResolve)
 	if seg == nil {
 		return nil, nil, nil, nil, false, failSegGone
 	}
@@ -155,7 +155,7 @@ func (sh *shard) hasAt(h uint64, key []byte, s0 uint64) bool {
 	}
 	// Same guard getAt applies: a location from the sealed key index can name a segment
 	// that has since been rewritten, in which case the key is not readable here.
-	return sh.segForLoc(l) != nil
+	return sh.segForLoc(l, siteResolve) != nil
 }
 
 // conflictSince reports whether key was modified after snapshot s0 -- the write-
@@ -182,7 +182,7 @@ func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
 		return true
 	}
 	for l := sh.dirGet(h); l.valid(); {
-		seg := sh.segForLoc(l) // same guard as findVisible: this walk follows the same links
+		seg := sh.segForLoc(l, siteConflict) // same guard as findVisible: this walk follows the same links
 		if seg == nil {
 			break
 		}

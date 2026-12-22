@@ -439,14 +439,15 @@ func (sh *shard) appendCatchupView(sReg uint64) (wins []segWindow, floor uint64)
 // that slot has been reaped. A recNext chain link should only ever reference a live segment;
 // a link into a nonexistent one is corruption (e.g. a stale link left behind by a reaped
 // segment). Returning nil lets a chain walk terminate defensively rather than panic on an
-// out-of-range index. Caller holds at least the read lock.
-func (sh *shard) segAt(id uint32) *segment {
+// out-of-range index. site names the walk, for CorruptChainLinkCounts. Caller holds at least the
+// read lock.
+func (sh *shard) segAt(id uint32, site chainSite) *segment {
 	if int(id) >= len(sh.segs) {
-		corruptChainLinks.Add(1)
+		noteCorruptLink(linkSegOutOfRange, site)
 		return nil
 	}
 	if sh.segs[id] == nil {
-		corruptChainLinks.Add(1)
+		noteCorruptLink(linkSegReaped, site)
 	}
 	return sh.segs[id]
 }
@@ -467,14 +468,14 @@ func (sh *shard) segAt(id uint32) *segment {
 // the fix). Reading a length field from outside a record yields a length, not an error, which is why the
 // symptom was a wild slice bound rather than anything naming the cause.
 //
-// Caller holds at least the read lock.
-func (sh *shard) segForLoc(l loc) *segment {
-	seg := sh.segAt(l.seg)
+// site names the caller's walk, for CorruptChainLinkCounts. Caller holds at least the read lock.
+func (sh *shard) segForLoc(l loc, site chainSite) *segment {
+	seg := sh.segAt(l.seg, site)
 	if seg == nil {
 		return nil
 	}
 	if !recFits(seg.data, l.off) {
-		corruptChainLinks.Add(1)
+		noteCorruptLink(linkOffsetOutside, site)
 		return nil
 	}
 	return seg
@@ -486,7 +487,7 @@ func (sh *shard) segForLoc(l loc) *segment {
 // supersededBySeq field. Caller holds at least the read lock.
 func (sh *shard) findCurrent(head loc, key []byte) (loc, bool) {
 	for l := head; l.valid(); {
-		seg := sh.segForLoc(l)
+		seg := sh.segForLoc(l, siteFindCurrent)
 		if seg == nil {
 			break // link into a nonexistent segment, or an offset that cannot be a record: end of chain
 		}
@@ -798,7 +799,7 @@ func (sh *shard) get(c *Collection, h uint64, key []byte, want materializeWant) 
 	}
 	// segForLoc, not segAt: l can come from the sealed KEY INDEX as well as the chain, and a sidecar
 	// describing a segment that has since been rewritten names offsets that no longer hold records.
-	seg := sh.segForLoc(l)
+	seg := sh.segForLoc(l, siteResolve)
 	if seg == nil {
 		return nil, nil, nil, nil, false
 	}
@@ -974,7 +975,7 @@ func (sh *shard) spliceDeadFromChain(h uint64, deadSet map[uint32]struct{}, hash
 		if !l.valid() {
 			return nil
 		}
-		s := sh.segForLoc(l)
+		s := sh.segForLoc(l, siteDirRebuild)
 		if s == nil || !dirEntryValid(s, l.off, h, hasher) {
 			return nil
 		}

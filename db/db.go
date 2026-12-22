@@ -1951,6 +1951,37 @@ func DeltaChainGapsUnclosed() int64 { return collections.DeltaChainGapsUnclosed(
 // collections.Collection.UnresolvedCollapses.
 func (db *DB) UnresolvedCollapses() int { return db.c.UnresolvedCollapses() }
 
+// ParkedCollapse is one key the delta-chain collapse could not finish. See
+// collections.ParkedCollapse.
+type ParkedCollapse = collections.ParkedCollapse
+
+// KeyReadCheck is the result of DB.ReadCheck. See collections.KeyReadCheck.
+type KeyReadCheck = collections.KeyReadCheck
+
+// ParkedCollapseSample returns up to n keys the delta-chain collapse has parked, unresolved ones
+// first, with each key's reason, first-parked time and current read result. See
+// collections.Collection.ParkedCollapseSample.
+func (db *DB) ParkedCollapseSample(n int) []ParkedCollapse { return db.c.ParkedCollapseSample(n) }
+
+// ReadCheck reports whether a point read of key succeeds, and if not, why. See
+// collections.Collection.ReadCheck.
+func (db *DB) ReadCheck(key string) KeyReadCheck { return db.c.ReadCheck([]byte(key)) }
+
+// CollapseFailureCount is one row of CollapseFailureCounts. See collections.CollapseFailureCount.
+type CollapseFailureCount = collections.CollapseFailureCount
+
+// CollapseFailureCounts reports, by reason, how many times a delta-chain collapse could not finish
+// a key, and what it did with the key. See collections.CollapseFailureCounts.
+func CollapseFailureCounts() []CollapseFailureCount { return collections.CollapseFailureCounts() }
+
+// CorruptChainLinkCount is one cell of CorruptChainLinkCounts. See
+// collections.CorruptChainLinkCount.
+type CorruptChainLinkCount = collections.CorruptChainLinkCount
+
+// CorruptChainLinkCounts reports collections.CorruptChainLinks split by kind and by the walk that
+// found the link. See collections.CorruptChainLinkCounts.
+func CorruptChainLinkCounts() []CorruptChainLinkCount { return collections.CorruptChainLinkCounts() }
+
 // SealedProbesSkipped reports how many sealed-segment key probes were skipped because the
 // segment's key index is not built yet.
 func SealedProbesSkipped() int64 { return collections.SealedProbesSkipped() }
