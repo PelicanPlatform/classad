@@ -166,7 +166,7 @@ func (c *Collection) resealOneSegment(sh *shard, src *segment, targetCodec Codec
 	return c.resealSegmentsAs(sh, []*segment{src}, targetCodec, mergeTmpPrefix)
 }
 
-// resealSegments builds ONE new segment holding every record of srcs, in order, re-encoded
+// resealSegmentsAs builds ONE new segment holding every record of srcs, in order, re-encoded
 // under targetCodec and the current hot set. With a single source it is a reseal in place;
 // with several adjacent ones it is a merge, which is how an archive keeps its segment count
 // (and therefore its mmap count) bounded as it grows.
@@ -179,12 +179,9 @@ func (c *Collection) resealOneSegment(sh *shard, src *segment, targetCodec Codec
 //
 // Returns nil on any failure, leaving the caller to keep the originals -- merging is
 // best-effort maintenance, never a correctness dependency.
-func (c *Collection) resealSegments(sh *shard, srcs []*segment, targetCodec Codec) *segment {
-	return c.resealSegmentsAs(sh, srcs, targetCodec, "seg")
-}
-
-// resealSegmentsAs is resealSegments writing its output under an explicit file-name prefix,
-// so a merge can stage the result where recovery will not see it until it is renamed.
+//
+// The output is written under prefix, so a merge can stage the result where recovery will not
+// see it until it is renamed.
 func (c *Collection) resealSegmentsAs(sh *shard, srcs []*segment, targetCodec Codec, prefix string) *segment {
 	out, _ := c.resealSegmentsFiltered(sh, srcs, targetCodec, prefix, nil)
 	return out

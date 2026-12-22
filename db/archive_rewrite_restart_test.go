@@ -113,7 +113,7 @@ func testArchiveRewriteRestart(t *testing.T, exit string) {
 		for p := 0; p < 3; p++ {
 			a.Maintain(opts)
 		}
-		if err := a.Flush(); err != nil {
+		if err = a.Flush(); err != nil {
 			t.Fatal(err)
 		}
 		shard := filepath.Join(dir, archivesSubdir, "audit", "0")

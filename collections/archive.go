@@ -899,7 +899,7 @@ func (a *Archive) HotAttrNames() []string { return a.c.HotAttrNames() }
 //
 // Older records are not stranded on the old set forever either, though they converge more
 // slowly than a mutable table's ads do. MergePass re-encodes the records it merges
-// (resealSegments), under the hot set in effect AT MERGE TIME -- so a cold run picks the
+// (resealSegmentsAs), under the hot set in effect AT MERGE TIME -- so a cold run picks the
 // refreshed set up when it is next folded together. What that leaves behind is whatever the
 // merge policy never merges: the KeepRecent tail (which was written under a recent set
 // anyway) and any run the watermarks never select. Rewrite() is the way to force the rest,
