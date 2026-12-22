@@ -67,8 +67,8 @@ func (s *segment) settleRetireNote() {
 // segment already reaped is named only if its file survived the unlink; nothing releases that
 // entry, so the note stays until the next open deletes the file.
 //
-// Reports false when the note could not be written. The caller then keeps whatever intent record
-// it already has, so recovery can still finish the deletion.
+// Reports false when the note could not be made durable. The caller then keeps whatever intent
+// record it already has, so recovery can still finish the deletion.
 func (sh *shard) noteRetired(segs []*segment) bool {
 	if sh.segDir == "" {
 		return true
@@ -101,6 +101,11 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 	}
 	if err := writeFileSync(n.path, []byte(strings.Join(names, "\n"))); err != nil {
 		_ = os.Remove(n.path)
+		return false
+	}
+	// The note's name must be durable before anything it supersedes (a rewrite's marker) is
+	// removed. A note left behind by a failed sync names only retired files, so it is harmless.
+	if err := syncDir(sh.segDir); err != nil {
 		return false
 	}
 	if !stuck {

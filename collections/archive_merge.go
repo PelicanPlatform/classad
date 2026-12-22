@@ -175,6 +175,12 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		if err := writeFileSync(marker, []byte(strings.Join(srcNames, "\n"))); err != nil {
 			return abort()
 		}
+		// The marker's name must be durable before the rename below: a crash that kept the
+		// rename but not the marker would load the output beside its sources.
+		if err := syncDir(sh.segDir); err != nil {
+			_ = os.Remove(marker)
+			return abort()
+		}
 
 		final := filepath.Join(sh.segDir, mergedFinalName(filepath.Base(out.path)))
 		if err := os.Rename(out.path, final); err != nil {
@@ -197,6 +203,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		sh.mu.Unlock()
 		abort() // unlinks out.path, which is the renamed output now
 		if marker != "" {
+			syncDir(sh.segDir) //nolint:errcheck // best effort: the unlink should be durable before the marker goes
 			_ = os.Remove(marker)
 		}
 		return false
@@ -232,6 +239,12 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		return true
 	}
 	if marker != "" {
+		// The rename and the sources' unlinks must be durable before the marker is gone: a crash
+		// that kept its removal but not the rename would find the staged output unnamed and drop
+		// it, with the sources already unlinked.
+		if syncDir(sh.segDir) != nil {
+			return true
+		}
 		_ = os.Remove(marker)
 	}
 	return true
