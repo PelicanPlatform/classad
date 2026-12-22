@@ -39,6 +39,7 @@ const (
 	failDeltaPatchDecode  // a delta layered on top of the base would not decode
 	failDeltaChainBroken  // the version walk truncated at a link into a segment that is gone
 	failDeltaIndexPending // a sealed segment could not be probed: its key index is not built yet
+	failDeltaChainGap     // a version between the base and the newest is missing, so a merge would be stale
 
 	// A value the collection seals could not be sealed, so the record was not encoded (see
 	// wire.ErrSealFailed). Not a read failure: the record that would have been written does not
@@ -80,6 +81,8 @@ func (r readFail) String() string {
 		return "delta-chain-broken"
 	case failDeltaIndexPending:
 		return "delta-index-pending"
+	case failDeltaChainGap:
+		return "delta-chain-gap"
 	case failSeal:
 		return "seal-failed"
 	}

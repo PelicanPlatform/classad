@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"log"
 	"slices"
 	"sync/atomic"
@@ -246,6 +247,9 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 			dead = append(dead, seg)
 		}
 	}
+	if c.deltaRead && len(dead) > 0 && !reclaimIgnoresDeltaChains {
+		dead = sh.keepDeltaChainVersions(c, dead)
+	}
 	if len(dead) == 0 {
 		sh.mu.Unlock()
 		return 0
@@ -312,6 +316,106 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 		_ = seg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 	}
 	return len(dead)
+}
+
+// reclaimKeptDeltaVersions counts dead segments a reclaim left in place because they held a
+// version of a key that ends in a delta (see keepDeltaChainVersions).
+var reclaimKeptDeltaVersions atomic.Int64
+
+// ReclaimKeptForDeltaChains reports, process-wide, how many times a reclaim left a dead segment in
+// place because a key that ends in a delta still had a version in it. Each is reclaimed by a later
+// pass once that chain is collapsed; a count that climbs while the store is quiet means chains are
+// not being collapsed.
+func ReclaimKeptForDeltaChains() int64 { return reclaimKeptDeltaVersions.Load() }
+
+// reclaimIgnoresDeltaChains is a test seam: set, a reclaim unlinks dead segments without
+// keepDeltaChainVersions, which is how a test builds the store an earlier build left behind --
+// chains whose whole record is gone. Production leaves it false.
+var reclaimIgnoresDeltaChains bool
+
+// keepDeltaChainVersions returns dead without the segments that hold a record of a live delta
+// chain: the newest whole record of a key whose current record is a delta, or a delta after it.
+// Every record in a dead segment is superseded, but such a record is still what a read merges;
+// unlinking it leaves the key unreadable, or reading without what that version set. Collapse
+// before Compact does not cover it -- a delta written after that collapse, and before this shard's
+// turn, supersedes the last live record of a sealed segment and makes it dead here. A segment kept
+// now is reclaimed once the key's chain is collapsed, which its seal does.
+//
+// Older versions of the same key are not kept: nothing reads them, and keeping them pinned every
+// segment a hot key had ever been written to. Nor is anything kept for a key with no whole record
+// left: its chain does not read, and only a whole write repairs it.
+//
+// Decided from the records alone, not from the collapse's unresolved set: a key there may since
+// have been rewritten whole, and a failure other than a missing base leaves the base on disk.
+//
+// Caller holds the shard write lock.
+func (sh *shard) keepDeltaChainVersions(c *Collection, dead []*segment) []*segment {
+	type chain struct {
+		floor uint64 // seq of the key's newest whole record
+		live  bool   // the key ends in a delta and that record exists
+	}
+	open := map[string]chain{}
+	kept := dead[:0]
+	for _, seg := range dead {
+		feeds := false
+		for off := uint32(0); off < uint32(seg.used) && !feeds; {
+			if end, ok := seg.damaged().skip(off); ok {
+				off = end
+				continue
+			}
+			tl := recTotalLen(seg.data, off)
+			if tl == 0 || off+tl > uint32(seg.used) {
+				break
+			}
+			if !recIsMarker(seg.data, off) {
+				k := recKey(seg.data, off)
+				ch, seen := open[string(k)]
+				if !seen {
+					h := c.h.Hash(k)
+					if sh.endsInDeltaLocked(k, h) {
+						ch.floor, ch.live = sh.newestWholeSeqLocked(k, h)
+					}
+					open[string(k)] = ch
+				}
+				feeds = ch.live && recSeq(seg.data, off) >= ch.floor
+			}
+			off += tl
+		}
+		if feeds {
+			reclaimKeptDeltaVersions.Add(1)
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	return kept
+}
+
+// newestWholeSeqLocked returns the sequence of key's newest whole (non-delta) record, found along
+// its bucket chain and by the sealed probe, and false when there is none. Caller holds the shard
+// lock.
+func (sh *shard) newestWholeSeqLocked(key []byte, h uint64) (uint64, bool) {
+	var newest uint64
+	found := false
+	note := func(seg *segment, off uint32) bool {
+		if !recIsDelta(seg.data, off) {
+			if s := recSeq(seg.data, off); !found || s > newest {
+				newest, found = s, true
+			}
+		}
+		return true
+	}
+	for l := sh.dirGet(h); l.valid(); {
+		seg := sh.segForLoc(l)
+		if seg == nil {
+			break
+		}
+		if bytes.Equal(recKey(seg.data, l.off), key) {
+			note(seg, l.off)
+		}
+		l = recNext(seg.data, l.off)
+	}
+	sh.forEachSealedRecord(key, h, note)
+	return newest, found
 }
 
 // Rewrite re-encodes every live ad with the current hot set (and match closure)
@@ -1235,7 +1339,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 		}
 	}
 	// Rebuild the directory from every current record: destination live copies still
-	// current, plus current records in post-barrier segments (written during the copy).
+	// current, plus the records in post-barrier segments (written during the copy).
 	newDir := make(map[uint64]loc, sh.count)
 	count, sysCount := 0, 0
 	for i := range moved {
@@ -1265,14 +1369,24 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			if total == 0 {
 				break
 			}
-			if !recIsMarker(seg.data, o) && recSuperseded(seg.data, o) == seqMax {
+			// Every record, not only the current ones. A key written during the copy can have
+			// several versions here -- a whole record and the deltas over it -- and the bucket
+			// chain is the only route to them while this is the write target: the sealed probe
+			// skips the active segment. Linking just the current record to the directory cut it
+			// off from the versions behind it, so every read of the key, and its collapse at the
+			// next seal, fell back to reading the whole segment. In offset order each record
+			// links to the bucket's previous one, which ends the chain at the moved copies, as
+			// relinkActiveChains lays out the write target at open.
+			if !recIsMarker(seg.data, o) {
 				key := recKey(seg.data, o)
 				h := c.h.Hash(key)
 				setRecNext(seg.data, o, dirGetOr(newDir, h))
 				newDir[h] = loc{seg: seg.id, off: o}
-				count++
-				if isSystemKeyBytes(key) {
-					sysCount++
+				if recSuperseded(seg.data, o) == seqMax {
+					count++
+					if isSystemKeyBytes(key) {
+						sysCount++
+					}
 				}
 			}
 			off += int(total)

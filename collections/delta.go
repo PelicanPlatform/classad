@@ -293,7 +293,18 @@ var deltaDecodeFailHook func() error
 var (
 	// deltaChainGapScans counts delta reads whose versions did not join up and that read the
 	// active segment directly to find the rest (see deltaChainGap). Zero on a healthy store.
-	deltaChainGapScans   atomic.Int64
+	deltaChainGapScans atomic.Int64
+	// deltaChainGapsUnclosed counts delta reads refused because the gap stayed open after the
+	// active segment was read (failDeltaChainGap). Zero on a healthy store.
+	deltaChainGapsUnclosed atomic.Int64
+	// deltaActScans counts every direct read of the active segment a chain walk made, for either
+	// reason (no whole record found, or a gap). Each one is a linear pass over the write target, so
+	// it should be rare: on a healthy store the chain and the sealed probe find every version.
+	deltaActScans atomic.Int64
+	// collapsePasses counts collapseLiveChains runs. A pass walks the active segments and
+	// materializes what it finds, so it is meant to happen at a seal or before a rewrite, not
+	// once per commit.
+	collapsePasses       atomic.Int64
 	compactLiveDeltas    atomic.Int64
 	compactDroppedDeltas atomic.Int64
 	deltaFlagMismatches  atomic.Int64
@@ -311,6 +322,11 @@ var (
 	// rebuilt (see resealSegmentsAs).
 	resealDroppedDeltas atomic.Int64
 )
+
+// DeltaChainGapsUnclosed reports, process-wide, how many delta reads were refused because a version
+// between the chain's whole record and its newest record could not be found (reason
+// "delta-chain-gap"). Zero on a healthy store; such a key reads as absent until it is written whole.
+func DeltaChainGapsUnclosed() int64 { return deltaChainGapsUnclosed.Load() }
 
 // DeltaAnomalies reports the three things that should all stay zero in a healthy delta store:
 // live deltas met by compaction, superseded deltas dropped from the travel window, and records
@@ -436,10 +452,14 @@ func deltaBase(vers []deltaVer) int {
 // not reach -- or it is a duplicate a crash recovery retired at its own sequence, which a second
 // look costs only time to rule out. The newest version needs no such check: it is the one the
 // caller found visible, by the same chain.
+//
+// A version recovery retired at its own sequence had its stamp rewritten, so it says nothing about
+// its successor and is not checked: with an unclosed gap now a read failure, checking it would
+// refuse a chain that merges correctly.
 func deltaChainGap(vers []deltaVer) bool {
 	for i := 0; i+1 < len(vers); i++ {
 		v, next := vers[i], vers[i+1].seq
-		if next != v.seq && recSuperseded(v.seg.data, v.off) != next {
+		if sup := recSuperseded(v.seg.data, v.off); next != v.seq && sup != next && sup != v.seq {
 			return true
 		}
 	}
@@ -625,6 +645,7 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 	actScanned := false
 	scanAct := func() {
 		actScanned = true
+		deltaActScans.Add(1)
 		seg := sh.act
 		for off := uint32(0); off < uint32(seg.used); {
 			if end, ok := seg.damaged().skip(off); ok {
@@ -653,11 +674,22 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 	}
 	vers = sortDeltaVers(vers)
 	base := deltaBase(vers)
-	if base >= 0 && !actScanned && sh.act != nil && deltaChainGap(vers[base:]) {
-		deltaChainGapScans.Add(1)
-		scanAct()
-		vers = sortDeltaVers(vers)
-		base = deltaBase(vers)
+	if !actScanned && sh.act != nil {
+		gap := base >= 0 && deltaChainGap(vers[base:])
+		if gap || !headVisible(vers, s0) {
+			if gap {
+				deltaChainGapScans.Add(1)
+			}
+			scanAct()
+			vers = sortDeltaVers(vers)
+			base = deltaBase(vers)
+		}
+	}
+	// The newest version must be the one live at s0. Every version at or below s0 is gathered
+	// whether or not it was superseded, so a key deleted at or before s0 still has all of them
+	// here: merging those brought a deleted key back, and the collapse stored it.
+	if !headVisible(vers, s0) {
+		return nil, -1, failNotVisible
 	}
 	if base < 0 {
 		// No whole record anywhere in the chain. Three different faults land here and the
@@ -674,7 +706,26 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 		}
 		return nil, -1, failDeltaNoBase
 	}
+	if deltaChainGap(vers[base:]) {
+		// A version between the base and the newest is missing even after reading the active
+		// segment. Merging what was found serves an older state of the key as its current one:
+		// the newest whole record found need not be the key's newest whole record.
+		deltaChainGapsUnclosed.Add(1)
+		return nil, -1, failDeltaChainGap
+	}
 	return vers, base, failNone
+}
+
+// headVisible reports whether the newest of a key's sorted versions is live at s0. Versions that
+// share the newest sequence are duplicates (see deltaChainGap), and any one of them will do.
+func headVisible(vers []deltaVer, s0 uint64) bool {
+	top := vers[len(vers)-1].seq
+	for i := len(vers) - 1; i >= 0 && vers[i].seq == top; i-- {
+		if sup := recSuperseded(vers[i].seg.data, vers[i].off); sup == seqMax || sup > s0 {
+			return true
+		}
+	}
+	return false
 }
 
 // readWant is the form a point read needs: the object, except for a redacting read, which must
@@ -1190,10 +1241,10 @@ func (c *Collection) collapseSealedChains() {
 	if c.deltas == nil {
 		c.deltas = newDeltaTracker() // read-only reopen: still needs somewhere to track a collapse
 	}
-	pending := false
+	sealed := false
 	for _, sh := range c.shards {
 		if sh.sealedPending.Load() {
-			pending = true
+			sealed = true
 			break
 		}
 	}
@@ -1202,6 +1253,10 @@ func (c *Collection) collapseSealedChains() {
 	// waited for the next SEAL rather than the next commit. On a table that then went quiet, or a
 	// process that then exited, it was never retried -- and collapseRetry is RAM only, so a
 	// restart lost it and the fragment it named stayed live in a sealed segment forever.
+	//
+	// Only collapseRetry schedules a pass, not collapseUnresolved: a key there failed in a way
+	// another attempt cannot fix, and when it scheduled one the pass ran on EVERY commit.
+	pending := sealed
 	if !pending {
 		c.collapseMu.Lock()
 		pending = len(c.collapseRetry) > 0
@@ -1217,9 +1272,30 @@ func (c *Collection) collapseSealedChains() {
 	}
 	defer c.collapsing.Store(false)
 
+	if !sealed {
+		// Nothing sealed: the parked keys are the only work. Walking the active segments here
+		// collapsed every chain open in them on every commit that found a parked key -- the
+		// write amplification delta records exist to avoid -- and that work belongs to their seal.
+		c.collapseParked()
+		return
+	}
 	// Per-seal: active segments only. The fragments this pass exists for were just written, and
 	// scanning every sealed segment on every seal would put a full scan on the write path.
 	c.collapseLiveChains(false)
+}
+
+// collapseParked retries the keys in collapseRetry and nothing else. It leaves the tracker alone:
+// the active segments' chains are still open, and the tracker is what bounds them.
+func (c *Collection) collapseParked() {
+	collapsePasses.Add(1)
+	c.collapseMu.Lock()
+	keys := make([][]byte, 0, len(c.collapseRetry))
+	for k := range c.collapseRetry {
+		keys = append(keys, []byte(k))
+	}
+	clear(c.collapseRetry)
+	c.collapseMu.Unlock()
+	c.collapseKeys(keys)
 }
 
 // collapseLiveChains writes a whole record for every key whose current record is a delta, and
@@ -1241,9 +1317,14 @@ func (c *Collection) collapseSealedChains() {
 // stranded fragment into a lost row, and compaction is rare. The per-seal caller keeps the cheap
 // active-only scan, so the hot path is unchanged.
 func (c *Collection) collapseLiveChains(includeSealed bool) {
+	collapsePasses.Add(1)
 	open := c.liveDeltaKeys(includeSealed)
 	c.deltas.reset() // the tracker describes the active segment, which is now collapsed
+	c.collapseKeys(open)
+}
 
+// collapseKeys collapses keys, retrying lost commit races, and parks what it could not finish.
+func (c *Collection) collapseKeys(open [][]byte) {
 	// Collapse in BATCHES, not one transaction per key. Each commit is durable, so a key per
 	// transaction meant an fsync per key: a single compaction pass on a mirror of a real schedd
 	// performed 6,174 of them. A transaction spanning many keys pays roughly one msync pass per
@@ -1255,8 +1336,15 @@ func (c *Collection) collapseLiveChains(includeSealed bool) {
 	// committed in that window; the newer version is now current and may itself be a delta, so the
 	// answer is to redo the read-modify-write against it. Skipping was silently permanent: see
 	// collapseRetry.
+	//
+	// A chain that would not MATERIALIZE is not retried here. The same bytes give the same answer
+	// a moment later, and each attempt at a chain with no whole record reads the whole active
+	// segment looking for one.
+	var failed []collapseFailure
 	for attempt := 0; attempt < collapseAttempts && len(open) > 0; attempt++ {
-		open = c.collapseBatch(open)
+		var f []collapseFailure
+		open, f = c.collapseBatch(open)
+		failed = append(failed, f...)
 	}
 	for _, key := range open {
 		// Still not collapsed after the retries. Mark it so the next write cannot extend the
@@ -1265,6 +1353,35 @@ func (c *Collection) collapseLiveChains(includeSealed bool) {
 		c.deltas.mustCompose(c.h.Hash(key))
 		c.rememberCollapse(key)
 	}
+	for _, f := range failed {
+		if f.why == failDeltaNoVersions || f.why == failNotVisible {
+			// Nothing of the key is left anywhere -- the walk covers the chain, every sealed
+			// segment and the active one -- or it was deleted at the collapse's snapshot: there
+			// is no live fragment to protect.
+			continue
+		}
+		c.deltas.mustCompose(c.h.Hash(f.key))
+		if collapseFailureTransient(f.why) {
+			c.rememberCollapse(f.key)
+		} else {
+			c.rememberUnresolved(f.key)
+		}
+	}
+}
+
+// collapseFailure is a key whose chain a collapse could not materialize, and why.
+type collapseFailure struct {
+	key []byte
+	why readFail
+}
+
+// collapseFailureTransient reports whether a materialize failure can clear without the key being
+// written again: a sealed segment whose key index is still being built, which the next reindex
+// ends. Every other reason is a property of the bytes on disk. That includes a link into a segment
+// that is gone: chainVersions reports it only when neither the sealed probe nor the active segment
+// held a whole record either, so the base is lost, and retrying it ran a pass on every commit.
+func collapseFailureTransient(why readFail) bool {
+	return why == failDeltaIndexPending
 }
 
 // Batch bounds. A batch buffers each key's MERGED ad until it commits, so the byte bound is what
@@ -1275,11 +1392,10 @@ const (
 	maxCollapseBatchBytes = 8 << 20
 )
 
-// collapseBatch collapses keys in batched transactions and returns the ones that must be tried
-// again -- those whose commit lost a conflict, and those whose materialize failed while the key
-// still ends in a delta.
-func (c *Collection) collapseBatch(keys [][]byte) [][]byte {
-	var retry [][]byte
+// collapseBatch collapses keys in batched transactions. It returns the keys whose commit lost a
+// conflict, which are worth trying again at once, and separately the keys whose chain would not
+// materialize, with the reason.
+func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []collapseFailure) {
 	tx := c.Begin()
 	n, nbytes := 0, 0
 	flush := func() {
@@ -1311,7 +1427,7 @@ func (c *Collection) collapseBatch(keys [][]byte) [][]byte {
 		}
 		sh.mu.RLock()
 		// nil dst: the collapse buffers these nbytes until its commit lands.
-		merged, mergedAd, ok := sh.materializeAt(c, key, h, s0, want, nil)
+		merged, mergedAd, ok, why := sh.materializeAtWhy(c, key, h, s0, want, nil)
 		sh.mu.RUnlock()
 		if !ok {
 			// Deleted underneath us, or already whole -- both mean nothing to collapse. But
@@ -1323,9 +1439,10 @@ func (c *Collection) collapseBatch(keys [][]byte) [][]byte {
 			// segment whose key index is not built, findCurrent stops at a dead link, and
 			// segForLoc can return nil. Each makes a genuinely stranded fragment look absent, so
 			// it was dropped here and re-found by the next scan, identically, forever. Trust the
-			// scan that produced the key and retry; a key that really is whole costs one wasted
-			// materialize on the next pass, where the previous behaviour cost the row.
-			retry = append(retry, key)
+			// scan that produced the key and keep it for a later pass (collapseKeys decides which);
+			// a key that really is whole costs one wasted materialize there, where the previous
+			// behaviour cost the row.
+			failed = append(failed, collapseFailure{key: key, why: why})
 			continue
 		}
 		if collapseRaceHook != nil {
@@ -1339,7 +1456,7 @@ func (c *Collection) collapseBatch(keys [][]byte) [][]byte {
 		}
 	}
 	flush()
-	return retry
+	return retry, failed
 }
 
 // collapseAttempts bounds the immediate retries of one key's collapse. A conflict needs a
@@ -1357,6 +1474,49 @@ func (c *Collection) rememberCollapse(key []byte) {
 	c.collapseRetry[string(key)] = struct{}{}
 	c.collapseMu.Unlock()
 	collapseDeferred.Add(1)
+}
+
+// rememberUnresolved records a key whose chain could not be materialized for a reason another
+// attempt will not change -- most often a chain whose whole record is gone. It is tried again by
+// passes that run anyway (a seal, a rewrite), once each, and never schedules one: retrying it on
+// every commit cost a full read of the active segment per key per commit, and fixed nothing.
+func (c *Collection) rememberUnresolved(key []byte) {
+	c.collapseMu.Lock()
+	if c.collapseUnresolved == nil {
+		c.collapseUnresolved = map[string]struct{}{}
+	}
+	c.collapseUnresolved[string(key)] = struct{}{}
+	c.collapseMu.Unlock()
+	collapseDeferred.Add(1)
+}
+
+// forgetParked drops keys from collapseRetry and collapseUnresolved because each was just written
+// whole, or deleted: either way its chain has nothing left to collapse. A whole write is how a key
+// whose chain lost its base is repaired, and leaving it parked kept UnresolvedCollapses counting
+// it, and kept it in the next pass.
+func (c *Collection) forgetParked(keys [][]byte) {
+	if len(keys) == 0 {
+		return
+	}
+	c.collapseMu.Lock()
+	defer c.collapseMu.Unlock()
+	if len(c.collapseRetry) == 0 && len(c.collapseUnresolved) == 0 {
+		return
+	}
+	for _, k := range keys {
+		delete(c.collapseRetry, string(k))
+		delete(c.collapseUnresolved, string(k))
+	}
+}
+
+// UnresolvedCollapses reports how many keys end in a delta chain the collapse could not
+// materialize for a reason a retry will not fix -- usually a chain whose whole record is gone, so
+// the key no longer reads. They stay in the set, tried again at each seal, until the key is written
+// whole (which repairs it) or deleted.
+func (c *Collection) UnresolvedCollapses() int {
+	c.collapseMu.Lock()
+	defer c.collapseMu.Unlock()
+	return len(c.collapseUnresolved)
 }
 
 // collapseDeferred counts collapses postponed to a later pass. It should be near zero; a climbing
@@ -1388,6 +1548,11 @@ func (c *Collection) endsInDelta(key []byte) bool {
 	sh := c.shards[c.shardOf(key, h)]
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
+	return sh.endsInDeltaLocked(key, h)
+}
+
+// endsInDeltaLocked is endsInDelta for a caller holding the shard lock.
+func (sh *shard) endsInDeltaLocked(key []byte, h uint64) bool {
 	l, ok := sh.findCurrent(sh.dirGet(h), key)
 	if !ok {
 		if l, ok = sh.lookupSealed(key, h); !ok {
@@ -1426,11 +1591,17 @@ func (c *Collection) liveDeltaKeys(includeSealed bool) [][]byte {
 	// nothing else will ever scan them again (pendingSeal is consumed below), so this set is the
 	// only thing standing between a lost collapse and a permanent live delta in a sealed segment.
 	var out [][]byte
+	seen := map[string]struct{}{}
 	c.collapseMu.Lock()
-	for k := range c.collapseRetry {
-		out = append(out, []byte(k))
+	for _, set := range []map[string]struct{}{c.collapseRetry, c.collapseUnresolved} {
+		for k := range set {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				out = append(out, []byte(k))
+			}
+		}
+		clear(set)
 	}
-	clear(c.collapseRetry)
 	c.collapseMu.Unlock()
 
 	for _, sh := range c.shards {
@@ -1489,7 +1660,10 @@ func (c *Collection) liveDeltaKeys(includeSealed bool) [][]byte {
 					sealWalkRecords.Add(1)
 					if segRecIsDelta(seg, off) {
 						sealWalkDeltas.Add(1)
-						out = append(out, append([]byte(nil), recKey(seg.data, off)...))
+						if k := recKey(seg.data, off); !mapHasBytes(seen, k) {
+							seen[string(k)] = struct{}{}
+							out = append(out, append([]byte(nil), k...))
+						}
 					}
 				}
 				off += tl
@@ -1555,3 +1729,9 @@ func (c *Collection) decodeWireAd(w []byte) (*classad.ClassAd, error) {
 // hasOrdered reports whether the collection maintains any ordered index. Callers use it to
 // skip preparing input that only ordered-index maintenance consumes.
 func (c *Collection) hasOrdered() bool { return len(c.ordered) > 0 }
+
+// mapHasBytes looks k up without allocating a string for it.
+func mapHasBytes(m map[string]struct{}, k []byte) bool {
+	_, ok := m[string(k)]
+	return ok
+}

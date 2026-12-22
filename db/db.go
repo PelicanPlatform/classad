@@ -1666,7 +1666,8 @@ func (t *Txn) CommitNondurable() error {
 func (t *Txn) Abort() { t.done = true }
 
 // NewClassAd stores ad under key (classad_log.h LogNewClassAd). An existing ad at
-// key is replaced.
+// key is replaced, without being read, so this also repairs a key whose stored record cannot be
+// read and whose SetAttribute writes are refused (an UnappliedError).
 func (t *Txn) NewClassAd(key string, ad *classad.ClassAd) {
 	// A whole new ad: nothing about it derives from a stored base, so neither this write nor
 	// any later write to the same key in this transaction may be stored as a delta.
@@ -1936,6 +1937,15 @@ func LastDeltaDecodeFailure() (stage, msg string) { return collections.LastDelta
 func LastNoBaseDetail() (versions int, chainBroken bool, sealedSkipped int) {
 	return collections.LastNoBaseDetail()
 }
+
+// DeltaChainGapsUnclosed reports how many delta reads were refused because the chain was missing a
+// version between its whole record and its newest. See collections.DeltaChainGapsUnclosed.
+func DeltaChainGapsUnclosed() int64 { return collections.DeltaChainGapsUnclosed() }
+
+// UnresolvedCollapses reports how many keys are parked because their delta chain could not be read
+// for a collapse. A whole write or a delete of such a key clears it. See
+// collections.Collection.UnresolvedCollapses.
+func (db *DB) UnresolvedCollapses() int { return db.c.UnresolvedCollapses() }
 
 // SealedProbesSkipped reports how many sealed-segment key probes were skipped because the
 // segment's key index is not built yet.

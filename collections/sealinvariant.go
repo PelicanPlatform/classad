@@ -39,15 +39,10 @@ func (c *Collection) repairStrandedSealedDeltas(keys [][]byte) {
 	if c.deltas == nil {
 		c.deltas = newDeltaTracker() // a reopen may not have one yet; collapseBatch needs it
 	}
-	for attempt := 0; attempt < collapseAttempts && len(keys) > 0; attempt++ {
-		keys = c.collapseBatch(keys)
-	}
-	// Remember what is still not collapsed, as collapseLiveChains does. Discarding it here made
-	// the one pass whose whole purpose is rescuing stranded fragments the one pass that forgot
-	// its own failures.
-	for _, k := range keys {
-		c.rememberCollapse(k)
-	}
+	// collapseKeys remembers what it could not collapse, as collapseLiveChains does. Discarding it
+	// here made the one pass whose whole purpose is rescuing stranded fragments the one pass that
+	// forgot its own failures.
+	c.collapseKeys(keys)
 }
 
 // segHasLiveDelta reports whether a segment holds any LIVE delta record. Callers about to seal

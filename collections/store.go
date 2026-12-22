@@ -599,6 +599,9 @@ type Collection struct {
 	// never happen, and everything that rewrites a sealed segment relies on it.
 	collapseMu    sync.Mutex
 	collapseRetry map[string]struct{}
+	// collapseUnresolved holds keys whose chain would not materialize for a reason a retry cannot
+	// change (see rememberUnresolved). Guarded by collapseMu, as collapseRetry is.
+	collapseUnresolved map[string]struct{}
 	// regionCodecCache holds the dictionary-less codec a columnar block's regions are compressed
 	// with (see regionCodec). Created on first use and never swapped, so a block built at any point
 	// in this collection's life decodes with the same codec.
@@ -1357,6 +1360,7 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	} else {
 		sh.commitOne(p)
 	}
+	c.forgetParked([][]byte{key}) // written whole: see forgetParked
 	// A write through this path can roll a segment, and the sealed segment needs a key index.
 	// Only Txn.Commit used to build one, so on a store written through Put every sealed segment
 	// stayed unindexed until a reindex pass, and each later insert of a new key walked every
@@ -1406,7 +1410,8 @@ func (c *Collection) Delete(key []byte) bool {
 	sh.unlockWrite(acq, held)
 	if ok {
 		c.removeOrdered(key)
-		sh.sync() // durability point for the tombstone (group-committed via syncFor)
+		c.forgetParked([][]byte{key}) // deleted: see forgetParked
+		sh.sync()                     // durability point for the tombstone (group-committed via syncFor)
 		pub := sh.beginPublish(seq)
 		pub.add(key, nil, nil, true)
 		pub.end()
