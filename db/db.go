@@ -1572,7 +1572,11 @@ type keyPatch struct {
 	// append-only, and `DeleteAttribute(k,"A"); SetAttribute(k,"A",...)` lost the set -- in
 	// every configuration, delta mode or not, because these paths route through PatchAttrs
 	// unconditionally.
-	removals map[string]struct{}
+	//
+	// It is keyed by the FOLDED name, mapping to the name as the caller spelled it. Attribute
+	// names are case-insensitive, and keyed as given, `DeleteAttribute(k,"a");
+	// SetAttribute(k,"A",...)` could not take "a" back out and lost the set the same way.
+	removals map[string]string
 }
 
 // removalList renders the removal set for the store, which wants a slice.
@@ -1581,7 +1585,7 @@ func (p *keyPatch) removalList() []string {
 		return nil
 	}
 	out := make([]string, 0, len(p.removals))
-	for n := range p.removals {
+	for _, n := range p.removals {
 		out = append(out, n)
 	}
 	return out
@@ -1750,7 +1754,7 @@ func (t *Txn) SetAttribute(key, name, expr string) error {
 		p.patch = classad.New()
 	}
 	p.patch.InsertExpr(name, e)
-	delete(p.removals, name) // this transaction set it again: it is no longer removed
+	delete(p.removals, strings.ToLower(name)) // this transaction set it again: it is no longer removed
 	p.changed = append(p.changed, name)
 	t.tx.PatchAttrs([]byte(key), p.patch, p.removalList())
 	return nil
@@ -1777,9 +1781,9 @@ func (t *Txn) DeleteAttribute(key, name string) {
 	// the contract promises when it was not.
 	p.removed = true
 	if p.removals == nil {
-		p.removals = make(map[string]struct{})
+		p.removals = make(map[string]string)
 	}
-	p.removals[name] = struct{}{}
+	p.removals[strings.ToLower(name)] = name
 	if p.patch == nil {
 		p.patch = classad.New()
 	}
