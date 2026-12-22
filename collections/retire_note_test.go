@@ -1,11 +1,15 @@
 package collections
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 func notesIn(t *testing.T, shardDir string) []string {
@@ -359,7 +363,9 @@ func TestFinishPendingRetires(t *testing.T) {
 	if err := writeFileSync(filepath.Join(dir, "seg-3.d0.dat"+retireNoteSuffix), []byte(note)); err != nil {
 		t.Fatal(err)
 	}
-	finishPendingRetires(dir)
+	if skip, _, err := finishPendingRetires(dir); err != nil || len(skip) != 0 {
+		t.Fatalf("finishPendingRetires: skip %v, err %v", skip, err)
+	}
 	for name, want := range map[string]bool{
 		"seg-3.d0.dat": false, "seg-3.d0.dat.idx": false, "seg-4.d0.dat": true, "keep.txt": true, "seg-5.d0.dat": true,
 		"seg-3.d0.dat" + retireNoteSuffix: false,
@@ -371,5 +377,197 @@ func TestFinishPendingRetires(t *testing.T) {
 	}
 	if _, err := os.Stat(outside); err != nil {
 		t.Errorf("a note reached outside its directory: %v", err)
+	}
+}
+
+// failUnlink makes unlinkRetired fail for exactly the paths in fail, until the returned function
+// (also registered as cleanup) is called.
+func failUnlink(t *testing.T, fail ...string) func() {
+	t.Helper()
+	h := func(p string) error {
+		if slices.Contains(fail, p) {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	unlinkFailHook.Store(&h)
+	off := func() { unlinkFailHook.Store(nil) }
+	t.Cleanup(off)
+	return off
+}
+
+// TestTruncateUnlinkFailureKeepsNote: a truncated segment no reader pins is reaped at once; when
+// its unlink fails the file stays, and the note naming it must stay too, so the next open finishes
+// the deletion.
+func TestTruncateUnlinkFailureKeepsNote(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 300)
+	s := sealedRun(t, a, 1)[0]
+	off := failUnlink(t, s.path)
+	a.c.Truncate()
+	off()
+	shardDir := findShardDir(t, dir)
+	if _, err := os.Stat(s.path); err != nil {
+		t.Fatalf("the failed unlink removed the file: %v", err)
+	}
+	if n := notesIn(t, shardDir); len(n) != 1 {
+		t.Fatalf("want one retire note naming the surviving file, have %v", n)
+	}
+	_ = a.Close()
+	a2 := reopenMergeArchive(t, dir)
+	if n := a2.Count(); n != 0 {
+		t.Fatalf("truncated archive reopened with %d records", n)
+	}
+	if _, err := os.Stat(s.path); err == nil {
+		t.Errorf("%s still on disk after reopen", filepath.Base(s.path))
+	}
+	if n := notesIn(t, shardDir); len(n) != 0 {
+		t.Errorf("retire note not consumed at open: %v", n)
+	}
+}
+
+// TestMergeSourceUnlinkFailureKeepsNote: a merge source whose unlink fails survives the merge
+// whose marker is removed; the retire note that replaces the marker must name it until the next
+// open deletes it.
+func TestMergeSourceUnlinkFailureKeepsNote(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 500)
+	want := allClusterIDs(t, a)
+	run := sealedRun(t, a, 3)
+	if len(run) < 3 {
+		t.Fatalf("need >=3 sealed segments, got %d", len(run))
+	}
+	stuck := run[1].path
+	off := failUnlink(t, stuck)
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	off()
+	if !ok {
+		t.Fatal("merge did not run")
+	}
+	shardDir := findShardDir(t, dir)
+	if m := markersIn(t, shardDir); len(m) != 0 {
+		t.Fatalf("merge marker left: %v", m)
+	}
+	if n := notesIn(t, shardDir); len(n) != 1 {
+		t.Fatalf("want one retire note naming %s, have %v", filepath.Base(stuck), n)
+	}
+	_ = a.Close()
+	a2 := reopenMergeArchive(t, dir)
+	if got := allClusterIDs(t, a2); !equalIDs(got, want) {
+		t.Fatalf("%d records after reopen, want %d", len(got), len(want))
+	}
+	if _, err := os.Stat(stuck); err == nil {
+		t.Errorf("%s still on disk after reopen", filepath.Base(stuck))
+	}
+}
+
+// truncatedImageWithNote truncates an archive while a reader pins its write target (the segment
+// with the highest file number) and returns a copy of the store taken before the unpin: one note
+// naming that segment, whose file is still on disk.
+func truncatedImageWithNote(t *testing.T) (image, shardDir, note, named string) {
+	t.Helper()
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 300)
+	sh := a.c.shards[0]
+	sh.mu.RLock()
+	act := sh.act
+	sh.mu.RUnlock()
+	act.pin()
+	a.c.Truncate()
+	image = copyTree(t, dir)
+	act.unpin()
+	_ = a.Close()
+	shardDir = findShardDir(t, image)
+	notes := notesIn(t, shardDir)
+	if len(notes) != 1 {
+		t.Fatalf("want one retire note in the image, have %v", notes)
+	}
+	return image, shardDir, notes[0], filepath.Join(shardDir, filepath.Base(act.path))
+}
+
+// appendMarked appends n records with ClusterId 10000.. and checks the archive holds exactly them.
+func appendMarked(t *testing.T, a *Archive, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		ad, _ := classad.ParseOld(fmt.Sprintf("ClusterId = %d\nPad = %q", 10000+i, strings.Repeat("m", 60)))
+		if err := a.Append(ad); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := a.Count(); c != n {
+		t.Fatalf("archive holds %d records, want %d", c, n)
+	}
+}
+
+// TestRetireNoteSurvivingOpenBlocksNumberReuse: an open that deletes a note's files but cannot
+// remove the note itself leaves the note for the next open. Segments created in between must not
+// take a number the note names, or that next open deletes them.
+func TestRetireNoteSurvivingOpenBlocksNumberReuse(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	image, _, note, named := truncatedImageWithNote(t)
+	off := failUnlink(t, note)
+	b := reopenMergeArchive(t, image)
+	off()
+	if _, err := os.Stat(note); err != nil {
+		t.Fatalf("note removed despite the failed unlink: %v", err)
+	}
+	if _, err := os.Stat(named); err == nil {
+		t.Fatalf("%s not deleted at open", filepath.Base(named))
+	}
+	const n = 400
+	appendMarked(t, b, n)
+	if _, err := os.Stat(named); err == nil {
+		t.Fatalf("a new segment took %s, which the surviving note names", filepath.Base(named))
+	}
+	_ = b.Close()
+
+	c := reopenMergeArchive(t, image)
+	if got := c.Count(); got != n {
+		t.Fatalf("second open holds %d records, want %d", got, n)
+	}
+	if _, err := os.Stat(note); err == nil {
+		t.Error("note not consumed at the second open")
+	}
+}
+
+// TestRetireNoteSurvivingOpenSkipsNamedFile: a file a note names that the open cannot delete is
+// not loaded, its number is not reused, and the next open deletes it.
+func TestRetireNoteSurvivingOpenSkipsNamedFile(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	image, _, note, named := truncatedImageWithNote(t)
+	off := failUnlink(t, named)
+	b := reopenMergeArchive(t, image)
+	off()
+	if _, err := os.Stat(named); err != nil {
+		t.Fatalf("%s gone despite the failed unlink: %v", filepath.Base(named), err)
+	}
+	if got := b.Count(); got != 0 {
+		t.Fatalf("truncated archive reopened with %d records: the retired file was loaded", got)
+	}
+	if _, err := os.Stat(note); err != nil {
+		t.Fatalf("note removed while a file it names is still on disk: %v", err)
+	}
+	const n = 400
+	appendMarked(t, b, n)
+	_ = b.Close()
+
+	c := reopenMergeArchive(t, image)
+	if got := c.Count(); got != n {
+		t.Fatalf("second open holds %d records, want %d", got, n)
+	}
+	if _, err := os.Stat(named); err == nil {
+		t.Errorf("%s still on disk after the second open", filepath.Base(named))
 	}
 }

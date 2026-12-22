@@ -21,8 +21,8 @@ import (
 // the segment files to delete. The reap that unlinks the last of them removes the note, and
 // recovery deletes every file a note names before it loads segments (finishPendingRetires). A
 // file number is never reused while a note can still name it: numbers only grow within a process,
-// and at open every note is consumed before the allocator's counter is derived from the files
-// that remain.
+// and at open the allocator's counter is raised above every number a note that survives the open
+// still names.
 
 // retireNoteSuffix ends a note's file name. A note is named after the first segment it lists,
 // which is retired exactly once, so two notes never share a name.
@@ -30,7 +30,8 @@ const retireNoteSuffix = ".retiring"
 
 // retireNote is the in-memory side of one note file: how many of the files it names are still on
 // disk, plus one hold for the writer until the note itself is durable. Whoever releases the last
-// count removes the file.
+// count removes the file. A file whose unlink failed is never released, so its note stays for the
+// next open to finish.
 type retireNote struct {
 	path string
 	left atomic.Int32
@@ -38,7 +39,7 @@ type retireNote struct {
 
 func (n *retireNote) release() {
 	if n.left.Add(-1) == 0 {
-		_ = os.Remove(n.path)
+		unlinkRetired(n.path) //nolint:errcheck // a note left behind names only retired files; the next open consumes it
 	}
 }
 
@@ -75,6 +76,7 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 	n := &retireNote{}
 	n.left.Store(1) // the writer's hold, released once the note is durable
 	var names []string
+	stuck := false // a file the reap already failed to unlink: the note outlives the process
 	for _, s := range segs {
 		if s == nil || !s.persistent || s.path == "" {
 			continue
@@ -86,6 +88,7 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 			names = append(names, filepath.Base(s.path))
 		} else if _, err := os.Lstat(s.path); err == nil {
 			names = append(names, filepath.Base(s.path))
+			stuck = true
 		}
 		s.reapMu.Unlock()
 	}
@@ -100,7 +103,9 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 		_ = os.Remove(n.path)
 		return false
 	}
-	n.release()
+	if !stuck {
+		n.release()
+	}
 	return true
 }
 
@@ -108,14 +113,34 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 // path. Nil in production.
 var retireNoteHook func(path string)
 
+// unlinkFailHook is a test seam: when set and it returns a non-nil error for a path, unlinkRetired
+// fails with that error instead of unlinking. Nil in production.
+var unlinkFailHook atomic.Pointer[func(path string) error]
+
+// unlinkRetired unlinks a retired segment's data file or a retire note: the two unlinks whose
+// failure the note protocol has to survive.
+func unlinkRetired(path string) error {
+	if h := unlinkFailHook.Load(); h != nil {
+		if err := (*h)(path); err != nil {
+			return &os.PathError{Op: "remove", Path: path, Err: err}
+		}
+	}
+	return os.Remove(path)
+}
+
 // finishPendingRetires deletes every segment file a note in shardDir names, with its sidecars, and
 // then the note. Called during recovery before segments are loaded. A name that is not a segment
-// file of this directory is ignored rather than trusted. A note that cannot be read is left for
-// the next open.
-func finishPendingRetires(shardDir string) {
+// file of this directory is ignored rather than trusted.
+//
+// A note that outlives this pass (a file or the note itself could not be removed) still names its
+// files, and the next open deletes them again. So recovery must not load a file such a note names
+// (skip), and the allocator must not hand out a number it names (maxNamed): a new segment under
+// that number would be deleted at that later open. A note that cannot be read is an error, since
+// what it names is unknown.
+func finishPendingRetires(shardDir string) (skip map[string]bool, maxNamed uint64, err error) {
 	entries, err := os.ReadDir(shardDir)
 	if err != nil {
-		return
+		return nil, 0, nil // loadShard's own ReadDir reports it
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), retireNoteSuffix) {
@@ -124,24 +149,42 @@ func finishPendingRetires(shardDir string) {
 		note := filepath.Join(shardDir, e.Name())
 		body, err := os.ReadFile(note)
 		if err != nil {
-			continue
+			return nil, 0, fmt.Errorf("read retire note %s: %w", note, err)
 		}
+		var names []string
 		ok := true
 		for _, name := range strings.Split(string(body), "\n") {
 			name = strings.TrimSpace(name)
 			if !isSegFileName(name) {
 				continue
 			}
-			for _, p := range []string{name, name + ".idx", name + ".kidx"} {
-				if err := os.Remove(filepath.Join(shardDir, p)); err != nil && !os.IsNotExist(err) && p == name {
-					ok = false
-				}
+			names = append(names, name)
+			if err := unlinkRetired(filepath.Join(shardDir, name)); err != nil && !os.IsNotExist(err) {
+				ok = false
 			}
+			_ = os.Remove(filepath.Join(shardDir, name+".idx"))
+			_ = os.Remove(filepath.Join(shardDir, name+".kidx"))
 		}
 		if ok {
-			_ = os.Remove(note)
+			if err := unlinkRetired(note); err == nil || os.IsNotExist(err) {
+				continue
+			}
+		}
+		for _, name := range names {
+			var n uint64
+			var d uint32
+			if _, err := fmt.Sscanf(name, "seg-%d.d%d.dat", &n, &d); err == nil {
+				maxNamed = max(maxNamed, n)
+			}
+			if _, err := os.Lstat(filepath.Join(shardDir, name)); err == nil {
+				if skip == nil {
+					skip = map[string]bool{}
+				}
+				skip[name] = true
+			}
 		}
 	}
+	return skip, maxNamed, nil
 }
 
 // isSegFileName reports whether name is exactly a live segment file name, seg-N.dK.dat.

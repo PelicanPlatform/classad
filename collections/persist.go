@@ -952,13 +952,17 @@ func (c *Collection) mapSegmentFile(shardDir string, sf segFile, id uint32) (m m
 
 // loadShard mmaps the existing segment files under shardDir (in file-number order,
 // which is commit order), scans each for its written extent, and rebuilds the
-// shard's directory. Returns the highest segment file number seen.
+// shard's directory. Returns the highest segment file number seen or still named by a retire
+// note.
 func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	// Complete any merge a crash interrupted, so the directory below is never a half-merged
 	// mixture of a merged segment and the sources it replaced.
 	finishPendingMerges(shardDir)
 	// Delete the segments a previous process retired but could not unlink before it exited.
-	finishPendingRetires(shardDir)
+	retiredLeft, maxNum, err := finishPendingRetires(shardDir)
+	if err != nil {
+		return 0, err
+	}
 	// Per-shard phase timing, folded into the collection's open diagnostic when the shard finishes,
 	// so a slow reopen names the phase (map segments / rebuild directory / recompute zones / ...).
 	var tm OpenTiming
@@ -976,7 +980,6 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 		return 0, err
 	}
 	var files []segFile
-	var maxNum uint64
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -990,6 +993,9 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 		var n uint64
 		var dictID uint32
 		if _, err := fmt.Sscanf(e.Name(), "seg-%d.d%d.dat", &n, &dictID); err == nil {
+			if retiredLeft[e.Name()] {
+				continue // retired, and a note still says so: never live again
+			}
 			files = append(files, segFile{n, dictID, e.Name()})
 			if n > maxNum {
 				maxNum = n

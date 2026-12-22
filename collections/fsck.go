@@ -512,6 +512,10 @@ func Fsck(dir string) (*FsckReport, error) {
 			switch {
 			case strings.HasSuffix(f.Name(), ".idx"), f.Name() == dirSnapName:
 				continue // sidecars and the directory snapshot: derived, checked per segment
+			case strings.HasSuffix(f.Name(), retireNoteSuffix):
+				r.Strays = append(r.Strays, FsckStray{path,
+					"retire note: the next open deletes the segment files it names"})
+				continue
 			case !strings.HasSuffix(f.Name(), ".dat"):
 				r.Strays = append(r.Strays, FsckStray{path,
 					"not a segment data file; recovery ignores it"})
