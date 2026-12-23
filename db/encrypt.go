@@ -89,6 +89,21 @@ func resolveCrypto(dir string, poolKeys []KEK) (*dbCrypto, error) {
 	return newDBCrypto(master, rows, poolKeys, true)
 }
 
+// ResolveDataKey returns the data key for a store kept in dir, for a caller that opens a
+// collections store itself (collections.Options.DataKey) instead of through OpenConfig. The master is
+// resolved exactly as OpenConfig resolves it: with pool keys, from masterkeys.json in dir, minted and
+// wrapped under each key on first use, with a wrapping added for any key not yet represented; without
+// them, from masterkey.unprotected in dir. protected reports whether the master is wrapped under pool
+// keys. It errors when a wrapped master exists and none of poolKeys opens it. An empty dir gives an
+// ephemeral key that is not persisted.
+func ResolveDataKey(dir string, poolKeys []KEK) (dataKey []byte, protected bool, err error) {
+	c, err := resolveCrypto(dir, poolKeys)
+	if err != nil {
+		return nil, false, err
+	}
+	return c.data(), c.protected(), nil
+}
+
 // newDBCrypto derives the data and backup subkeys from a master. atRest records whether that master is
 // protected (see dbCrypto.atRest).
 func newDBCrypto(master []byte, rows []crypt.MasterKeyRow, poolKeys []KEK, atRest bool) (*dbCrypto, error) {
