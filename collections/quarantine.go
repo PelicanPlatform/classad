@@ -45,6 +45,10 @@ type QuarantineReport struct {
 	Dir     string
 	DryRun  bool
 	Restore bool // the moves are out of quarantine/ rather than into it
+	// Dictionaries are the dictionary files a restore moved back from dicts/attic/ into dicts/
+	// (or would), before any segment: Open retires a dictionary there when no segment in a
+	// shard directory names it, which is the case while its segments are under quarantine/.
+	Dictionaries []QuarantineMove
 	// Segments are the segments moved, or that would move, in the order given.
 	Segments []QuarantinedSegment
 	// DroppedSnapshots are the shard directory snapshots removed (or that would be). A snapshot
@@ -67,6 +71,9 @@ func (r *QuarantineReport) String() string {
 		verb = "would move"
 	}
 	fmt.Fprintf(&b, "%s %s: %d segment(s)\n", what, r.Dir, len(r.Segments))
+	for _, mv := range r.Dictionaries {
+		fmt.Fprintf(&b, "  %s %s -> %s\n", verb, mv.From, mv.To)
+	}
 	for _, s := range r.Segments {
 		for _, mv := range s.Moves {
 			fmt.Fprintf(&b, "  %s %s -> %s\n", verb, mv.From, mv.To)
@@ -190,7 +197,13 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 // segment rewrite (ErrPendingRecovery), and refuses a segment whose shard already holds a
 // segment with the same file number -- the store has reissued the number since, and a shard
 // cannot hold two -- or whose destination, or a sidecar's, exists. quarantine/, quarantine/<n>/
-// and the shard directory must each be a directory, not a symlink. Every check is made before
+// and the shard directory must each be a directory, not a symlink.
+//
+// A dictionary a restored segment names that dicts/ no longer holds -- Open retires one to
+// dicts/attic/ once no segment in a shard directory names it, as happens while its segments
+// are under quarantine/ -- is moved back from dicts/attic/ first, and reported in
+// Dictionaries. One that is in neither, and of which no segment Open will load after the
+// restore carries a copy in its trailer, is refused. Every check is made before
 // anything moves; an error after the first move returns the report of what moved with it. The
 // store must be closed, as for QuarantineSegments.
 func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions) (*QuarantineReport, error) {
@@ -210,6 +223,7 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 	type restore struct {
 		from, to string
 		num      uint64
+		dictID   uint32
 	}
 	var restores []restore
 	seen := map[string]bool{}
@@ -243,7 +257,7 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 		}
 		seen[abs] = true
 		touched[shardDir] = true
-		restores = append(restores, restore{from: abs, to: filepath.Join(shardDir, name), num: sf.num})
+		restores = append(restores, restore{from: abs, to: filepath.Join(shardDir, name), num: sf.num, dictID: sf.dictID})
 	}
 	r := &QuarantineReport{Dir: absDir, DryRun: opts.DryRun, Restore: true}
 	if len(restores) == 0 {
@@ -284,6 +298,35 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 			return nil, ferr
 		}
 	}
+	dictUsers := map[uint32]string{}
+	var restoring []string
+	for _, rs := range restores {
+		dictUsers[rs.dictID] = rs.from
+		restoring = append(restoring, rs.from)
+	}
+	dictMoves, err := restoreDictMoves(absDir, len(shardDirs), dictUsers, restoring)
+	if err != nil {
+		return nil, err
+	}
+	// The dictionaries go back first: one in dicts/ with its segments still under quarantine/ is
+	// retired again by the next open, while a segment back without its dictionary stops Open.
+	for _, mv := range dictMoves {
+		if !opts.DryRun {
+			if _, lerr := os.Lstat(mv.To); lerr == nil {
+				return r, fmt.Errorf("restore: %s already exists; not moving %s over it", mv.To, mv.From)
+			}
+			if rerr := os.Rename(mv.From, mv.To); rerr != nil {
+				return r, fmt.Errorf("restore: moving %s: %w", mv.From, rerr)
+			}
+		}
+		r.Dictionaries = append(r.Dictionaries, mv)
+	}
+	if len(dictMoves) > 0 && !opts.DryRun {
+		dictsDir := filepath.Join(absDir, "dicts")
+		if serr := syncDirs([]string{dictsDir, filepath.Join(dictsDir, "attic")}); serr != nil {
+			return r, fmt.Errorf("restore: %w", serr)
+		}
+	}
 	var dirs []string
 	var moveErr error
 	for _, rs := range restores {
@@ -305,6 +348,66 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 		return r, errors.Join(moveErr, err)
 	}
 	return r, errors.Join(moveErr, err, syncDirs(append(sortedShardDirs(touched), dirs...)))
+}
+
+// restoreDictMoves plans the dictionary files a restore needs back. users maps each dictionary
+// id the restored segments name to one of those segments (for the error); restoring lists them
+// all. A non-zero id dicts/ does not hold is moved back from dicts/attic/ when it is there. One
+// that is in neither is refused unless a copy rides in the trailer of a segment file Open will
+// load after the restore -- one in a shard directory, or one being restored -- which Open
+// writes back to dicts/ itself (restoreDictsFromSegments).
+func restoreDictMoves(dir string, shards int, users map[uint32]string, restoring []string) ([]QuarantineMove, error) {
+	dictsDir := filepath.Join(dir, "dicts")
+	atticDir := filepath.Join(dictsDir, "attic")
+	ids := map[uint32]bool{}
+	for id := range users {
+		ids[id] = true
+	}
+	var moves []QuarantineMove
+	want := map[uint32]bool{}
+	for _, id := range sortedDictIDs(ids) {
+		if id == 0 { // the base codec comes from Options, never a file
+			continue
+		}
+		name := fmt.Sprintf("%d.zst", id)
+		_, err := os.Lstat(filepath.Join(dictsDir, name))
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("restore: %w", err)
+		}
+		if st, aerr := os.Lstat(filepath.Join(atticDir, name)); aerr == nil && st.Mode().IsRegular() {
+			moves = append(moves, QuarantineMove{From: filepath.Join(atticDir, name), To: filepath.Join(dictsDir, name)})
+			continue
+		}
+		want[id] = true
+	}
+	if len(want) == 0 {
+		return moves, nil
+	}
+	found := sweepDictReplicas(dir, shards, want)
+	for _, p := range restoring {
+		tr, ok := readSegTrailerFile(p)
+		if !ok {
+			continue
+		}
+		for id := range want {
+			if _, have := found[id]; have {
+				continue
+			}
+			if d, has := tr.dictReplica(id); has && usableDictReplica(d, id) {
+				found[id] = foundReplica{from: p}
+			}
+		}
+	}
+	for _, id := range sortedDictIDs(want) {
+		if _, ok := found[id]; !ok {
+			return nil, fmt.Errorf("restore: %s names dictionary %d, which is in neither %s nor %s, and no segment carries a copy",
+				users[id], id, dictsDir, atticDir)
+		}
+	}
+	return moves, nil
 }
 
 // quarantineCand is a segment file to move into quarantine/: its shard directory and name.

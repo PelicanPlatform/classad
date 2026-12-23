@@ -628,3 +628,162 @@ func TestQuarantineRefusesSymlinkedDirectories(t *testing.T) {
 		t.Errorf("quarantined segment moved: %v", serr)
 	}
 }
+
+// TestRestoreQuarantinedBringsBackARetiredDictionary: while the only segments naming a
+// dictionary are under quarantine/, Open retires the dictionary to dicts/attic/. Restoring them
+// moves it back into dicts/ first (and a dry run says so), and the store opens with every record.
+func TestRestoreQuarantinedBringsBackARetiredDictionary(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	codec, err := NewZSTDCodec(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ArchiveOptions{Dir: t.TempDir(), SegmentSize: 1 << 14, Codec: codec, GroupSchemaCount: -1}
+	a, err := CreateArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(tag string) func(int) string {
+		return func(i int) string {
+			return fmt.Sprintf(`[ Owner = "%s_user%d"; Cmd = "/opt/%s/sw%d/bin/run_%d.sh"; Site = "%s_SITE_%d"; Note = "%s%dq%dzz"; ProcId = %d; ClusterId = %d ]`,
+				tag, i%17, tag, i%11, i%23, tag, i%7, tag, i*7919, i*104729, i, i/10)
+		}
+	}
+	shape := mk("alpha")
+	app := func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			if aerr := a.Append(mustParse(t, shape(i))); aerr != nil {
+				t.Fatal(aerr)
+			}
+		}
+	}
+	app(0, 400)
+	if _, rerr := a.RetrainDict(0); rerr != nil {
+		t.Fatal(rerr)
+	}
+	shape = mk("bravo")
+	app(400, 800)
+	shape = mk("charlie")
+	app(800, 1100)
+	if _, rerr := a.RetrainDict(0); rerr != nil {
+		t.Fatal(rerr)
+	}
+	app(1100, 1500)
+	if cerr := a.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	want := archiveAds(t, opts)
+
+	// Every segment of the lowest trained dictionary, none of them the write target.
+	shardDir := filepath.Join(opts.Dir, "0")
+	target, _, err := shardWriteTarget(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := shardSegFiles(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDict := map[uint32][]string{}
+	for _, sf := range files {
+		byDict[sf.dictID] = append(byDict[sf.dictID], sf.name)
+	}
+	var pick uint32
+	for id := range byDict {
+		if id != 0 && (pick == 0 || id < pick) {
+			pick = id
+		}
+	}
+	if pick == 0 {
+		t.Fatal("fixture: no trained dictionary in use")
+	}
+	var paths []string
+	for _, name := range byDict[pick] {
+		if name == target {
+			t.Fatalf("fixture: dictionary %d is the write target's", pick)
+		}
+		paths = append(paths, filepath.Join(shardDir, name))
+	}
+	rep, err := QuarantineSegments(opts.Dir, paths, QuarantineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cerr := b.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	name := fmt.Sprintf("%d.zst", pick)
+	dictFile := filepath.Join(realDir(t, opts.Dir), "dicts", name)
+	atticFile := filepath.Join(realDir(t, opts.Dir), "dicts", "attic", name)
+	if _, serr := os.Stat(atticFile); serr != nil {
+		t.Fatalf("fixture: dictionary %d not retired to the attic: %v", pick, serr)
+	}
+	if _, serr := os.Stat(dictFile); serr == nil {
+		t.Fatalf("fixture: dictionary %d still in dicts/", pick)
+	}
+
+	var back []string
+	for _, s := range rep.Segments {
+		back = append(back, s.To)
+	}
+	wantMove := []QuarantineMove{{From: atticFile, To: dictFile}}
+	before := treeState(t, opts.Dir)
+	dry, err := RestoreQuarantined(opts.Dir, back, QuarantineOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if fmt.Sprint(dry.Dictionaries) != fmt.Sprint(wantMove) {
+		t.Errorf("dry run dictionaries %v; want %v", dry.Dictionaries, wantMove)
+	}
+	if !strings.Contains(dry.String(), atticFile) {
+		t.Errorf("dry run report does not name the dictionary move:\n%s", dry)
+	}
+	if after := treeState(t, opts.Dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a dry run changed the store")
+	}
+	got, err := RestoreQuarantined(opts.Dir, back, QuarantineOptions{})
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if fmt.Sprint(got.Dictionaries) != fmt.Sprint(wantMove) {
+		t.Errorf("restore dictionaries %v; want %v", got.Dictionaries, wantMove)
+	}
+	if _, serr := os.Stat(dictFile); serr != nil {
+		t.Errorf("dictionary not back in dicts/: %v", serr)
+	}
+	c, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatalf("Open after the restore: %v", err)
+	}
+	if cerr := c.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	diffMultisets(t, "after quarantine, open, restore", archiveAds(t, opts), want)
+}
+
+// TestRestoreQuarantinedRefusesALostDictionary: a restored segment naming a dictionary that is
+// in neither dicts/ nor dicts/attic/, with no copy in any segment's trailer, is refused before
+// anything moves.
+func TestRestoreQuarantinedRefusesALostDictionary(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	q := filepath.Join(dir, quarantineDir, "0", "seg-900.d5.dat")
+	writeFiles(t, 4096, q, filepath.Join(dir, "0", "seg-1.d0.dat"))
+	before := treeState(t, dir)
+	for _, dry := range []bool{true, false} {
+		if _, err := RestoreQuarantined(dir, []string{q}, QuarantineOptions{DryRun: dry}); err == nil ||
+			!strings.Contains(err.Error(), "dictionary 5") {
+			t.Errorf("dry run %v: %v", dry, err)
+		}
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused restore moved something")
+	}
+}
