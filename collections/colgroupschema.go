@@ -582,7 +582,7 @@ func (c *Collection) refreshGroupSchemas(st *schemaScanState) {
 	if c.groupSchemaCountOrDefault() <= 0 {
 		return // groups disabled: nothing to adopt or re-columnarize
 	}
-	next := c.groupSchemasFor(st.schema)
+	next := c.keepCommittedGroups(st.schema, st.groups, c.groupSchemasFor(st.schema))
 	if c.sameGroupSet(st.groups, next) {
 		return // unchanged: keep the light refresh, do no new work
 	}
@@ -596,6 +596,104 @@ func (c *Collection) refreshGroupSchemas(st *schemaScanState) {
 	// Segments built under the OLD group set are brought current by the pass's convergence step
 	// (convergeStaleSegments), bounded by the columnar budget and run on EVERY pass -- not just this
 	// one, which would leave a backlog larger than one budget unconverged for good.
+}
+
+// keepCommittedGroups applies the stability gate to removals as groupSchemasFor applies it to
+// additions. fresh is what one new sample derives. A committed group stays, exactly as committed,
+// while it recurs in any of the last groupStabilityRuns retained derivations or in fresh. New groups
+// from fresh fill the remaining slots, up to the group count, when they share no attribute with a
+// group that stays.
+//
+// Every change to the committed set rewrites every columnarized segment (recolumnarizeStale), so a
+// group dropped because one sample missed it, and re-added three derivations later, cost two
+// rewrites of the whole archive. A group kept after its members stopped co-occurring costs only a
+// partial rate. A missing or unreadable history keeps every committed group; a gate of one run takes
+// fresh as it is.
+func (c *Collection) keepCommittedGroups(base *adSchema, committed, fresh []*colGroup) []*colGroup {
+	runs := c.groupStabilityRuns()
+	if len(committed) == 0 || runs <= 1 {
+		return fresh
+	}
+	k := c.groupSchemaCountOrDefault()
+	hist, ok := c.retainedGroupSets(runs)
+	var freshSets [][]string
+	for _, g := range fresh {
+		freshSets = append(freshSets, c.groupMemberNames(g))
+	}
+	recursAnywhere := func(names []string) bool {
+		if !ok {
+			return true // no evidence either way: keep what is committed
+		}
+		if groupRecurs(names, [][][]string{freshSets}, defaultGroupRecurOverlap) {
+			return true
+		}
+		for _, deriv := range hist {
+			if groupRecurs(names, [][][]string{deriv}, defaultGroupRecurOverlap) {
+				return true
+			}
+		}
+		return false
+	}
+	var out []*colGroup
+	taken := map[uint32]struct{}{}
+	var keptSets [][]string
+	for _, g := range committed {
+		if g == nil || len(out) >= k {
+			continue
+		}
+		valid := len(g.ids) > 0
+		for _, id := range g.ids {
+			if base.hasField(id) {
+				valid = false // the base schema carries it now: not a group member any more
+				break
+			}
+		}
+		names := c.groupMemberNames(g)
+		if !valid || !recursAnywhere(names) {
+			continue
+		}
+		out = append(out, g)
+		keptSets = append(keptSets, names)
+		for _, id := range g.ids {
+			taken[id] = struct{}{}
+		}
+	}
+	for i, g := range fresh {
+		if len(out) >= k {
+			break
+		}
+		// The same structure as a group that stays is that group, not a second one: membership drift
+		// within it is not a reason to rewrite.
+		if len(keptSets) > 0 && groupRecurs(freshSets[i], [][][]string{keptSets}, defaultGroupRecurOverlap) {
+			continue
+		}
+		overlaps := false
+		for _, id := range g.ids {
+			if _, dup := taken[id]; dup {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			continue
+		}
+		out = append(out, g)
+		for _, id := range g.ids {
+			taken[id] = struct{}{}
+		}
+	}
+	return out
+}
+
+// groupMemberNames returns a group's member attribute names, as derivations record them.
+func (c *Collection) groupMemberNames(g *colGroup) []string {
+	names := make([]string, 0, len(g.ids))
+	for _, id := range g.ids {
+		if n, ok := c.schemaFieldName(id); ok {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // groupSchemaCountOrDefault resolves Options.GroupSchemaCount: 0 takes the default, negative
