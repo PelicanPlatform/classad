@@ -99,13 +99,13 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 	if retireNoteHook != nil {
 		retireNoteHook(n.path)
 	}
-	if err := writeFileSync(n.path, []byte(strings.Join(names, "\n"))); err != nil {
+	if err := writeRetireFile(n.path, []byte(strings.Join(names, "\n"))); err != nil {
 		_ = os.Remove(n.path)
 		return false
 	}
 	// The note's name must be durable before anything it supersedes (a rewrite's marker) is
 	// removed. A note left behind by a failed sync names only retired files, so it is harmless.
-	if err := syncDir(sh.segDir); err != nil {
+	if err := syncRetireDir(sh.segDir); err != nil {
 		return false
 	}
 	if !stuck {
@@ -118,19 +118,44 @@ func (sh *shard) noteRetired(segs []*segment) bool {
 // path. Nil in production.
 var retireNoteHook func(path string)
 
-// unlinkFailHook is a test seam: when set and it returns a non-nil error for a path, unlinkRetired
-// fails with that error instead of unlinking. Nil in production.
-var unlinkFailHook atomic.Pointer[func(path string) error]
+// retireFailHook is a test seam: when set and it returns a non-nil error for an operation on a
+// path, that step fails with the error instead of running. op is "remove" (unlinkRetired),
+// "write" (writeRetireFile) or "sync" (syncRetireDir). Nil in production.
+var retireFailHook atomic.Pointer[func(op, path string) error]
+
+func retireFault(op, path string) error {
+	if h := retireFailHook.Load(); h != nil {
+		if err := (*h)(op, path); err != nil {
+			return &os.PathError{Op: op, Path: path, Err: err}
+		}
+	}
+	return nil
+}
 
 // unlinkRetired unlinks a retired segment's data file or a retire note: the two unlinks whose
 // failure the note protocol has to survive.
 func unlinkRetired(path string) error {
-	if h := unlinkFailHook.Load(); h != nil {
-		if err := (*h)(path); err != nil {
-			return &os.PathError{Op: "remove", Path: path, Err: err}
-		}
+	if err := retireFault("remove", path); err != nil {
+		return err
 	}
 	return os.Remove(path)
+}
+
+// writeRetireFile is writeFileSync for a retire note or a rewrite's marker.
+func writeRetireFile(path string, data []byte) error {
+	if err := retireFault("write", path); err != nil {
+		return err
+	}
+	return writeFileSync(path, data)
+}
+
+// syncRetireDir is syncDir for the directory syncs that order a note or a marker against the
+// renames and unlinks it covers.
+func syncRetireDir(dir string) error {
+	if err := retireFault("sync", dir); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // finishPendingRetires deletes every segment file a note in shardDir names, with its sidecars, and

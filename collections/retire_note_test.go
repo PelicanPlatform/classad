@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -384,16 +385,34 @@ func TestFinishPendingRetires(t *testing.T) {
 // (also registered as cleanup) is called.
 func failUnlink(t *testing.T, fail ...string) func() {
 	t.Helper()
-	h := func(p string) error {
-		if slices.Contains(fail, p) {
+	return failRetire(t, func(op, p string) error {
+		if op == "remove" && slices.Contains(fail, p) {
 			return syscall.EPERM
 		}
 		return nil
-	}
-	unlinkFailHook.Store(&h)
-	off := func() { unlinkFailHook.Store(nil) }
+	})
+}
+
+// failRetire installs h as retireFailHook until the returned function (also registered as cleanup)
+// is called.
+func failRetire(t *testing.T, h func(op, path string) error) func() {
+	t.Helper()
+	retireFailHook.Store(&h)
+	off := func() { retireFailHook.Store(nil) }
 	t.Cleanup(off)
 	return off
+}
+
+// failNthSync makes the nth syncRetireDir of dir (counting from 1) fail with EIO.
+func failNthSync(t *testing.T, dir string, nth int) func() {
+	t.Helper()
+	var calls atomic.Int32
+	return failRetire(t, func(op, p string) error {
+		if op == "sync" && p == dir && int(calls.Add(1)) == nth {
+			return syscall.EIO
+		}
+		return nil
+	})
 }
 
 // TestTruncateUnlinkFailureKeepsNote: a truncated segment no reader pins is reaped at once; when
@@ -569,5 +588,354 @@ func TestRetireNoteSurvivingOpenSkipsNamedFile(t *testing.T) {
 	}
 	if _, err := os.Stat(named); err == nil {
 		t.Errorf("%s still on disk after the second open", filepath.Base(named))
+	}
+}
+
+// TestRewriteMarkerSyncFailureAborts: a rewrite whose marker cannot be made durable must not rename
+// its output into place. It aborts with the sources untouched and no marker left.
+func TestRewriteMarkerSyncFailureAborts(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 500)
+	want := allClusterIDs(t, a)
+	run := sealedRun(t, a, 3)
+	shardDir := findShardDir(t, dir)
+	before := rewriteCount(t, a)
+	off := failNthSync(t, shardDir, 1)
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	off()
+	if ok {
+		t.Fatal("merge reported success although its marker was not durable")
+	}
+	if m := markersIn(t, shardDir); len(m) != 0 {
+		t.Errorf("marker left after the abort: %v", m)
+	}
+	if after := rewriteCount(t, a); after != before {
+		t.Errorf("segments changed by an aborted merge: %s -> %s", before, after)
+	}
+	for _, s := range run {
+		if _, err := os.Stat(s.path); err != nil {
+			t.Errorf("source %s gone after the abort: %v", filepath.Base(s.path), err)
+		}
+	}
+	_ = a.Close()
+	a2 := reopenMergeArchive(t, dir)
+	if got := allClusterIDs(t, a2); !equalIDs(got, want) {
+		t.Fatalf("%d records after reopen, want %d", len(got), len(want))
+	}
+}
+
+// TestRewriteNoteFailureKeepsMarker: when the retire note for a pinned source cannot be made
+// durable, or the directory sync before the marker's removal fails, the merge marker stays, so an
+// exit before the source's deferred unlink still finds the source retired at the next open.
+func TestRewriteNoteFailureKeepsMarker(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	cases := map[string]struct {
+		fail     func(t *testing.T, shardDir string) func()
+		wantNote bool
+	}{
+		"note write": {fail: func(t *testing.T, _ string) func() {
+			return failRetire(t, func(op, p string) error {
+				if op == "write" && strings.HasSuffix(p, retireNoteSuffix) {
+					return syscall.ENOSPC
+				}
+				return nil
+			})
+		}},
+		// The syncs of a pinned merge, in order: the marker's, the note's, the one before the
+		// marker's removal.
+		"note sync":           {fail: func(t *testing.T, d string) func() { return failNthSync(t, d, 2) }, wantNote: true},
+		"marker-removal sync": {fail: func(t *testing.T, d string) func() { return failNthSync(t, d, 3) }, wantNote: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			a := buildMergeArchive(t, dir, 500)
+			want := allClusterIDs(t, a)
+			run := sealedRun(t, a, 3)
+			if len(run) < 3 {
+				t.Fatalf("need >=3 sealed segments, got %d", len(run))
+			}
+			pinned := run[1]
+			pinnedName := filepath.Base(pinned.path)
+			pinned.pin()
+			shardDir := findShardDir(t, dir)
+			off := tc.fail(t, shardDir)
+			a.c.maintMu.Lock()
+			ok := a.c.mergeSegments(a.c.shards[0], run)
+			a.c.maintMu.Unlock()
+			off()
+			if !ok {
+				t.Fatal("mergeSegments reported failure")
+			}
+			if m := markersIn(t, shardDir); len(m) != 1 {
+				t.Fatalf("want the merge marker kept, have %v", m)
+			}
+			if n := notesIn(t, shardDir); (len(n) == 1) != tc.wantNote {
+				t.Fatalf("retire notes %v, want one: %v", n, tc.wantNote)
+			}
+
+			image := copyTree(t, dir)
+			pinned.unpin()
+			_ = a.Close()
+			if _, err := os.Stat(filepath.Join(shardDir, pinnedName)); err == nil {
+				t.Errorf("source %s survived its last unpin", pinnedName)
+			}
+
+			for _, d := range []string{image, dir} {
+				a2 := reopenMergeArchive(t, d)
+				if got := allClusterIDs(t, a2); !equalIDs(got, want) {
+					t.Fatalf("%s: %d records after reopen, want %d", d, len(got), len(want))
+				}
+				sd := findShardDir(t, d)
+				if _, err := os.Stat(filepath.Join(sd, pinnedName)); err == nil {
+					t.Errorf("%s: source %s still on disk after reopen", d, pinnedName)
+				}
+				if m := markersIn(t, sd); len(m) != 0 {
+					t.Errorf("%s: marker not consumed at open: %v", d, m)
+				}
+				if n := notesIn(t, sd); len(n) != 0 {
+					t.Errorf("%s: retire note not consumed at open: %v", d, n)
+				}
+				_ = a2.Close()
+			}
+		})
+	}
+}
+
+// TestRewriteDiscardedWhenTruncatedMidCommit: a Truncate that lands after a rewrite has written its
+// marker, but before the swap, discards the output and the marker, so the next open is empty.
+func TestRewriteDiscardedWhenTruncatedMidCommit(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 500)
+	run := sealedRun(t, a, 3)
+	shardDir := findShardDir(t, dir)
+	var truncated atomic.Bool
+	failRetire(t, func(op, p string) error {
+		if op == "sync" && p == shardDir && truncated.CompareAndSwap(false, true) {
+			a.c.Truncate() // the marker exists; the output is not yet renamed
+		}
+		return nil
+	})
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	if !truncated.Load() {
+		t.Fatal("the merge never reached its marker sync")
+	}
+	if ok {
+		t.Fatal("merge published over a Truncate")
+	}
+	if m := markersIn(t, shardDir); len(m) != 0 {
+		t.Errorf("marker left after the discard: %v", m)
+	}
+	if n := a.Count(); n != 0 {
+		t.Errorf("truncated archive holds %d records", n)
+	}
+	_ = a.Close()
+	a2 := reopenMergeArchive(t, dir)
+	if n := a2.Count(); n != 0 {
+		t.Fatalf("truncated archive reopened with %d records", n)
+	}
+}
+
+func TestRewriteSourcesMovedLocked(t *testing.T) {
+	segs := []*segment{{id: 0}, {id: 1}, {id: 2}}
+	sh := &shard{segs: slices.Clone(segs), act: segs[2]}
+	for name, tc := range map[string]struct {
+		srcs []*segment
+		want bool
+	}{
+		"in place":             {srcs: segs[:2], want: false},
+		"source is the target": {srcs: segs[1:], want: true},
+		"slot past the end":    {srcs: []*segment{{id: 7}}, want: true},
+		"slot taken":           {srcs: []*segment{{id: 1}}, want: true},
+	} {
+		if got := rewriteSourcesMovedLocked(sh, tc.srcs); got != tc.want {
+			t.Errorf("%s: moved = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// TestPinnedSourceUnlinkFailureKeepsNote: a pinned merge source whose deferred unlink fails at its
+// last unpin keeps the note naming it, and the next open deletes it.
+func TestPinnedSourceUnlinkFailureKeepsNote(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 500)
+	want := allClusterIDs(t, a)
+	run := sealedRun(t, a, 3)
+	pinned := run[1]
+	pinned.pin()
+	a.c.maintMu.Lock()
+	ok := a.c.mergeSegments(a.c.shards[0], run)
+	a.c.maintMu.Unlock()
+	if !ok {
+		t.Fatal("mergeSegments reported failure")
+	}
+	shardDir := findShardDir(t, dir)
+	off := failUnlink(t, pinned.path)
+	pinned.unpin()
+	off()
+	if _, err := os.Stat(pinned.path); err != nil {
+		t.Fatalf("the failed unlink removed the file: %v", err)
+	}
+	if n := notesIn(t, shardDir); len(n) != 1 {
+		t.Fatalf("want the note kept while %s is on disk, have %v", filepath.Base(pinned.path), n)
+	}
+	_ = a.Close()
+	a2 := reopenMergeArchive(t, dir)
+	if got := allClusterIDs(t, a2); !equalIDs(got, want) {
+		t.Fatalf("%d records after reopen, want %d", len(got), len(want))
+	}
+	if _, err := os.Stat(pinned.path); err == nil {
+		t.Errorf("%s still on disk after reopen", filepath.Base(pinned.path))
+	}
+	if n := notesIn(t, shardDir); len(n) != 0 {
+		t.Errorf("retire note not consumed at open: %v", n)
+	}
+}
+
+// TestRotateLastResortDropPinnedExit: retention's last-resort step drops whole segments by value.
+// A reader pinning them defers the unlinks; an exit before the unpin must not bring them back.
+func TestRotateLastResortDropPinnedExit(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a, err := CreateArchive(ArchiveOptions{
+		Dir:         dir,
+		SegmentSize: 1 << 14,
+		ZoneAttrs:   []string{"T"},
+		Retention:   Retention{EvictByAttr: "T"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	appendEra(t, a, newEra, 1000)
+	pinned := sealedRun(t, a, 1<<30)
+	for _, s := range pinned {
+		s.pin()
+	}
+	// A ceiling below any segment: the plan cannot credit enough by value (it counts record bytes,
+	// not framing), so steps 1 and 2 take nothing and step 3 drops every sealed segment.
+	a.SetRetention(Retention{EvictByAttr: "T", MaxBytes: 1})
+	dropped, err := a.Rotate(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped == 0 {
+		t.Fatal("nothing dropped")
+	}
+	want := a.Count()
+	image := copyTree(t, dir)
+	for _, s := range pinned {
+		s.unpin()
+	}
+	a2 := reopenMergeArchive(t, image)
+	if got := a2.Count(); got != want {
+		t.Fatalf("%d records after reopen, want %d: dropped segments came back", got, want)
+	}
+	if n := notesIn(t, findShardDir(t, image)); len(n) != 0 {
+		t.Errorf("retire note not consumed at open: %v", n)
+	}
+}
+
+// TestFsckReportsRetireNote: Fsck lists a retire note as a stray, saying what the next open does.
+func TestFsckReportsRetireNote(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	image, _, note, _ := truncatedImageWithNote(t)
+	r, err := Fsck(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range r.Strays {
+		if s.Path == note {
+			if !strings.Contains(s.Why, "retire note") {
+				t.Errorf("stray %s: %q", note, s.Why)
+			}
+			return
+		}
+	}
+	t.Fatalf("Fsck did not list %s among strays %v", note, r.Strays)
+}
+
+// TestUnreadableRetireNoteFailsOpen: a note that cannot be read names files nobody can know, so the
+// open fails rather than loading segments the note might retire.
+func TestUnreadableRetireNoteFailsOpen(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	a := buildMergeArchive(t, dir, 300)
+	_ = a.Close()
+	note := filepath.Join(findShardDir(t, dir), "seg-1.d0.dat"+retireNoteSuffix)
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), note); err != nil {
+		t.Fatal(err)
+	}
+	b, err := OpenArchive(ArchiveOptions{Dir: dir, SegmentSize: 1 << 12})
+	if err == nil {
+		_ = b.Close()
+		t.Fatal("open succeeded over an unreadable retire note")
+	}
+	if !strings.Contains(err.Error(), "read retire note") {
+		t.Errorf("open error does not name the note: %v", err)
+	}
+}
+
+func TestFinishPendingRetiresMissingDir(t *testing.T) {
+	skip, maxNamed, err := finishPendingRetires(filepath.Join(t.TempDir(), "absent"))
+	if skip != nil || maxNamed != 0 || err != nil {
+		t.Errorf("finishPendingRetires on a missing dir = %v, %d, %v", skip, maxNamed, err)
+	}
+}
+
+func TestIsSegFileName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"seg-3.d0.dat":      true,
+		"seg-12.d7.dat":     true,
+		"":                  false,
+		"seg-3.d0.idx":      false,
+		"sub/seg-3.d0.dat":  false,
+		`sub\seg-3.d0.dat`:  false,
+		"segment.dat":       false, // the pattern does not match
+		"seg-x.d0.dat":      false,
+		"seg-3.d0.dat.dat":  false, // trailing text the pattern does not consume
+		"seg-03.d0.dat":     false, // not the canonical spelling of its number
+		"seg-3.d0.dat.kidx": false,
+	} {
+		if got := isSegFileName(name); got != want {
+			t.Errorf("isSegFileName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// TestNoteRetiredWritesNothingWhenNothingIsOnDisk: an in-memory shard, and segments with no file,
+// need no note.
+func TestNoteRetiredWritesNothingWhenNothingIsOnDisk(t *testing.T) {
+	if !(&shard{}).noteRetired([]*segment{{path: "seg-1.d0.dat"}}) {
+		t.Error("in-memory shard: noteRetired reported failure")
+	}
+	dir := t.TempDir()
+	sh := &shard{segDir: dir}
+	if !sh.noteRetired([]*segment{nil, {path: filepath.Join(dir, "seg-1.d0.dat")}, {persistent: true}}) {
+		t.Error("noteRetired reported failure")
+	}
+	if n := notesIn(t, dir); len(n) != 0 {
+		t.Errorf("note written for segments with no file: %v", n)
 	}
 }
