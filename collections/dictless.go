@@ -124,6 +124,10 @@ func plural2(n int, one, many string) string {
 //
 // It refuses while any missing dictionary is sitting in dicts/attic/, since restoring that
 // file keeps records this pass would otherwise set aside. Force overrides.
+//
+// It also refuses, before moving anything and in a dry run as well, when the destination of
+// any segment file or sidecar under quarantine/ exists. An error after the first move (a
+// rename that fails, a segment's sidecar included) returns the report of what moved with it.
 func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, error) {
 	r := &DictlessReport{Dir: dir, DryRun: opts.DryRun}
 
@@ -192,10 +196,11 @@ func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, erro
 	for i, c := range cands {
 		qc[i] = quarantineCand{shardDir: c.shardDir, name: c.name}
 	}
-	moved, dropped, err := quarantineFiles(dir, qc, opts.DryRun)
-	if err != nil {
-		return nil, err
+	if cerr := checkQuarantineTargets(dir, qc); cerr != nil {
+		return nil, fmt.Errorf("quarantine: %w", cerr)
 	}
+	moved, dropped, err := quarantineFiles(dir, qc, opts.DryRun)
+	// moved is a prefix of cands: on an error the report still names every file that moved.
 	for i, m := range moved {
 		seg := DictlessSegment{Path: m.From, DictID: cands[i].dictID}
 		if !opts.DryRun {
@@ -210,7 +215,7 @@ func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, erro
 		r.Moved = append(r.Moved, seg)
 	}
 	r.DroppedSnapshots = dropped
-	return r, nil
+	return r, err
 }
 
 // dictFilesIn lists the dictionary ids with a file in dictsDir. A missing directory is

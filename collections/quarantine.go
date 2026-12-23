@@ -103,8 +103,9 @@ var segmentSidecarSuffixes = []string{".idx", ".kidx"}
 //   - a destination that already exists under quarantine/, which would otherwise be
 //     overwritten.
 //
-// Every check is made before anything moves, so a refusal moves nothing. After the moves the
-// destination and source directories are fsynced.
+// Every check is made before anything moves, so a refusal moves nothing and returns no
+// report. An error after the first move returns the report of what moved with it. After the
+// moves the destination and source directories are fsynced.
 //
 // The store must be closed, and nothing here can check that: the package takes no lock on a
 // store directory. A caller that shares the directory with a daemon must hold whatever lock
@@ -170,11 +171,8 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 			return nil, fmt.Errorf("%w: %s (Open appends to it)", ErrWriteTarget, filepath.Join(shardDir, target))
 		}
 	}
-	for _, c := range cands {
-		qdir := filepath.Join(absDir, quarantineDir, filepath.Base(c.shardDir))
-		if ferr := checkMoveTargetsFree(filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)); ferr != nil {
-			return nil, ferr
-		}
+	if cerr := checkQuarantineTargets(absDir, cands); cerr != nil {
+		return nil, cerr
 	}
 	r := &QuarantineReport{Dir: absDir, DryRun: opts.DryRun}
 	r.Segments, r.DroppedSnapshots, err = quarantineFiles(absDir, cands, opts.DryRun)
@@ -191,7 +189,8 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 // segment rewrite (ErrPendingRecovery), and refuses a segment whose shard already holds a
 // segment with the same file number -- the store has reissued the number since, and a shard
 // cannot hold two -- or whose destination, or a sidecar's, exists. Every check is made before
-// anything moves. The store must be closed, as for QuarantineSegments.
+// anything moves; an error after the first move returns the report of what moved with it. The
+// store must be closed, as for QuarantineSegments.
 func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions) (*QuarantineReport, error) {
 	absDir, err := resolveDir(dir)
 	if err != nil {
@@ -302,10 +301,22 @@ type quarantineCand struct {
 	name     string
 }
 
+// checkQuarantineTargets makes, for every candidate before any moves, the checks the moves of
+// quarantineFiles depend on: no destination of a segment file or of either sidecar exists.
+func checkQuarantineTargets(dir string, cands []quarantineCand) error {
+	for _, c := range cands {
+		qdir := filepath.Join(dir, quarantineDir, filepath.Base(c.shardDir))
+		if err := checkMoveTargetsFree(filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // quarantineFiles moves each candidate segment file, and whichever of its sidecars exist, to
 // quarantine/<shard>/ under dir, then drops the directory snapshot of every shard touched and
 // fsyncs the directories involved. With dryRun it reports the same moves and makes none. On an
-// error it returns what it had moved so far.
+// error it returns what it had moved so far. The caller runs checkQuarantineTargets first.
 func quarantineFiles(dir string, cands []quarantineCand, dryRun bool) ([]QuarantinedSegment, []string, error) {
 	var out []QuarantinedSegment
 	touched := map[string]bool{}
@@ -388,18 +399,16 @@ func moveSegmentFiles(src, dst string, dryRun bool) ([]QuarantineMove, error) {
 	return moves, nil
 }
 
-// checkMoveTargetsFree refuses a move of src (a segment file) to dst when dst, or the
-// destination of a sidecar src has, already exists: a rename would replace it.
+// checkMoveTargetsFree refuses a move of src (a segment file) to dst when dst, or dst's .idx
+// or .kidx, already exists. A sidecar there would be replaced by src's, or, when src has none,
+// would be taken for the moved segment's own: it describes some other file's records.
 func checkMoveTargetsFree(src, dst string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		return fmt.Errorf("collections: %s already exists; not moving %s over it", dst, src)
 	}
 	for _, suffix := range segmentSidecarSuffixes {
-		if _, err := os.Lstat(src + suffix); err != nil {
-			continue
-		}
 		if _, err := os.Lstat(dst + suffix); err == nil {
-			return fmt.Errorf("collections: %s already exists; not moving %s over it", dst+suffix, src+suffix)
+			return fmt.Errorf("collections: %s already exists; not moving %s to %s beside it", dst+suffix, src, dst)
 		}
 	}
 	return nil
