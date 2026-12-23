@@ -560,3 +560,71 @@ func TestQuarantineRefusesAStaleSidecarAtTheDestination(t *testing.T) {
 		t.Error("a refused restore moved something")
 	}
 }
+
+// TestQuarantineRefusesSymlinkedDirectories: a symlink at quarantine/<n> (here to another shard
+// directory, which Open loads), at quarantine/, or at the shard directory a restore goes back
+// to is refused before anything moves.
+func TestQuarantineRefusesSymlinkedDirectories(t *testing.T) {
+	opts, _ := keyedTwoShardStore(t)
+	dir := opts.Dir
+	// A recovered copy of an old segment of shard 0, under a file number shard 1 does not use.
+	src := nonTargetSegment(t, filepath.Join(dir, "0"))
+	seg := filepath.Join(dir, "0", "seg-5000.d0.dat")
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if werr := os.WriteFile(seg, b, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if merr := os.MkdirAll(filepath.Join(dir, quarantineDir), 0o755); merr != nil {
+		t.Fatal(merr)
+	}
+	if serr := os.Symlink(filepath.Join(dir, "1"), filepath.Join(dir, quarantineDir, "0")); serr != nil {
+		t.Fatal(serr)
+	}
+	for _, dry := range []bool{true, false} {
+		if _, qerr := QuarantineSegments(dir, []string{seg}, QuarantineOptions{DryRun: dry}); qerr == nil ||
+			!strings.Contains(qerr.Error(), "symlink") {
+			t.Errorf("symlinked quarantine/0, dry run %v: %v", dry, qerr)
+		}
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "1", filepath.Base(seg))); serr == nil {
+		t.Errorf("%s moved into shard directory 1", filepath.Base(seg))
+	}
+	if _, serr := os.Stat(seg); serr != nil {
+		t.Errorf("%s moved: %v", seg, serr)
+	}
+
+	// quarantine/ itself a symlink, for QuarantineDictless.
+	dir = t.TempDir()
+	writeFiles(t, 4096, filepath.Join(dir, "0", "seg-900.d77.dat"))
+	elsewhere := t.TempDir()
+	if serr := os.Symlink(elsewhere, filepath.Join(dir, quarantineDir)); serr != nil {
+		t.Fatal(serr)
+	}
+	if _, qerr := QuarantineDictless(dir, DictlessOptions{}); qerr == nil || !strings.Contains(qerr.Error(), "symlink") {
+		t.Errorf("symlinked quarantine/: %v", qerr)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "0", "seg-900.d77.dat")); serr != nil {
+		t.Errorf("segment moved: %v", serr)
+	}
+
+	// A restore into a symlinked shard directory.
+	dir = t.TempDir()
+	q := filepath.Join(dir, quarantineDir, "0", "seg-900.d0.dat")
+	writeFiles(t, 4096, q)
+	other := filepath.Join(dir, "other")
+	if merr := os.MkdirAll(other, 0o755); merr != nil {
+		t.Fatal(merr)
+	}
+	if serr := os.Symlink(other, filepath.Join(dir, "0")); serr != nil {
+		t.Fatal(serr)
+	}
+	if _, rerr := RestoreQuarantined(dir, []string{q}, QuarantineOptions{}); rerr == nil || !strings.Contains(rerr.Error(), "symlink") {
+		t.Errorf("restore into a symlinked shard directory: %v", rerr)
+	}
+	if _, serr := os.Stat(q); serr != nil {
+		t.Errorf("quarantined segment moved: %v", serr)
+	}
+}

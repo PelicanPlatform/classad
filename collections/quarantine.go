@@ -100,8 +100,9 @@ var segmentSidecarSuffixes = []string{".idx", ".kidx"}
 //     empty segment last and the file number breaking ties. Open does not append to that
 //     segment when it is interned or its dictionary did not verify, but it is refused all the
 //     same. A segment file that will not map is never the write target (Open fails on it);
-//   - a destination that already exists under quarantine/, which would otherwise be
-//     overwritten.
+//   - a destination, or a .idx or .kidx beside it, that already exists under quarantine/;
+//   - a shard directory, quarantine/ or quarantine/<shard>/ that is a symlink (or not a
+//     directory): a rename would follow it, possibly into a shard directory Open loads.
 //
 // Every check is made before anything moves, so a refusal moves nothing and returns no
 // report. An error after the first move returns the report of what moved with it. After the
@@ -188,7 +189,8 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 // numbered shard directory that exists. It refuses while a touched shard holds an interrupted
 // segment rewrite (ErrPendingRecovery), and refuses a segment whose shard already holds a
 // segment with the same file number -- the store has reissued the number since, and a shard
-// cannot hold two -- or whose destination, or a sidecar's, exists. Every check is made before
+// cannot hold two -- or whose destination, or a sidecar's, exists. quarantine/, quarantine/<n>/
+// and the shard directory must each be a directory, not a symlink. Every check is made before
 // anything moves; an error after the first move returns the report of what moved with it. The
 // store must be closed, as for QuarantineSegments.
 func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions) (*QuarantineReport, error) {
@@ -247,6 +249,16 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 	if len(restores) == 0 {
 		return r, nil
 	}
+	// A rename follows a symlinked directory wherever it points.
+	realDirs := []string{qroot}
+	for _, rs := range restores {
+		realDirs = append(realDirs, filepath.Dir(rs.from), filepath.Dir(rs.to))
+	}
+	for _, d := range realDirs {
+		if derr := checkRealDir(d, false); derr != nil {
+			return nil, fmt.Errorf("restore: %w", derr)
+		}
+	}
 	nums := map[string]map[uint64]string{}
 	for _, shardDir := range sortedShardDirs(touched) {
 		if perr := checkNoPendingRewrite(shardDir); perr != nil {
@@ -302,13 +314,44 @@ type quarantineCand struct {
 }
 
 // checkQuarantineTargets makes, for every candidate before any moves, the checks the moves of
-// quarantineFiles depend on: no destination of a segment file or of either sidecar exists.
+// quarantineFiles depend on: each source shard directory is a directory and not a symlink, as
+// are quarantine/ and quarantine/<shard>/ where they exist (a rename follows a symlinked
+// directory wherever it points, a shard directory Open loads included), and no destination of
+// a segment file or of either sidecar exists.
 func checkQuarantineTargets(dir string, cands []quarantineCand) error {
+	if err := checkRealDir(filepath.Join(dir, quarantineDir), true); err != nil {
+		return err
+	}
 	for _, c := range cands {
 		qdir := filepath.Join(dir, quarantineDir, filepath.Base(c.shardDir))
+		if err := checkRealDir(c.shardDir, false); err != nil {
+			return err
+		}
+		if err := checkRealDir(qdir, true); err != nil {
+			return err
+		}
 		if err := checkMoveTargetsFree(filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkRealDir refuses p unless it is a directory and not a symlink to one. With mayBeAbsent a
+// p that does not exist passes.
+func checkRealDir(p string, mayBeAbsent bool) error {
+	st, err := os.Lstat(p)
+	if mayBeAbsent && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("collections: %s is a symlink; it must be a directory", p)
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("collections: %s is not a directory", p)
 	}
 	return nil
 }
@@ -327,6 +370,10 @@ func quarantineFiles(dir string, cands []quarantineCand, dryRun bool) ([]Quarant
 		src, dst := filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)
 		if !dryRun {
 			if err := os.MkdirAll(qdir, 0o755); err != nil {
+				moveErr = fmt.Errorf("quarantine: %w", err)
+				break
+			}
+			if err := checkRealDir(qdir, false); err != nil {
 				moveErr = fmt.Errorf("quarantine: %w", err)
 				break
 			}
