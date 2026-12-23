@@ -150,7 +150,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	// case leaves nothing on disk; checked again under the swap lock below for a removal that lands
 	// in between.
 	sh.mu.RLock()
-	moved := int(srcs[0].id) >= len(sh.segs) || sh.segs[srcs[0].id] != srcs[0]
+	moved := rewriteSourcesMovedLocked(sh, srcs)
 	sh.mu.RUnlock()
 	if moved {
 		return abort()
@@ -172,7 +172,10 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		for i, s := range srcs {
 			srcNames[i] = filepath.Base(s.path)
 		}
-		if err := writeFileSync(marker, []byte(strings.Join(srcNames, "\n"))); err != nil {
+		// The marker's name must be durable before the rename below: a crash that kept the
+		// rename but not the marker would load the output beside its sources.
+		if writeRetireFile(marker, []byte(strings.Join(srcNames, "\n"))) != nil || syncRetireDir(sh.segDir) != nil {
+			_ = os.Remove(marker)
 			return abort()
 		}
 
@@ -187,7 +190,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	// Publish before unlinking: a reader that already holds a source keeps its mapping alive
 	// through the pin/reap path, so retiring the sources here is safe even mid-scan.
 	sh.mu.Lock()
-	if int(srcs[0].id) >= len(sh.segs) || sh.segs[srcs[0].id] != srcs[0] {
+	if rewriteSourcesMovedLocked(sh, srcs) {
 		// The source left the shard while the output was being staged (see the check above).
 		// This used to leave the marker "for recovery to finish" -- and recovery did: it kept the
 		// renamed output, under a file name of its own, so a Truncate that landed mid-rewrite had
@@ -197,6 +200,7 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 		sh.mu.Unlock()
 		abort() // unlinks out.path, which is the renamed output now
 		if marker != "" {
+			syncRetireDir(sh.segDir) //nolint:errcheck // best effort: the unlink should be durable before the marker goes
 			_ = os.Remove(marker)
 		}
 		return false
@@ -224,13 +228,37 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	for _, s := range toReap {
 		s.reapAndHook() //nolint:errcheck // munmap + unlink, off-lock
 	}
-	// Any source still pinned by an in-flight scan is unlinked when its pins drain; the
-	// marker is removed regardless, because the output file is in place and named, and a
-	// replayed unlink of an already-gone file is a no-op.
+	// A source still pinned by a reader is unlinked when its pins drain, which can be after the
+	// process exits. The marker is what lets recovery finish the job, so it goes only once a
+	// retire note names every source whose file is still on disk. If the note cannot be written
+	// the marker stays: the output is named, so recovery unlinks the sources from it.
+	if !sh.noteRetired(srcs) {
+		return true
+	}
 	if marker != "" {
-		_ = os.Remove(marker)
+		// The rename and the sources' unlinks must be durable before the marker is gone: a crash
+		// that kept its removal but not the rename would find the staged output unnamed and drop
+		// it, with the sources already unlinked.
+		if syncRetireDir(sh.segDir) == nil {
+			_ = os.Remove(marker)
+		}
 	}
 	return true
+}
+
+// rewriteSourcesMovedLocked reports whether srcs no longer occupy the slots a rewrite would replace:
+// srcs[0] has left its slot, or one of them has become the write target. Either way the output
+// must not be published. Caller holds sh.mu (read or write).
+func rewriteSourcesMovedLocked(sh *shard, srcs []*segment) bool {
+	if int(srcs[0].id) >= len(sh.segs) || sh.segs[srcs[0].id] != srcs[0] {
+		return true
+	}
+	for _, s := range srcs {
+		if s == sh.act {
+			return true
+		}
+	}
+	return false
 }
 
 // finishPendingMerges completes any merge interrupted by a crash. Called during recovery,

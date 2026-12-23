@@ -289,7 +289,7 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 		}
 	}
 	// Remove the dead segments from the live set and the pending-sync lists.
-	var toReap []*segment
+	var toReap, retired []*segment
 	for i, seg := range sh.segs {
 		if seg == nil {
 			continue
@@ -298,6 +298,7 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 			if seg.retire() {
 				toReap = append(toReap, seg)
 			}
+			retired = append(retired, seg)
 			sh.segs[i] = nil
 			sh.segsChanged()
 		}
@@ -315,6 +316,7 @@ func (c *Collection) reclaimDeadShard(sh *shard) int {
 	for _, seg := range toReap {
 		_ = seg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 	}
+	sh.noteRetired(retired) // pinned ones are unlinked at their last unpin
 	return len(dead)
 }
 
@@ -1398,7 +1400,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 	// Retire only the source (working-set) segments; pure-history segments left in
 	// place above are kept. RAM segments are dropped (GC frees them once scans release
 	// their windows); mmap segments munmap+unlink once unpinned.
-	var toReap []*segment
+	var toReap, retiredSegs []*segment
 	retired := make(map[*segment]struct{})
 	for i := 0; i < origLen; i++ {
 		seg := sh.segs[i]
@@ -1409,6 +1411,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 			continue // pure-history segment kept in place
 		}
 		retired[seg] = struct{}{}
+		retiredSegs = append(retiredSegs, seg)
 		if seg.retire() {
 			toReap = append(toReap, seg)
 		}
@@ -1464,6 +1467,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 		// unpinned segments, so unmapping now is safe.
 		_ = seg.reapAndHook() //nolint:errcheck // best effort: the segment is already out of service, so a failed munmap or unlink leaks a file rather than corrupting one
 	}
+	sh.noteRetired(retiredSegs) // pinned ones are unlinked at their last unpin
 }
 
 // dirGetOr returns the directory head for hash h, or noLoc.

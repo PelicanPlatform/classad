@@ -155,7 +155,7 @@ func (s *segment) reap() error {
 		s.file = nil
 	}
 	if s.path != "" {
-		if e := os.Remove(s.path); err == nil {
+		if e := unlinkRetired(s.path); err == nil {
 			err = e
 		}
 		os.Remove(s.path + ".idx") // best-effort: drop the sidecar container with the segment

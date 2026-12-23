@@ -76,7 +76,7 @@ func onDiskHotNames(t *testing.T, a *Archive) (names map[string]int, records int
 }
 
 // TestArchiveMergeCarriesTheCurrentHotSet pins behaviour it would be easy to assume away in
-// either direction: an archive's merge pass re-encodes the records it merges (resealSegments,
+// either direction: an archive's merge pass re-encodes the records it merges (resealSegmentsAs,
 // shared with Rewrite and the codec upgrade), and writes them under the hot set in effect AT
 // MERGE TIME -- not the one they were appended under.
 //
