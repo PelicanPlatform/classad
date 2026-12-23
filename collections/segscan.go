@@ -139,6 +139,12 @@ func ScanArchiveSegments(opts ArchiveOptions, fn func(seg SegmentInfo, rec *Segm
 // order. Returning ErrSkipSegment from fn skips the rest of that segment; any other error
 // stops the scan and is returned.
 //
+// The records yielded for a shard are what Open serves when it rebuilds the shard from its
+// segment files without a directory snapshot -- which is what Open serves after
+// QuarantineSegments, since that drops the snapshot of every shard it touches. A shard Open
+// loads from a snapshot written before a segment's framing was damaged can serve fewer of that
+// segment's records than this yields, until the snapshot is removed and the shard rebuilt.
+//
 // opts must be what the store is opened with where decoding depends on it: Codec (the base
 // codec of dictionary 0), DataKey (to open sealed values; without it they read as undefined
 // or fail to decode), Shards, AppendOnly and Hasher. Index and policy options are ignored.

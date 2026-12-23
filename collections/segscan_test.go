@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -444,4 +445,233 @@ func segFileColumnar(t *testing.T, path string) bool {
 		off += total
 	}
 	return false
+}
+
+// scanArchiveAdsOK is the multiset of ads ScanArchiveSegments yields without a record error,
+// logging each damaged segment.
+func scanArchiveAdsOK(t *testing.T, opts ArchiveOptions) map[string]int {
+	t.Helper()
+	got := map[string]int{}
+	err := ScanArchiveSegments(opts, func(seg SegmentInfo, rec *SegmentRecord) error {
+		if rec == nil {
+			if seg.Damaged || seg.Err != nil {
+				t.Logf("%s: damage %v err %v", filepath.Base(seg.Path), seg.Damage, seg.Err)
+			}
+			return nil
+		}
+		if rec.Err == nil && rec.Kind == SegmentAd && !rec.System {
+			got[canonAd(rec.Ad)]++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// sealedRowSegment returns the lowest-numbered segment file of shardDir that has a .idx
+// sidecar, is not the write target and is not columnar.
+func sealedRowSegment(t *testing.T, shardDir string) string {
+	t.Helper()
+	target, _, err := shardWriteTarget(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := shardSegFiles(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].num < files[j].num })
+	for _, sf := range files {
+		p := filepath.Join(shardDir, sf.name)
+		if _, serr := os.Stat(p + ".idx"); serr == nil && sf.name != target && !segFileColumnar(t, p) {
+			return p
+		}
+	}
+	t.Fatal("fixture: no sealed row-form segment")
+	return ""
+}
+
+// rewriteRecord applies edit to the k-th record of a segment file, given the file's bytes, the
+// record's offset and its total length.
+func rewriteRecord(t *testing.T, path string, k int, edit func(data []byte, off, total int)) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := 0
+	for i := 0; ; i++ {
+		total := int(recTotalLen(data, uint32(off)))
+		if total == 0 || off+total > len(data) {
+			t.Fatalf("%s has fewer than %d records", path, k+1)
+		}
+		if i == k {
+			edit(data, off, total)
+			break
+		}
+		off += total
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// flipInRecord flips one byte in the middle of the k-th record of a segment file.
+func flipInRecord(t *testing.T, path string, k int) {
+	t.Helper()
+	rewriteRecord(t, path, k, func(data []byte, off, total int) { data[off+total/2] ^= 0x5a })
+}
+
+// misframeRecord lengthens the k-th record's length field by 8, so the walk loses its framing
+// there: a length that is a multiple of 8 but runs into the next record.
+func misframeRecord(t *testing.T, path string, k int) {
+	t.Helper()
+	rewriteRecord(t, path, k, func(data []byte, off, total int) {
+		binary.LittleEndian.PutUint32(data[off+recTotalLenOff:], uint32(total+8))
+	})
+}
+
+// TestScanSegmentsDamagedMatchesOpen: with a damaged record in a sealed segment (whose sidecar
+// records its extent) and one in the write target (no sidecar), the scan writes nothing and
+// yields exactly what Open serves.
+func TestScanSegmentsDamagedMatchesOpen(t *testing.T) {
+	opts, _ := buildScanArchive(t)
+	shardDir := filepath.Join(opts.Dir, "0")
+	target, _, err := shardWriteTarget(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipInRecord(t, sealedRowSegment(t, shardDir), 3)
+	flipInRecord(t, filepath.Join(shardDir, target), 2)
+	before := treeState(t, opts.Dir)
+	got := scanArchiveAdsOK(t, opts)
+	if after := treeState(t, opts.Dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("ScanSegments changed a damaged store")
+	}
+	diffMultisets(t, "damaged: scan vs Open", got, archiveAds(t, opts))
+}
+
+// TestScanSegmentsMisframedAgainstADirectorySnapshot: for a sealed segment misframed at rest,
+// the scan yields what Open serves when it rebuilds the shard without a directory snapshot.
+// With the snapshot of the clean close still present, Open serves a subset of that, and serves
+// all of it once the snapshot is removed.
+func TestScanSegmentsMisframedAgainstADirectorySnapshot(t *testing.T) {
+	for _, keepSnap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapshot=%v", keepSnap), func(t *testing.T) {
+			opts, _ := buildScanArchive(t)
+			shardDir := filepath.Join(opts.Dir, "0")
+			snap := filepath.Join(shardDir, dirSnapName)
+			if _, err := os.Stat(snap); err != nil {
+				t.Fatalf("fixture: no directory snapshot: %v", err)
+			}
+			misframeRecord(t, sealedRowSegment(t, shardDir), 3)
+			if !keepSnap {
+				if err := os.Remove(snap); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := treeState(t, opts.Dir)
+			got := scanArchiveAdsOK(t, opts)
+			if after := treeState(t, opts.Dir); fmt.Sprint(after) != fmt.Sprint(before) {
+				t.Error("ScanSegments changed the store")
+			}
+			open := archiveAds(t, opts)
+			if !keepSnap {
+				diffMultisets(t, "misframed, no snapshot: scan vs Open", got, open)
+				return
+			}
+			for k, n := range open {
+				if got[k] < n {
+					t.Errorf("Open from the snapshot serves %d of %s; the scan yields %d", n, k, got[k])
+				}
+			}
+			if err := os.Remove(snap); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			diffMultisets(t, "misframed, snapshot removed: scan vs Open", got, archiveAds(t, opts))
+		})
+	}
+}
+
+// TestShardWriteTargetWithEmptySegments: empty segment files (allocated, no record yet) sort
+// last, and the write target shardWriteTarget names is Open's. The newest-records segment is
+// then not the write target and may be quarantined, and the next append does not reissue its
+// sequence numbers.
+func TestShardWriteTargetWithEmptySegments(t *testing.T) {
+	opts, _ := buildScanArchive(t)
+	shardDir := filepath.Join(opts.Dir, "0")
+	files, err := shardSegFiles(shardDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hi uint64
+	for _, sf := range files {
+		hi = max(hi, sf.num)
+	}
+	for _, n := range []uint64{hi + 7, hi + 3} {
+		if werr := os.WriteFile(filepath.Join(shardDir, fmt.Sprintf("seg-%d.d0.dat", n)), make([]byte, 1<<14), 0o644); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+	target, ok, err := shardWriteTarget(shardDir)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	a, err := OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := a.c.shards[0]
+	sh.mu.RLock()
+	act := ""
+	if sh.act != nil {
+		act = filepath.Base(sh.act.path)
+	}
+	sh.mu.RUnlock()
+	if cerr := a.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if target != act {
+		t.Errorf("write target %s; Open appends to %s", target, act)
+	}
+	var best string
+	var bestSeq uint64
+	if serr := ScanArchiveSegments(opts, func(seg SegmentInfo, rec *SegmentRecord) error {
+		if rec == nil && seg.Records > 0 && seg.MaxSeq >= bestSeq {
+			best, bestSeq = seg.Path, seg.MaxSeq
+		}
+		return ErrSkipSegment
+	}); serr != nil {
+		t.Fatal(serr)
+	}
+	if filepath.Base(best) == target {
+		t.Fatalf("fixture: the newest-records segment %s is the write target", target)
+	}
+	if _, qerr := QuarantineSegments(opts.Dir, []string{best}, QuarantineOptions{}); qerr != nil {
+		t.Fatalf("quarantine of the newest-records segment %s: %v", filepath.Base(best), qerr)
+	}
+	a, err = OpenArchive(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aerr := a.Append(mustParse(t, colMergeAdText(99999))); aerr != nil {
+		t.Fatal(aerr)
+	}
+	if cerr := a.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	var newSeq uint64
+	if serr := ScanArchiveSegments(opts, func(seg SegmentInfo, rec *SegmentRecord) error {
+		if rec != nil && rec.Ad != nil && strings.Contains(canonAd(rec.Ad), "clusterid=99999") {
+			newSeq = rec.Seq
+		}
+		return nil
+	}); serr != nil {
+		t.Fatal(serr)
+	}
+	if newSeq <= bestSeq {
+		t.Errorf("seq %d reissued (the quarantined segment holds up to %d)", newSeq, bestSeq)
+	}
 }

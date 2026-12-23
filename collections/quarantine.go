@@ -94,6 +94,14 @@ var segmentSidecarSuffixes = []string{".idx", ".kidx"}
 // the report lists every file's exact source and destination, and RestoreQuarantined (or
 // renaming each back) undoes the move.
 //
+// It is meant for append-only stores (an Archive), where every record stands alone. On a keyed
+// store, writing a key's newer version marks its older versions superseded on disk, so
+// quarantining a segment that holds a key's newest version can leave the key reading as
+// deleted: the older versions are still there but are not served. A segment whose records are
+// all current elsewhere as well, such as a recovered copy of another segment, can be set aside
+// from either kind. Nothing in a store directory records which kind it is, so this is not
+// checked.
+//
 // It decides nothing about what the records are; it moves exactly the files named. Each path
 // (absolute, or relative to the working directory, as SegmentInfo.Path gives it) must be a
 // segment data file Open loads -- seg-<n>.d<dict>.dat directly inside a numbered shard
