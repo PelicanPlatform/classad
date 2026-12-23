@@ -209,9 +209,6 @@ func newSegScanner(opts Options) (*segScanner, error) {
 		if _, err := os.Stat(shardDir); os.IsNotExist(err) {
 			continue // Open creates it empty
 		}
-		if err := checkNoPendingRewrite(shardDir); err != nil {
-			return nil, err
-		}
 		files, err := shardSegFiles(shardDir)
 		if err != nil {
 			return nil, err
@@ -408,22 +405,10 @@ func (s *segScanner) readRecord(seg *segment, dict *segDictHandle, o uint32) *Se
 	return rec
 }
 
-// checkNoPendingRewrite refuses a shard holding the marker of a segment rewrite a crash
-// interrupted (see finishPendingMerges), which Open completes before loading anything.
-func checkNoPendingRewrite(shardDir string) error {
-	entries, err := os.ReadDir(shardDir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), mergeMarkerSuffix) {
-			return fmt.Errorf("%w: %s", ErrPendingRecovery, filepath.Join(shardDir, e.Name()))
-		}
-	}
-	return nil
-}
-
-// shardSegFiles lists the segment data files Open loads from shardDir.
+// shardSegFiles lists the segment data files Open loads from shardDir. It refuses with
+// ErrPendingRecovery a shard holding the marker of a segment rewrite a crash interrupted (see
+// finishPendingMerges): Open completes that rewrite before loading anything, which changes the
+// set of files.
 func shardSegFiles(shardDir string) ([]segFile, error) {
 	entries, err := os.ReadDir(shardDir)
 	if err != nil {
@@ -431,6 +416,9 @@ func shardSegFiles(shardDir string) ([]segFile, error) {
 	}
 	var files []segFile
 	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), mergeMarkerSuffix) {
+			return nil, fmt.Errorf("%w: %s", ErrPendingRecovery, filepath.Join(shardDir, e.Name()))
+		}
 		if e.IsDir() {
 			continue
 		}

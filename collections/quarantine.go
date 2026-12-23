@@ -176,9 +176,6 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 		return &QuarantineReport{Dir: absDir, DryRun: opts.DryRun}, nil
 	}
 	for _, shardDir := range sortedShardDirs(touched) {
-		if perr := checkNoPendingRewrite(shardDir); perr != nil {
-			return nil, perr
-		}
 		target, ok, terr := shardWriteTarget(shardDir)
 		if terr != nil {
 			return nil, terr
@@ -283,9 +280,6 @@ func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions
 	}
 	nums := map[string]map[uint64]string{}
 	for _, shardDir := range sortedShardDirs(touched) {
-		if perr := checkNoPendingRewrite(shardDir); perr != nil {
-			return nil, perr
-		}
 		files, lerr := shardSegFiles(shardDir)
 		if lerr != nil {
 			return nil, lerr
@@ -614,7 +608,8 @@ func syncDirs(dirs []string) error {
 // target: the last in recovery's order (segOrderKey). Each file is mapped read-only and its
 // ordering key read exactly as recovery reads it -- past a first record its sidecar records as
 // damaged, and nothing at all for an empty segment. A file that will not map is left out: Open
-// cannot load it, so it is not the target. ok is false when no file maps.
+// cannot load it, so it is not the target. ok is false when no file maps. A shard with an
+// interrupted rewrite is refused (ErrPendingRecovery), as shardSegFiles refuses it.
 func shardWriteTarget(shardDir string) (name string, ok bool, err error) {
 	files, err := shardSegFiles(shardDir)
 	if err != nil {
