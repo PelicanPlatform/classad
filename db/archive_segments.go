@@ -16,20 +16,27 @@ import (
 // the store collections.QuarantineSegments and collections.RestoreQuarantined take. It only reads:
 // the archive must exist, with the config file its creation writes.
 func ArchiveDir(cfg CatalogConfig, name string) (string, error) {
+	dir, _, err := archiveDirConfig(cfg, name)
+	return dir, err
+}
+
+// archiveDirConfig is ArchiveDir, also returning the config the archive was created with.
+func archiveDirConfig(cfg CatalogConfig, name string) (string, ArchiveConfig, error) {
 	if cfg.Dir == "" {
-		return "", errors.New("db: an in-memory catalog has no archive directories")
+		return "", ArchiveConfig{}, errors.New("db: an in-memory catalog has no archive directories")
 	}
 	if !ValidTableName(name) {
-		return "", fmt.Errorf("db: invalid archive name %q", name)
+		return "", ArchiveConfig{}, fmt.Errorf("db: invalid archive name %q", name)
 	}
 	dir := filepath.Join(cfg.Dir, archivesSubdir, name)
 	if _, err := os.Stat(dir); err != nil {
-		return "", fmt.Errorf("db: archive %q: %w", name, err)
+		return "", ArchiveConfig{}, fmt.Errorf("db: archive %q: %w", name, err)
 	}
-	if _, exists, ok := readConfigFile[ArchiveConfig](dir, archiveConfigFile); !exists || !ok {
-		return "", fmt.Errorf("db: %s holds no archive (no readable %s)", dir, archiveConfigFile)
+	acfg, exists, ok := readConfigFile[ArchiveConfig](dir, archiveConfigFile)
+	if !exists || !ok {
+		return "", ArchiveConfig{}, fmt.Errorf("db: %s holds no archive (no readable %s)", dir, archiveConfigFile)
 	}
-	return dir, nil
+	return dir, acfg, nil
 }
 
 // ScanArchiveSegments reads every segment file of archive table name with the catalog closed,
@@ -44,25 +51,20 @@ func ArchiveDir(cfg CatalogConfig, name string) (string, error) {
 // directory, so the caller must make sure no process has the catalog open, holding whatever lock the
 // daemon serving it takes.
 func ScanArchiveSegments(cfg CatalogConfig, name string, fn func(collections.SegmentInfo, *collections.SegmentRecord) error) error {
-	dir, err := ArchiveDir(cfg, name)
+	dir, acfg, err := archiveDirConfig(cfg, name)
 	if err != nil {
 		return err
 	}
-	opts, err := archiveScanOptions(dir, &archiveSealing{poolKeys: cfg.PoolKeys, encAttrs: cfg.EncryptedAttrs})
+	opts, err := archiveScanOptions(dir, acfg, &archiveSealing{poolKeys: cfg.PoolKeys, encAttrs: cfg.EncryptedAttrs})
 	if err != nil {
 		return err
 	}
 	return collections.ScanArchiveSegments(opts, fn)
 }
 
-// archiveScanOptions is openArchiveTable's choice of options for the archive at dir in a catalog
-// sealing with seal, made without writing: the saved config, and the encryption state recovered
-// read-only.
-func archiveScanOptions(dir string, seal *archiveSealing) (collections.ArchiveOptions, error) {
-	cfg, _, ok := readConfigFile[ArchiveConfig](dir, archiveConfigFile)
-	if !ok {
-		return collections.ArchiveOptions{}, fmt.Errorf("db: %s: unreadable %s", dir, archiveConfigFile)
-	}
+// archiveScanOptions is openArchiveTable's choice of options for the archive at dir, saved with cfg,
+// in a catalog sealing with seal, made without writing: the encryption state is recovered read-only.
+func archiveScanOptions(dir string, cfg ArchiveConfig, seal *archiveSealing) (collections.ArchiveOptions, error) {
 	enc, err := readCrypto(dir, seal.poolKeys)
 	if err != nil {
 		return collections.ArchiveOptions{}, err

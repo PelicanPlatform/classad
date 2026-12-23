@@ -216,3 +216,199 @@ func TestScanArchiveSegmentsRefusesWithoutTheKey(t *testing.T) {
 		t.Error("ArchiveDir of an invalid name succeeded")
 	}
 }
+
+// TestScanArchiveSegmentsUnprotectedMaster: an archive of a catalog with no pool keys has its master
+// beside it in the clear, and a scan with no pool keys opens its sealed values with it, writing nothing.
+func TestScanArchiveSegmentsUnprotectedMaster(t *testing.T) {
+	dir := t.TempDir()
+	ccfg := CatalogConfig{Dir: dir, EncryptedAttrs: []string{"Salary", "SecretNum"}}
+	cat, err := OpenCatalogConfig(ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, err := cat.CreateArchiveTable("audit", archTblConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 50
+	for i := range n {
+		if aerr := at.Append(mustAd(t, archTblAd(i))); aerr != nil {
+			t.Fatal(aerr)
+		}
+	}
+	if cerr := cat.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	adir, err := ArchiveDir(ccfg, "audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, serr := os.Stat(filepath.Join(adir, unprotectedMasterFile)); serr != nil {
+		t.Fatalf("fixture: no unprotected master: %v", serr)
+	}
+
+	before := dirState(t, dir)
+	seen := map[int64]int{}
+	err = ScanArchiveSegments(ccfg, "audit", func(seg collections.SegmentInfo, rec *collections.SegmentRecord) error {
+		if rec == nil {
+			if seg.Err != nil || seg.Damaged {
+				t.Errorf("%s: err %v, damage %v", seg.Path, seg.Err, seg.Damage)
+			}
+			return nil
+		}
+		if rec.Err != nil {
+			t.Errorf("%s at %d: %v", seg.Path, rec.Offset, rec.Err)
+			return nil
+		}
+		id, _ := rec.Ad.EvaluateAttrInt("ClusterId")
+		if salary, _ := rec.Ad.EvaluateAttrString("Salary"); salary != archTblToken("SALARY", int(id)) {
+			t.Errorf("record %d: Salary %q, not the value written", id, salary)
+		}
+		seen[id]++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := dirState(t, dir); after != before {
+		t.Errorf("the scan changed the database:\nbefore\n%s\nafter\n%s", before, after)
+	}
+	for i := range n {
+		if seen[int64(i)] != 1 {
+			t.Errorf("record %d scanned %d times", i, seen[int64(i)])
+		}
+	}
+}
+
+// TestReadCrypto: what readCrypto recovers from a directory, and what it refuses, leaving the
+// directory as it found it in every case.
+func TestReadCrypto(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(t *testing.T, dir string)
+		keys    []KEK
+		wantEnc bool
+		wantErr bool
+	}{
+		{name: "no master, no keys", setup: func(*testing.T, string) {}},
+		{name: "no master, keys", setup: func(*testing.T, string) {}, keys: archTblPool},
+		{
+			name: "unprotected master",
+			setup: func(t *testing.T, dir string) {
+				if _, err := loadOrMintUnprotectedMaster(dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantEnc: true,
+		},
+		{
+			name: "undecodable unprotected master",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, unprotectedMasterFile), []byte("not base64!\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty unprotected master",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, unprotectedMasterFile), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "unreadable unprotected master",
+			setup: func(t *testing.T, dir string) {
+				if err := os.Mkdir(filepath.Join(dir, unprotectedMasterFile), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "unparseable wrapped master",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, masterKeysFile), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			keys:    archTblPool,
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.setup(t, dir)
+			before := dirState(t, dir)
+			enc, err := readCrypto(dir, tc.keys)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v; want error %v", err, tc.wantErr)
+			}
+			if (enc != nil) != tc.wantEnc {
+				t.Errorf("crypto = %v; want one %v", enc != nil, tc.wantEnc)
+			}
+			if enc.protected() {
+				t.Error("an unprotected master reported as protected")
+			}
+			if after := dirState(t, dir); after != before {
+				t.Errorf("readCrypto changed the directory:\nbefore\n%s\nafter\n%s", before, after)
+			}
+			// The daemon's own open refuses the same masters rather than minting over them.
+			if tc.wantErr && tc.keys == nil {
+				if _, err := loadOrMintUnprotectedMaster(dir); err == nil {
+					t.Error("loadOrMintUnprotectedMaster accepted a master readCrypto refused")
+				}
+				if after := dirState(t, dir); after != before {
+					t.Errorf("loadOrMintUnprotectedMaster replaced a master it refused:\nbefore\n%s\nafter\n%s", before, after)
+				}
+			}
+		})
+	}
+}
+
+// TestArchiveDirRefusals: ArchiveDir, and so ScanArchiveSegments, refuses anything that is not an
+// archive table's directory, calling nothing.
+func TestArchiveDirRefusals(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string][]byte{"noconfig": nil, "badconfig": []byte("{")} {
+		adir := filepath.Join(dir, archivesSubdir, name)
+		if err := os.MkdirAll(adir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if content != nil {
+			if err := os.WriteFile(filepath.Join(adir, archiveConfigFile), content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cases := []struct {
+		cfg  CatalogConfig
+		name string
+	}{
+		{CatalogConfig{}, "audit"},
+		{CatalogConfig{Dir: dir}, "../tables"},
+		{CatalogConfig{Dir: dir}, "nosuch"},
+		{CatalogConfig{Dir: dir}, "noconfig"},
+		{CatalogConfig{Dir: dir}, "badconfig"},
+	}
+	before := dirState(t, dir)
+	for _, tc := range cases {
+		if d, err := ArchiveDir(tc.cfg, tc.name); err == nil {
+			t.Errorf("ArchiveDir(%q, %q) = %s; want an error", tc.cfg.Dir, tc.name, d)
+		}
+		err := ScanArchiveSegments(tc.cfg, tc.name, func(collections.SegmentInfo, *collections.SegmentRecord) error {
+			t.Errorf("ScanArchiveSegments(%q, %q) called fn", tc.cfg.Dir, tc.name)
+			return nil
+		})
+		if err == nil {
+			t.Errorf("ScanArchiveSegments(%q, %q) succeeded", tc.cfg.Dir, tc.name)
+		}
+	}
+	if after := dirState(t, dir); after != before {
+		t.Errorf("a refusal changed the directory:\nbefore\n%s\nafter\n%s", before, after)
+	}
+}
