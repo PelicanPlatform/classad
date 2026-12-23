@@ -445,7 +445,7 @@ func (c *Collection) retainedGroupSets(runs int) (hist [][][]string, ok bool) {
 // What matters is that the same STRUCTURE keeps appearing, so a half-shared member set counts. At
 // that threshold the measured groups sort correctly: the two that kept paying matched at 0.94 and
 // 0.87, and the one whose members stopped co-occurring matched nothing at all.
-func groupRecurs(cand []string, hist [][][]string, minOverlap float64) bool {
+func groupRecurs(cand []string, hist [][][]string) bool {
 	if len(hist) == 0 {
 		return true // gate off
 	}
@@ -469,7 +469,7 @@ func groupRecurs(cand []string, hist [][][]string, minOverlap float64) bool {
 				}
 			}
 			union := len(want) + len(seen) - inter
-			if union > 0 && float64(inter)/float64(union) >= minOverlap {
+			if union > 0 && float64(inter)/float64(union) >= defaultGroupRecurOverlap {
 				found = true
 				break
 			}

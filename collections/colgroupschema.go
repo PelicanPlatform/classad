@@ -343,7 +343,7 @@ func (c *Collection) groupSchemasFor(s *adSchema) []*colGroup {
 				names = append(names, n)
 			}
 		}
-		if !groupRecurs(names, hist, defaultGroupRecurOverlap) {
+		if !groupRecurs(names, hist) {
 			continue
 		}
 		out = append(out, &colGroup{schema: g.schema, ids: g.ids})
@@ -624,11 +624,11 @@ func (c *Collection) keepCommittedGroups(base *adSchema, committed, fresh []*col
 		if !ok {
 			return true // no evidence either way: keep what is committed
 		}
-		if groupRecurs(names, [][][]string{freshSets}, defaultGroupRecurOverlap) {
+		if groupRecurs(names, [][][]string{freshSets}) {
 			return true
 		}
 		for _, deriv := range hist {
-			if groupRecurs(names, [][][]string{deriv}, defaultGroupRecurOverlap) {
+			if groupRecurs(names, [][][]string{deriv}) {
 				return true
 			}
 		}
@@ -664,7 +664,7 @@ func (c *Collection) keepCommittedGroups(base *adSchema, committed, fresh []*col
 		}
 		// The same structure as a group that stays is that group, not a second one: membership drift
 		// within it is not a reason to rewrite.
-		if len(keptSets) > 0 && groupRecurs(freshSets[i], [][][]string{keptSets}, defaultGroupRecurOverlap) {
+		if len(keptSets) > 0 && groupRecurs(freshSets[i], [][][]string{keptSets}) {
 			continue
 		}
 		overlaps := false
