@@ -352,11 +352,12 @@ func (c *Collection) groupSchemasFor(s *adSchema) []*colGroup {
 }
 
 // groupStabilityRuns is how many consecutive derivations a group must appear in before its blocks
-// are built. Default defaultGroupStabilityRuns; a value of 1 disables the gate (for a caller that
-// has its own evidence, and for tests).
+// are built, and be absent from before they are dropped. Default defaultGroupStabilityRuns; a
+// value of 1 disables the gate (for a caller that has its own evidence, and for tests). It is at
+// most groupHistoryMax, the derivations kept: a larger gate could never be met.
 func (c *Collection) groupStabilityRuns() int {
 	if c.groupStability != 0 {
-		return c.groupStability
+		return min(c.groupStability, groupHistoryMax)
 	}
 	return defaultGroupStabilityRuns
 }

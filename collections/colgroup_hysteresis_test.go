@@ -134,3 +134,16 @@ func TestKeepCommittedGroupsPrefersTheCommittedMembers(t *testing.T) {
 		t.Fatal("the committed group object was not the one kept")
 	}
 }
+
+// TestGroupStabilityRunsAtMostHistory: a gate longer than the kept history could never be met, so
+// a group would never be added or removed; it is taken as the history length.
+func TestGroupStabilityRunsAtMostHistory(t *testing.T) {
+	for _, tc := range []struct{ set, want int }{
+		{0, defaultGroupStabilityRuns}, {1, 1}, {groupHistoryMax, groupHistoryMax}, {groupHistoryMax + 24, groupHistoryMax},
+	} {
+		c := &Collection{groupStability: tc.set}
+		if got := c.groupStabilityRuns(); got != tc.want {
+			t.Errorf("GroupStabilityRuns %d: gate %d, want %d", tc.set, got, tc.want)
+		}
+	}
+}
