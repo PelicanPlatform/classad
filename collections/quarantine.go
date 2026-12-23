@@ -1,0 +1,507 @@
+package collections
+
+// Setting whole segment files of a closed store aside, and putting them back.
+//
+// The caller decides which segments go -- ScanSegments shows it what each file holds, in its
+// own terms -- and QuarantineSegments only checks that what it is asked to move is a segment
+// the store can lose without breaking, then moves it under quarantine/, where Open does not
+// look (it reads shard directories by number) and Fsck does not either. Nothing is deleted:
+// RestoreQuarantined, or moving each file back by hand, undoes it.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ErrWriteTarget is returned when a segment asked to be quarantined is the one Open would make
+// its shard's write target.
+var ErrWriteTarget = errors.New("collections: segment is its shard's write target")
+
+// QuarantineOptions controls a QuarantineSegments or RestoreQuarantined pass.
+type QuarantineOptions struct {
+	// DryRun checks everything and reports what would move, and writes nothing.
+	DryRun bool
+}
+
+// QuarantineMove is one file moved, or to be moved in a dry run.
+type QuarantineMove struct {
+	From, To string
+}
+
+// QuarantinedSegment is one segment file moved, with its sidecars.
+type QuarantinedSegment struct {
+	// From and To are the segment file before and after the move.
+	From, To string
+	// Moves lists every file moved, the segment first and then whichever of its .idx and .kidx
+	// sidecars exist, with exact paths. Renaming each To back to its From undoes the move.
+	Moves []QuarantineMove
+}
+
+// QuarantineReport is the outcome of a QuarantineSegments or RestoreQuarantined pass.
+type QuarantineReport struct {
+	Dir     string
+	DryRun  bool
+	Restore bool // the moves are out of quarantine/ rather than into it
+	// Segments are the segments moved, or that would move, in the order given.
+	Segments []QuarantinedSegment
+	// DroppedSnapshots are the shard directory snapshots removed (or that would be). A snapshot
+	// describes the segment set it was written over; the next open rebuilds it.
+	DroppedSnapshots []string
+}
+
+// String renders the report for an operator.
+func (r *QuarantineReport) String() string {
+	var b strings.Builder
+	what := "quarantine"
+	if r.Restore {
+		what = "restore"
+	}
+	if r.DryRun {
+		what += " (dry run)"
+	}
+	verb := "moved"
+	if r.DryRun {
+		verb = "would move"
+	}
+	fmt.Fprintf(&b, "%s %s: %d segment(s)\n", what, r.Dir, len(r.Segments))
+	for _, s := range r.Segments {
+		for _, mv := range s.Moves {
+			fmt.Fprintf(&b, "  %s %s -> %s\n", verb, mv.From, mv.To)
+		}
+	}
+	for _, p := range r.DroppedSnapshots {
+		fmt.Fprintf(&b, "  dropped %s (rebuilt on the next open)\n", p)
+	}
+	return b.String()
+}
+
+// segmentSidecarSuffixes are the derived files that belong to one segment file and move with it.
+var segmentSidecarSuffixes = []string{".idx", ".kidx"}
+
+// QuarantineSegments moves the given segment files of the closed store at dir, each with its
+// .idx and .kidx sidecars, into quarantine/<shard>/ under dir, and removes the directory
+// snapshot of every shard it touched. The store then opens without them. Nothing is deleted:
+// the report lists every file's exact source and destination, and RestoreQuarantined (or
+// renaming each back) undoes the move.
+//
+// It decides nothing about what the records are; it moves exactly the files named. Each path
+// (absolute, or relative to the working directory, as SegmentInfo.Path gives it) must be a
+// segment data file Open loads -- seg-<n>.d<dict>.dat directly inside a numbered shard
+// directory of dir -- and is refused otherwise: a path outside the store, a sidecar, a
+// snapshot, a marker, a symlink, a file under quarantine/, a path named twice. It also refuses:
+//
+//   - while a touched shard holds the marker of an interrupted segment rewrite
+//     (ErrPendingRecovery): Open completes it first, which changes the segment set;
+//   - the segment Open would make the shard's write target (ErrWriteTarget): the last in the
+//     order recovery loads segments in, by the commit sequence of each one's first record, an
+//     empty segment last and the file number breaking ties. Open does not append to that
+//     segment when it is interned or its dictionary did not verify, but it is refused all the
+//     same. A segment file that will not map is never the write target (Open fails on it);
+//   - a destination that already exists under quarantine/, which would otherwise be
+//     overwritten.
+//
+// Every check is made before anything moves, so a refusal moves nothing. After the moves the
+// destination and source directories are fsynced.
+//
+// The store must be closed, and nothing here can check that: the package takes no lock on a
+// store directory. A caller that shares the directory with a daemon must hold whatever lock
+// that daemon takes. DryRun makes every check and moves nothing.
+func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (*QuarantineReport, error) {
+	if !mmapSupported {
+		return nil, errNoMmap
+	}
+	absDir, err := resolveDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("quarantine: %w", err)
+	}
+	shardDirs, err := numberedShardDirs(absDir)
+	if err != nil {
+		return nil, err
+	}
+	isShard := make(map[string]bool, len(shardDirs))
+	for _, sd := range shardDirs {
+		isShard[sd] = true
+	}
+
+	var cands []quarantineCand
+	seen := map[string]bool{}
+	touched := map[string]bool{}
+	for _, p := range segments {
+		abs, absErr := resolveParent(p)
+		if absErr != nil {
+			return nil, fmt.Errorf("quarantine: %w", absErr)
+		}
+		shardDir, name := filepath.Dir(abs), filepath.Base(abs)
+		if !isShard[shardDir] {
+			return nil, fmt.Errorf("quarantine: %s is not inside a shard directory of %s", p, dir)
+		}
+		if _, ok := parseSegFileName(name); !ok {
+			return nil, fmt.Errorf("quarantine: %s is not a segment data file (seg-<n>.d<dict>.dat)", p)
+		}
+		st, lerr := os.Lstat(abs)
+		if lerr != nil {
+			return nil, fmt.Errorf("quarantine: %w", lerr)
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("quarantine: %s is not a regular file", p)
+		}
+		if seen[abs] {
+			return nil, fmt.Errorf("quarantine: %s is named twice", p)
+		}
+		seen[abs] = true
+		touched[shardDir] = true
+		cands = append(cands, quarantineCand{shardDir: shardDir, name: name})
+	}
+	if len(cands) == 0 {
+		return &QuarantineReport{Dir: absDir, DryRun: opts.DryRun}, nil
+	}
+	for _, shardDir := range sortedShardDirs(touched) {
+		if perr := checkNoPendingRewrite(shardDir); perr != nil {
+			return nil, perr
+		}
+		target, ok, terr := shardWriteTarget(shardDir)
+		if terr != nil {
+			return nil, terr
+		}
+		if ok && seen[filepath.Join(shardDir, target)] {
+			return nil, fmt.Errorf("%w: %s (Open appends to it)", ErrWriteTarget, filepath.Join(shardDir, target))
+		}
+	}
+	for _, c := range cands {
+		qdir := filepath.Join(absDir, quarantineDir, filepath.Base(c.shardDir))
+		if ferr := checkMoveTargetsFree(filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)); ferr != nil {
+			return nil, ferr
+		}
+	}
+	r := &QuarantineReport{Dir: absDir, DryRun: opts.DryRun}
+	r.Segments, r.DroppedSnapshots, err = quarantineFiles(absDir, cands, opts.DryRun)
+	return r, err
+}
+
+// RestoreQuarantined moves segment files set aside under quarantine/ back into their shard
+// directories of the closed store at dir, with whichever of their sidecars were moved with
+// them, and removes the directory snapshot of every shard it touched. It is the inverse of
+// QuarantineSegments, and of the moves QuarantineDictless and Repair make.
+//
+// Each path must be a segment data file directly inside quarantine/<shard>/ of dir, for a
+// numbered shard directory that exists. It refuses while a touched shard holds an interrupted
+// segment rewrite (ErrPendingRecovery), and refuses a segment whose shard already holds a
+// segment with the same file number -- the store has reissued the number since, and a shard
+// cannot hold two -- or whose destination, or a sidecar's, exists. Every check is made before
+// anything moves. The store must be closed, as for QuarantineSegments.
+func RestoreQuarantined(dir string, quarantined []string, opts QuarantineOptions) (*QuarantineReport, error) {
+	absDir, err := resolveDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("restore: %w", err)
+	}
+	shardDirs, err := numberedShardDirs(absDir)
+	if err != nil {
+		return nil, err
+	}
+	isShard := make(map[string]bool, len(shardDirs))
+	for _, sd := range shardDirs {
+		isShard[sd] = true
+	}
+	qroot := filepath.Join(absDir, quarantineDir)
+	type restore struct {
+		from, to string
+		num      uint64
+	}
+	var restores []restore
+	seen := map[string]bool{}
+	touched := map[string]bool{}
+	for _, p := range quarantined {
+		abs, absErr := resolveParent(p)
+		if absErr != nil {
+			return nil, fmt.Errorf("restore: %w", absErr)
+		}
+		qdir, name := filepath.Dir(abs), filepath.Base(abs)
+		if filepath.Dir(qdir) != qroot {
+			return nil, fmt.Errorf("restore: %s is not inside %s/<shard>/", p, qroot)
+		}
+		shardDir := filepath.Join(absDir, filepath.Base(qdir))
+		if !isShard[shardDir] {
+			return nil, fmt.Errorf("restore: %s has no shard directory %s to go back to", p, shardDir)
+		}
+		sf, ok := parseSegFileName(name)
+		if !ok {
+			return nil, fmt.Errorf("restore: %s is not a segment data file (seg-<n>.d<dict>.dat)", p)
+		}
+		st, lerr := os.Lstat(abs)
+		if lerr != nil {
+			return nil, fmt.Errorf("restore: %w", lerr)
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("restore: %s is not a regular file", p)
+		}
+		if seen[abs] {
+			return nil, fmt.Errorf("restore: %s is named twice", p)
+		}
+		seen[abs] = true
+		touched[shardDir] = true
+		restores = append(restores, restore{from: abs, to: filepath.Join(shardDir, name), num: sf.num})
+	}
+	r := &QuarantineReport{Dir: absDir, DryRun: opts.DryRun, Restore: true}
+	if len(restores) == 0 {
+		return r, nil
+	}
+	nums := map[string]map[uint64]string{}
+	for _, shardDir := range sortedShardDirs(touched) {
+		if perr := checkNoPendingRewrite(shardDir); perr != nil {
+			return nil, perr
+		}
+		files, lerr := shardSegFiles(shardDir)
+		if lerr != nil {
+			return nil, lerr
+		}
+		nums[shardDir] = map[uint64]string{}
+		for _, sf := range files {
+			nums[shardDir][sf.num] = sf.name
+		}
+	}
+	for _, rs := range restores {
+		shardDir := filepath.Dir(rs.to)
+		if have, dup := nums[shardDir][rs.num]; dup {
+			return nil, fmt.Errorf("restore: %s holds %s, with the same file number as %s",
+				shardDir, have, filepath.Base(rs.from))
+		}
+		nums[shardDir][rs.num] = filepath.Base(rs.from)
+		if ferr := checkMoveTargetsFree(rs.from, rs.to); ferr != nil {
+			return nil, ferr
+		}
+	}
+	var dirs []string
+	var moveErr error
+	for _, rs := range restores {
+		seg := QuarantinedSegment{From: rs.from, To: rs.to}
+		moves, merr := moveSegmentFiles(rs.from, rs.to, opts.DryRun)
+		seg.Moves = moves
+		if len(moves) > 0 {
+			r.Segments = append(r.Segments, seg)
+			dirs = append(dirs, filepath.Dir(rs.from))
+		}
+		if merr != nil {
+			moveErr = fmt.Errorf("restore: %w", merr)
+			break
+		}
+	}
+	// Dropped for every touched shard, even when a move failed: see quarantineFiles.
+	r.DroppedSnapshots, err = dropShardSnapshots(sortedShardDirs(touched), opts.DryRun)
+	if opts.DryRun {
+		return r, errors.Join(moveErr, err)
+	}
+	return r, errors.Join(moveErr, err, syncDirs(append(sortedShardDirs(touched), dirs...)))
+}
+
+// quarantineCand is a segment file to move into quarantine/: its shard directory and name.
+type quarantineCand struct {
+	shardDir string
+	name     string
+}
+
+// quarantineFiles moves each candidate segment file, and whichever of its sidecars exist, to
+// quarantine/<shard>/ under dir, then drops the directory snapshot of every shard touched and
+// fsyncs the directories involved. With dryRun it reports the same moves and makes none. On an
+// error it returns what it had moved so far.
+func quarantineFiles(dir string, cands []quarantineCand, dryRun bool) ([]QuarantinedSegment, []string, error) {
+	var out []QuarantinedSegment
+	touched := map[string]bool{}
+	qdirs := map[string]bool{}
+	var moveErr error
+	for _, c := range cands {
+		qdir := filepath.Join(dir, quarantineDir, filepath.Base(c.shardDir))
+		src, dst := filepath.Join(c.shardDir, c.name), filepath.Join(qdir, c.name)
+		if !dryRun {
+			if err := os.MkdirAll(qdir, 0o755); err != nil {
+				moveErr = fmt.Errorf("quarantine: %w", err)
+				break
+			}
+			qdirs[qdir] = true
+		}
+		moves, err := moveSegmentFiles(src, dst, dryRun)
+		if len(moves) > 0 {
+			out = append(out, QuarantinedSegment{From: src, To: dst, Moves: moves})
+			touched[c.shardDir] = true
+		}
+		if err != nil {
+			moveErr = fmt.Errorf("quarantine: %w", err)
+			break
+		}
+	}
+	// A directory snapshot names record offsets inside segments that are no longer in the
+	// shard. It is a cache that rebuilds on the next open, and a stale one turns a readable
+	// store into a wrong one -- the same rule Repair follows. So it goes for every shard a
+	// segment left, even when a later move failed.
+	dropped, err := dropShardSnapshots(sortedShardDirs(touched), dryRun)
+	if dryRun {
+		return out, dropped, errors.Join(moveErr, err)
+	}
+	// The new entries first, then the removals: quarantine/<shard>/, quarantine/ and the store
+	// root (either may have just been created), then each source shard.
+	sync := sortedShardDirs(qdirs)
+	if len(qdirs) > 0 {
+		sync = append(sync, filepath.Join(dir, quarantineDir), dir)
+	}
+	sync = append(sync, sortedShardDirs(touched)...)
+	return out, dropped, errors.Join(moveErr, err, syncDirs(sync))
+}
+
+// moveSegmentFiles renames a segment file from src to dst, then each of its sidecars that
+// exists. With dryRun it lists the same moves and renames nothing. A sidecar that does not
+// exist is not an error; one that exists and will not move is, and so is a destination that
+// exists.
+func moveSegmentFiles(src, dst string, dryRun bool) ([]QuarantineMove, error) {
+	var moves []QuarantineMove
+	if dryRun {
+		if _, err := os.Lstat(src); err != nil {
+			return nil, err
+		}
+		moves = append(moves, QuarantineMove{From: src, To: dst})
+		for _, suffix := range segmentSidecarSuffixes {
+			if _, err := os.Lstat(src + suffix); err == nil {
+				moves = append(moves, QuarantineMove{From: src + suffix, To: dst + suffix})
+			}
+		}
+		return moves, nil
+	}
+	// A rename replaces what is at its destination; nothing here may delete anything.
+	if err := checkMoveTargetsFree(src, dst); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return nil, fmt.Errorf("moving %s: %w", src, err)
+	}
+	moves = append(moves, QuarantineMove{From: src, To: dst})
+	for _, suffix := range segmentSidecarSuffixes {
+		err := os.Rename(src+suffix, dst+suffix)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return moves, fmt.Errorf("moving %s: %w", src+suffix, err)
+		}
+		moves = append(moves, QuarantineMove{From: src + suffix, To: dst + suffix})
+	}
+	return moves, nil
+}
+
+// checkMoveTargetsFree refuses a move of src (a segment file) to dst when dst, or the
+// destination of a sidecar src has, already exists: a rename would replace it.
+func checkMoveTargetsFree(src, dst string) error {
+	if _, err := os.Lstat(dst); err == nil {
+		return fmt.Errorf("collections: %s already exists; not moving %s over it", dst, src)
+	}
+	for _, suffix := range segmentSidecarSuffixes {
+		if _, err := os.Lstat(src + suffix); err != nil {
+			continue
+		}
+		if _, err := os.Lstat(dst + suffix); err == nil {
+			return fmt.Errorf("collections: %s already exists; not moving %s over it", dst+suffix, src+suffix)
+		}
+	}
+	return nil
+}
+
+// dropShardSnapshots removes the directory snapshot of each shard directory, returning the
+// ones removed (with dryRun, the ones that exist).
+func dropShardSnapshots(shardDirs []string, dryRun bool) ([]string, error) {
+	var dropped []string
+	for _, shardDir := range shardDirs {
+		snap := filepath.Join(shardDir, dirSnapName)
+		if dryRun {
+			if _, err := os.Stat(snap); err == nil {
+				dropped = append(dropped, snap)
+			}
+			continue
+		}
+		err := os.Remove(snap)
+		if err == nil {
+			dropped = append(dropped, snap)
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return dropped, fmt.Errorf("dropping %s: %w", snap, err)
+		}
+	}
+	return dropped, nil
+}
+
+func syncDirs(dirs []string) error {
+	done := map[string]bool{}
+	for _, d := range dirs {
+		if done[d] {
+			continue
+		}
+		done[d] = true
+		if err := syncDir(d); err != nil {
+			return fmt.Errorf("fsync %s: %w", d, err)
+		}
+	}
+	return nil
+}
+
+// shardWriteTarget names the segment file of a closed shard that Open would make its write
+// target: the last in recovery's order (segOrderKey). Each file is mapped read-only and its
+// ordering key read exactly as recovery reads it -- past a first record its sidecar records as
+// damaged, and nothing at all for an empty segment. A file that will not map is left out: Open
+// cannot load it, so it is not the target. ok is false when no file maps.
+func shardWriteTarget(shardDir string) (name string, ok bool, err error) {
+	files, err := shardSegFiles(shardDir)
+	if err != nil {
+		return "", false, err
+	}
+	// The mapping needs a collection for its dictionary registry and hasher only; no record is
+	// decoded, so the registry stays empty and every segment maps with the identity codec.
+	c := New(Options{Shards: 1})
+	var best segOrderKey
+	for _, sf := range files {
+		m := c.mapSegmentFileMode(shardDir, sf, 0, true)
+		if m.err != nil {
+			continue
+		}
+		_ = m.seg.unmapAndHook() //nolint:errcheck // a read-only mapping: there is nothing to flush
+		k := segOrderKey{firstSeq: m.firstSeq, hasSeq: m.hasSeq, num: sf.num}
+		if !ok || best.less(k) {
+			best, name, ok = k, sf.name, true
+		}
+	}
+	return name, ok, nil
+}
+
+// resolveDir returns dir as an absolute path with every symlink resolved, so paths given
+// through different routes to the same directory compare equal. dir must be a directory.
+func resolveDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", dir)
+	}
+	return resolved, nil
+}
+
+// resolveParent returns p as an absolute path whose directory has every symlink resolved. The
+// last element is left as it is, so a symlink there is seen as one.
+func resolveParent(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(abs)), nil
+}

@@ -188,50 +188,28 @@ func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, erro
 		return r, nil
 	}
 
-	touchedShards := map[string]bool{}
-	for _, c := range cands {
-		seg := DictlessSegment{Path: filepath.Join(c.shardDir, c.name), DictID: c.dictID}
-		if opts.DryRun {
-			r.Moved = append(r.Moved, seg)
-			touchedShards[c.shardDir] = true
-			continue
-		}
-		qdir := filepath.Join(dir, quarantineDir, filepath.Base(c.shardDir))
-		if mkErr := os.MkdirAll(qdir, 0o755); mkErr != nil {
-			return nil, mkErr
-		}
-		dst := filepath.Join(qdir, c.name)
-		if mvErr := os.Rename(seg.Path, dst); mvErr != nil {
-			return nil, fmt.Errorf("quarantine: moving %s: %w", seg.Path, mvErr)
-		}
-		seg.Quarantined = dst
-		// The sidecars describe this segment's records and are worthless without it,
-		// but they move rather than being removed: they are part of the evidence an
-		// operator may want if the dictionary is recovered.
-		for _, suffix := range []string{".idx", ".kidx"} {
-			if mvErr := os.Rename(seg.Path+suffix, dst+suffix); mvErr == nil {
-				seg.Sidecars = append(seg.Sidecars, c.name+suffix)
+	qc := make([]quarantineCand, len(cands))
+	for i, c := range cands {
+		qc[i] = quarantineCand{shardDir: c.shardDir, name: c.name}
+	}
+	moved, dropped, err := quarantineFiles(dir, qc, opts.DryRun)
+	if err != nil {
+		return nil, err
+	}
+	for i, m := range moved {
+		seg := DictlessSegment{Path: m.From, DictID: cands[i].dictID}
+		if !opts.DryRun {
+			seg.Quarantined = m.To
+			// The sidecars describe this segment's records and are worthless without it,
+			// but they move rather than being removed: they are part of the evidence an
+			// operator may want if the dictionary is recovered.
+			for _, mv := range m.Moves[1:] {
+				seg.Sidecars = append(seg.Sidecars, filepath.Base(mv.From))
 			}
 		}
 		r.Moved = append(r.Moved, seg)
-		touchedShards[c.shardDir] = true
 	}
-
-	// A directory snapshot names record offsets inside segments that are no longer in the
-	// shard. It is a cache that rebuilds on the next open, and a stale one turns a
-	// readable store into a wrong one -- the same rule Repair follows.
-	for _, shardDir := range sortedShardDirs(touchedShards) {
-		snap := filepath.Join(shardDir, dirSnapName)
-		if opts.DryRun {
-			if _, statErr := os.Stat(snap); statErr == nil {
-				r.DroppedSnapshots = append(r.DroppedSnapshots, snap)
-			}
-			continue
-		}
-		if rmErr := os.Remove(snap); rmErr == nil {
-			r.DroppedSnapshots = append(r.DroppedSnapshots, snap)
-		}
-	}
+	r.DroppedSnapshots = dropped
 	return r, nil
 }
 
