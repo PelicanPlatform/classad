@@ -111,6 +111,10 @@ type shard struct {
 	// recorded. Guarded by mu.
 	gcFloor uint64
 
+	// collapsed remembers which of this shard's records are delta-chain collapses, so
+	// conflictSince does not take one for a write (see collapseseq.go). Guarded by mu.
+	collapsed collapseMemo
+
 	// leases protects paged reads' snapshots from reclamation for leaseFor after they are
 	// taken, read through leaseNow (seqlease.go). leaseFor <= 0 disables leasing. Set at
 	// construction.
@@ -519,6 +523,7 @@ func (sh *shard) put(h uint64, key, ad []byte, seq uint64, codec Codec, hdrFlags
 		}
 		return
 	}
+	sh.collapsed.forget(key) // a collapse remembers itself again after this; see putCollapseLocked
 	head := sh.dirGet(h)
 	// Write the new record first: if segment allocation fails (persistent store,
 	// disk full), the key is left unchanged rather than superseded-with-no-successor.
@@ -580,6 +585,7 @@ func (sh *shard) del(h uint64, key []byte, seq uint64, codec Codec) (removed, pa
 	if sh.alloc != nil && !sh.writeDeleteMarker(seq, key, codec) {
 		return false, false
 	}
+	sh.collapsed.forget(key)
 	seg := sh.segs[old.seg]
 	seg.supersedeRec(old.off, seq)
 	if sh.alloc != nil {

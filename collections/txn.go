@@ -164,15 +164,39 @@ func (sh *shard) hasAt(h uint64, key []byte, s0 uint64) bool {
 // after s0 (recSeq > s0: an update or insert) or the s0-era version was superseded
 // after s0 (a later update or delete; delete leaves no new record, so the
 // supersede clause is what catches it). Caller holds at least the read lock.
+//
+// A delta-chain collapse is not a modification: its record holds the value the key
+// already had. Both tests therefore ask about the write a sequence carries, which for a
+// collapse is the write it rewrote (see collapseseq.go). That write's sequence is
+// remembered with the collapse rather than read off the record it replaced, so a record
+// gone since cannot hide a write.
+//
+// Only while nothing has been reclaimed since s0, though. A collapse makes the versions a
+// reader at s0 resolves the key through superseded -- the record it replaced, and the whole
+// record that record's delta chain merges onto -- and a reclaim may then drop them. A read
+// of the key through this transaction after that finds it absent or unreadable, and a write
+// built on that read must not commit as though the read had been sound. Reclaiming raises
+// gcFloor, so a snapshot below it treats a collapse as the write it was counted as before.
 func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
 	hasLive, conflict := false, false
+	var memo collapseVer
+	collapsed := false
+	if s0 >= sh.gcFloor {
+		memo, collapsed = sh.collapsed.lookup(key)
+	}
+	logical := func(seq uint64) uint64 {
+		if collapsed {
+			return memo.logicalOf(seq)
+		}
+		return seq
+	}
 	// check applies the conflict test to one record; returns false to stop the scan.
 	check := func(seg *segment, off uint32) bool {
-		if recSeq(seg.data, off) > s0 {
+		if logical(recSeq(seg.data, off)) > s0 {
 			conflict = true
 			return false
 		}
-		if sup := recSuperseded(seg.data, off); sup != seqMax && sup > s0 {
+		if sup := recSuperseded(seg.data, off); sup != seqMax && logical(sup) > s0 {
 			conflict = true
 			return false
 		}
@@ -222,9 +246,12 @@ type txnWrite struct {
 	// so and readers can tell without decompressing it (see segment.deltaFlag).
 	delta bool
 	// raw records that ad is the wire bytes themselves rather than codec's output (rawFlag).
-	raw   bool
-	base  uint64 // snapshot S0: conflict if the key changed after this
-	adObj *classad.ClassAd
+	raw bool
+	// collapse marks a delta-chain collapse: a whole record of the key's current value, which
+	// later commits' conflict checks do not count as a write (see putCollapseLocked).
+	collapse bool
+	base     uint64 // snapshot S0: conflict if the key changed after this
+	adObj    *classad.ClassAd
 	// buf is the originating buffered write, so ordered-index maintenance can materialize
 	// a wire-ingested ad on demand -- a collection with no ordered index never does.
 	buf *txnBuf
@@ -353,6 +380,10 @@ func (sh *shard) applyOneLocked(w *txnWrite, seq uint64) bool {
 		removed, _ := sh.del(w.hash, w.key, seq, w.codec)
 		return removed
 	}
+	if w.collapse {
+		sh.putCollapseLocked(w, seq)
+		return true
+	}
 	sh.put(w.hash, w.key, w.ad, seq, w.codec, w.hdrFlags(), w.ct)
 	return true
 }
@@ -458,6 +489,9 @@ type txnBuf struct {
 	// delta is not permissible it is here, once, that the stored ad is read and merged.
 	patch   *classad.ClassAd
 	removed []string
+	// collapse marks a write buffered by putCollapse. Any other write to the key replaces the
+	// buffer, and with it the mark.
+	collapse bool
 }
 
 // live reports whether this buffer holds an ad -- as an object OR as wire bytes not yet
@@ -755,6 +789,14 @@ func (tx *Txn) putWireAd(key, enc []byte, ad *classad.ClassAd, decode func([]byt
 	}
 }
 
+// putCollapse is putWireAd for a delta-chain collapse: enc is key's current value, read at this
+// transaction's snapshot and encoded whole. It commits only if the key is unchanged since, like
+// any write, and once committed it is not a change to the key for anyone else's commit.
+func (tx *Txn) putCollapse(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error)) {
+	tx.putWireAd(key, enc, ad, decode)
+	tx.writes[string(key)].collapse = true
+}
+
 // PatchAttrs buffers a change to key expressed ONLY as the attributes it changes -- the whole
 // ad is never read, built, or buffered. That is the point: a mirror applying a schedd's
 // attribute updates spends most of its time reading an ad back just to hand a copy of it to
@@ -973,7 +1015,7 @@ func (tx *Txn) Commit() CommitResult {
 		}
 		h := tx.c.h.Hash(b.key)
 		idx := tx.c.shardOf(b.key, h)
-		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b}
+		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b, collapse: b.collapse}
 		w.codec = tx.c.currentCodec() // a delete's marker allocates a segment with it if it must
 		if !b.del {
 			// Refused before anything below runs: encoding a delta advances the key's chain in the

@@ -1452,7 +1452,7 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 		if collapseRaceHook != nil {
 			collapseRaceHook(key)
 		}
-		tx.putWireAd(key, merged, mergedAd, c.decodeWireAd)
+		tx.putCollapse(key, merged, mergedAd, c.decodeWireAd)
 		n++
 		nbytes += len(merged)
 		if n >= maxCollapseBatch || nbytes >= maxCollapseBatchBytes {
