@@ -178,8 +178,16 @@ func readCrypto(dir string, poolKeys []KEK) (*dbCrypto, error) {
 		return newDBCrypto(master, nil, nil, false)
 	}
 	rows, err := loadMasterRows(filepath.Join(dir, masterKeysFile))
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return nil, err
+	}
+	if len(rows) == 0 {
+		// Open with pool keys does not read an unprotected master: values sealed under it are not
+		// readable with these keys, and a scan that went ahead would report them as missing.
+		if _, serr := os.Stat(filepath.Join(dir, unprotectedMasterFile)); serr == nil {
+			return nil, fmt.Errorf("db: %s holds an unprotected master and pool keys were given", dir)
+		}
+		return nil, nil
 	}
 	master, err := crypt.OpenMaster(rows, poolKeys)
 	if err != nil {

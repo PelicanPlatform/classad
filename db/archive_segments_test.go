@@ -302,6 +302,16 @@ func TestReadCrypto(t *testing.T) {
 			wantEnc: true,
 		},
 		{
+			name: "unprotected master, keys",
+			setup: func(t *testing.T, dir string) {
+				if _, err := loadOrMintUnprotectedMaster(dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+			keys:    archTblPool,
+			wantErr: true,
+		},
+		{
 			name: "undecodable unprotected master",
 			setup: func(t *testing.T, dir string) {
 				if err := os.WriteFile(filepath.Join(dir, unprotectedMasterFile), []byte("not base64!\n"), 0o600); err != nil {
