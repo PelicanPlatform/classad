@@ -16,6 +16,10 @@ func openMmapSegment(id uint32, codec Codec, f *os.File, size int) (*segment, er
 	return nil, errNoMmap
 }
 
+func openMmapSegmentReadOnly(id uint32, codec Codec, f *os.File, size int) (*segment, error) {
+	return nil, errNoMmap
+}
+
 func (s *segment) flush() error {
 	if !s.persistent {
 		return nil
