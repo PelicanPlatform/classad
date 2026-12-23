@@ -20,7 +20,7 @@ func TestResolveDataKey(t *testing.T) {
 	if !protected || len(key) != 32 {
 		t.Fatalf("first use: protected=%v len=%d, want true and 32", protected, len(key))
 	}
-	if _, err := os.Stat(filepath.Join(dir, masterKeysFile)); err != nil {
+	if _, err = os.Stat(filepath.Join(dir, masterKeysFile)); err != nil {
 		t.Fatalf("first use did not persist the wrapped master: %v", err)
 	}
 
@@ -30,7 +30,7 @@ func TestResolveDataKey(t *testing.T) {
 	}
 
 	// Rotation: K1+K2 adds a wrapping for K2, after which K2 alone resolves the same key.
-	if _, _, err := ResolveDataKey(dir, []KEK{k1, k2}); err != nil {
+	if _, _, err = ResolveDataKey(dir, []KEK{k1, k2}); err != nil {
 		t.Fatal(err)
 	}
 	rotated, _, err := ResolveDataKey(dir, []KEK{k2})
@@ -38,7 +38,7 @@ func TestResolveDataKey(t *testing.T) {
 		t.Fatalf("K2 alone after rotation: err=%v same=%v", err, bytes.Equal(rotated, key))
 	}
 
-	if _, _, err := ResolveDataKey(dir, []KEK{wrong}); err == nil {
+	if _, _, err = ResolveDataKey(dir, []KEK{wrong}); err == nil {
 		t.Fatal("a key that wraps nothing in masterkeys.json resolved a data key")
 	}
 
