@@ -787,3 +787,462 @@ func TestRestoreQuarantinedRefusesALostDictionary(t *testing.T) {
 		t.Error("a refused restore moved something")
 	}
 }
+
+// testRestoreWithATrailerCopy: two quarantined copies of carrier, a segment under dictionary 1
+// that carries a copy of it, are restored into a store holding no dictionary at all -- the
+// second copy finding the dictionary already accounted for -- and Open loads them.
+func testRestoreWithATrailerCopy(t *testing.T, carrier string) {
+	b, err := os.ReadFile(carrier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if merr := os.MkdirAll(filepath.Join(dir, "0"), 0o755); merr != nil {
+		t.Fatal(merr)
+	}
+	names := []string{"seg-900.d1.dat", "seg-901.d1.dat"}
+	var qs []string
+	for _, name := range names {
+		q := filepath.Join(dir, quarantineDir, "0", name)
+		writeFiles(t, 0, q)
+		if werr := os.WriteFile(q, b, 0o644); werr != nil {
+			t.Fatal(werr)
+		}
+		qs = append(qs, q)
+	}
+	before := treeState(t, dir)
+	dry, err := RestoreQuarantined(dir, qs, QuarantineOptions{DryRun: true})
+	if err != nil || len(dry.Segments) != 2 || len(dry.Dictionaries) != 0 {
+		t.Fatalf("dry run: %v, report %+v", err, dry)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a dry run changed the store")
+	}
+	rep, err := RestoreQuarantined(dir, qs, QuarantineOptions{})
+	if err != nil || len(rep.Segments) != 2 || len(rep.Dictionaries) != 0 {
+		t.Fatalf("restore: %v, report %+v", err, rep)
+	}
+	for _, name := range names {
+		if _, serr := os.Stat(filepath.Join(dir, "0", name)); serr != nil {
+			t.Errorf("%s not restored: %v", name, serr)
+		}
+	}
+	c, err := Open(Options{Dir: dir, Shards: 1, SegmentSize: 1 << 20})
+	if err != nil {
+		t.Fatalf("Open after the restore: %v", err)
+	}
+	n := c.Len()
+	if cerr := c.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if n == 0 {
+		t.Error("Open after the restore holds nothing")
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "dicts", "1.zst")); serr != nil {
+		t.Errorf("Open did not write the dictionary back from the trailer: %v", serr)
+	}
+}
+
+// TestQuarantineSegmentsRefusesBadArguments: a store that is not a directory, a path whose
+// directory does not exist or whose name is not a segment's, an unreadable shard directory, and a
+// quarantine/ that is a file are refused, and nothing changes. No segments is an empty report.
+func TestQuarantineSegmentsRefusesBadArguments(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	seg := filepath.Join(dir, "0", "seg-1.d0.dat")
+	writeFiles(t, 4096, seg, filepath.Join(dir, "0", "seg-2.d0.dat"))
+	file := filepath.Join(t.TempDir(), "file")
+	writeFiles(t, 0, file)
+	before := treeState(t, dir)
+	cases := []struct {
+		name  string
+		dir   string
+		paths []string
+	}{
+		{"a missing store", filepath.Join(dir, "missing"), []string{seg}},
+		{"a store that is a file", file, []string{seg}},
+		{"a missing directory", dir, []string{filepath.Join(dir, "0", "nosuch", "seg-1.d0.dat")}},
+		{"an unparsable segment name", dir, []string{filepath.Join(dir, "0", "seg-x.d0.dat")}},
+	}
+	for _, tc := range cases {
+		for _, dry := range []bool{true, false} {
+			if rep, err := QuarantineSegments(tc.dir, tc.paths, QuarantineOptions{DryRun: dry}); err == nil {
+				t.Errorf("%s, dry run %v: not refused (report %+v)", tc.name, dry, rep)
+			}
+		}
+	}
+	rep, err := QuarantineSegments(dir, nil, QuarantineOptions{})
+	if err != nil || rep == nil || len(rep.Segments) != 0 || rep.Dir != realDir(t, dir) {
+		t.Errorf("no segments: %+v, %v; want an empty report", rep, err)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused or empty pass changed the store")
+	}
+
+	// quarantine/ a regular file.
+	qfile := filepath.Join(dir, quarantineDir)
+	writeFiles(t, 0, qfile)
+	if _, err := QuarantineSegments(dir, []string{seg}, QuarantineOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("quarantine/ a file: %v", err)
+	}
+	if _, serr := os.Stat(seg); serr != nil {
+		t.Errorf("the segment moved: %v", serr)
+	}
+	if rerr := os.Remove(qfile); rerr != nil {
+		t.Fatal(rerr)
+	}
+
+	if os.Geteuid() == 0 {
+		return // root reads any directory
+	}
+	// The shard directory can be searched but not listed: the write target cannot be named.
+	shardDir := filepath.Join(dir, "0")
+	before = treeState(t, dir)
+	if cerr := os.Chmod(shardDir, 0o300); cerr != nil {
+		t.Fatal(cerr)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shardDir, 0o755) })
+	if _, err := QuarantineSegments(dir, []string{seg}, QuarantineOptions{}); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("an unlistable shard directory: %v", err)
+	}
+	if cerr := os.Chmod(shardDir, 0o755); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused pass changed the store")
+	}
+}
+
+// TestQuarantineSegmentsTakesAnUnmappableFile: a segment file that will not map is never the
+// write target -- Open fails on it rather than appending to it -- even under the highest file
+// number, so it can be set aside, and the segment that does map is refused as the target.
+func TestQuarantineSegmentsTakesAnUnmappableFile(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	mapped := filepath.Join(dir, "0", "seg-1.d0.dat")
+	writeFiles(t, 4096, mapped)
+	unmappable := filepath.Join(dir, "0", "seg-5.d0.dat")
+	writeFiles(t, 0, unmappable)
+	if _, err := QuarantineSegments(dir, []string{mapped}, QuarantineOptions{}); !errors.Is(err, ErrWriteTarget) {
+		t.Errorf("the only segment that maps: %v; want ErrWriteTarget", err)
+	}
+	rep, err := QuarantineSegments(dir, []string{unmappable}, QuarantineOptions{})
+	if err != nil || len(rep.Segments) != 1 {
+		t.Fatalf("the unmappable file: %v, report %+v", err, rep)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, quarantineDir, "0", "seg-5.d0.dat")); serr != nil {
+		t.Errorf("not quarantined: %v", serr)
+	}
+}
+
+// TestRestoreQuarantinedRefuses: every path RestoreQuarantined does not take is refused before
+// anything moves, in a dry run as in a real one.
+func TestRestoreQuarantinedRefuses(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	q := func(shard, name string) string { return filepath.Join(dir, quarantineDir, shard, name) }
+	good := q("0", "seg-5.d0.dat")
+	writeFiles(t, 4096,
+		filepath.Join(dir, "0", "seg-900.d0.dat"),
+		good,
+		q("0", "seg-5.d1.dat"),
+		q("0", "seg-900.d3.dat"),
+		q("0", "seg-6.d0.dat.idx"),
+		q("0", "seg-10.d4.dat"),
+		q("7", "seg-8.d0.dat"),
+		filepath.Join(dir, "elsewhere", "seg-9.d0.dat"),
+		filepath.Join(dir, "dicts"), // a file: no dictionary can be looked up
+	)
+	if err := os.MkdirAll(q("0", "seg-7.d0.dat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := treeState(t, dir)
+	cases := []struct {
+		name  string
+		dir   string
+		paths []string
+		want  string
+		is    error
+	}{
+		{"a missing store", filepath.Join(dir, "missing"), []string{good}, "", os.ErrNotExist},
+		{"a missing directory", dir, []string{q("0", "nosuch/seg-1.d0.dat")}, "", os.ErrNotExist},
+		{"outside quarantine/", dir, []string{filepath.Join(dir, "elsewhere", "seg-9.d0.dat")}, "is not inside", nil},
+		{"a shard's own segment", dir, []string{filepath.Join(dir, "0", "seg-900.d0.dat")}, "is not inside", nil},
+		{"no shard to go back to", dir, []string{q("7", "seg-8.d0.dat")}, "no shard directory", nil},
+		{"a sidecar", dir, []string{q("0", "seg-6.d0.dat.idx")}, "not a segment data file", nil},
+		{"missing", dir, []string{q("0", "seg-77.d0.dat")}, "", os.ErrNotExist},
+		{"a directory", dir, []string{q("0", "seg-7.d0.dat")}, "not a regular file", nil},
+		{"named twice", dir, []string{good, good}, "named twice", nil},
+		{"a file number the shard holds", dir, []string{q("0", "seg-900.d3.dat")}, "same file number", nil},
+		{"two with one file number", dir, []string{good, q("0", "seg-5.d1.dat")}, "same file number", nil},
+		{"dicts/ unreadable", dir, []string{q("0", "seg-10.d4.dat")}, "not a directory", nil},
+	}
+	for _, tc := range cases {
+		for _, dry := range []bool{true, false} {
+			_, err := RestoreQuarantined(tc.dir, tc.paths, QuarantineOptions{DryRun: dry})
+			switch {
+			case err == nil:
+				t.Errorf("%s, dry run %v: not refused", tc.name, dry)
+			case tc.is != nil && !errors.Is(err, tc.is):
+				t.Errorf("%s, dry run %v: %v; want %v", tc.name, dry, err, tc.is)
+			case tc.want != "" && !strings.Contains(err.Error(), tc.want):
+				t.Errorf("%s, dry run %v: %v; want %q", tc.name, dry, err, tc.want)
+			}
+		}
+	}
+	rep, err := RestoreQuarantined(dir, nil, QuarantineOptions{})
+	if err != nil || rep == nil || !rep.Restore || len(rep.Segments) != 0 {
+		t.Errorf("nothing to restore: %+v, %v; want an empty report", rep, err)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused restore changed the store")
+	}
+
+	marker := filepath.Join(dir, "0", "tmp-merge-99.d0.dat"+mergeMarkerSuffix)
+	writeFiles(t, 0, marker)
+	before = treeState(t, dir)
+	if _, err := RestoreQuarantined(dir, []string{good}, QuarantineOptions{}); !errors.Is(err, ErrPendingRecovery) {
+		t.Errorf("a pending rewrite: %v", err)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused restore changed the store")
+	}
+	if rerr := os.Remove(marker); rerr != nil {
+		t.Fatal(rerr)
+	}
+	before = treeState(t, dir)
+
+	if os.Geteuid() == 0 {
+		return // root reads any directory
+	}
+	shardDir := filepath.Join(dir, "0")
+	if cerr := os.Chmod(shardDir, 0o300); cerr != nil {
+		t.Fatal(cerr)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shardDir, 0o755) })
+	if _, err := RestoreQuarantined(dir, []string{good}, QuarantineOptions{}); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("an unlistable shard directory: %v", err)
+	}
+	if cerr := os.Chmod(shardDir, 0o755); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused restore changed the store")
+	}
+}
+
+// TestQuarantineSegmentsMkdirFailureIsReported: when quarantine/<shard>/ cannot be created for a
+// later segment, the error comes with the report of the segment already moved, whose shard has
+// its snapshot dropped; the later shard is untouched.
+func TestQuarantineSegmentsMkdirFailureIsReported(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	dir := t.TempDir()
+	var segs []string
+	for _, shard := range []string{"0", "1"} {
+		// Two empty segments: the higher-numbered is the write target, and the other may go.
+		seg := filepath.Join(dir, shard, "seg-1.d0.dat")
+		writeFiles(t, 4096, seg, filepath.Join(dir, shard, "seg-2.d0.dat"))
+		writeFiles(t, 8, filepath.Join(dir, shard, dirSnapName))
+		segs = append(segs, seg)
+	}
+	qroot := filepath.Join(dir, quarantineDir)
+	if err := os.MkdirAll(filepath.Join(qroot, "0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(qroot, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(qroot, 0o755) })
+	rep, err := QuarantineSegments(dir, segs, QuarantineOptions{})
+	if err == nil {
+		t.Fatal("not refused")
+	}
+	rdir := realDir(t, dir)
+	if rep == nil || len(rep.Segments) != 1 || rep.Segments[0].From != filepath.Join(rdir, "0", "seg-1.d0.dat") ||
+		fmt.Sprint(rep.DroppedSnapshots) != fmt.Sprint([]string{filepath.Join(rdir, "0", dirSnapName)}) {
+		t.Fatalf("report %+v with %v; want shard 0's move and snapshot", rep, err)
+	}
+	if _, serr := os.Stat(filepath.Join(qroot, "0", "seg-1.d0.dat")); serr != nil {
+		t.Errorf("shard 0's segment not in quarantine/: %v", serr)
+	}
+	for _, p := range []string{segs[1], filepath.Join(dir, "1", dirSnapName)} {
+		if _, serr := os.Stat(p); serr != nil {
+			t.Errorf("%s gone: %v", p, serr)
+		}
+	}
+	if _, serr := os.Stat(filepath.Join(qroot, "1")); !os.IsNotExist(serr) {
+		t.Errorf("quarantine/1 exists: %v", serr)
+	}
+}
+
+// TestRestoreQuarantinedPartialFailureIsReported: a segment that cannot go back into its shard
+// directory, after another went back, returns the error with the report of the move made; the
+// segment that failed stays in quarantine/, and the snapshot that cannot be dropped is reported.
+func TestRestoreQuarantinedPartialFailureIsReported(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	dir := t.TempDir()
+	q0 := filepath.Join(dir, quarantineDir, "0", "seg-5.d0.dat")
+	q1 := filepath.Join(dir, quarantineDir, "1", "seg-5.d0.dat")
+	writeFiles(t, 4096, q0, q1)
+	writeFiles(t, 8, filepath.Join(dir, "0", dirSnapName), filepath.Join(dir, "1", dirSnapName))
+	shard1 := filepath.Join(dir, "1")
+	if err := os.Chmod(shard1, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(shard1, 0o755) })
+	rep, err := RestoreQuarantined(dir, []string{q0, q1}, QuarantineOptions{})
+	if err == nil {
+		t.Fatal("not refused")
+	}
+	rdir := realDir(t, dir)
+	if rep == nil || len(rep.Segments) != 1 || rep.Segments[0].To != filepath.Join(rdir, "0", "seg-5.d0.dat") {
+		t.Fatalf("report %+v with %v; want shard 0's restore", rep, err)
+	}
+	if fmt.Sprint(rep.DroppedSnapshots) != fmt.Sprint([]string{filepath.Join(rdir, "0", dirSnapName)}) {
+		t.Errorf("dropped %v; want shard 0's snapshot", rep.DroppedSnapshots)
+	}
+	if !strings.Contains(err.Error(), filepath.Join(rdir, "1", dirSnapName)) {
+		t.Errorf("the snapshot that could not be dropped is not reported: %v", err)
+	}
+	for _, p := range []string{filepath.Join(dir, "0", "seg-5.d0.dat"), q1, filepath.Join(dir, "1", dirSnapName)} {
+		if _, serr := os.Stat(p); serr != nil {
+			t.Errorf("%s: %v", p, serr)
+		}
+	}
+}
+
+// TestRestoreQuarantinedDictionaryMoveFailure: a retired dictionary that cannot be moved back
+// stops the restore before any segment moves, and the dry run, which moves nothing, plans it.
+func TestRestoreQuarantinedDictionaryMoveFailure(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	dir := t.TempDir()
+	q := filepath.Join(dir, quarantineDir, "0", "seg-5.d4.dat")
+	attic := filepath.Join(dir, "dicts", "attic", "4.zst")
+	writeFiles(t, 4096, q, attic)
+	if err := os.MkdirAll(filepath.Join(dir, "0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dicts := filepath.Join(dir, "dicts")
+	if err := os.Chmod(dicts, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dicts, 0o755) })
+	before := treeState(t, dir)
+	dry, err := RestoreQuarantined(dir, []string{q}, QuarantineOptions{DryRun: true})
+	if err != nil || len(dry.Dictionaries) != 1 || len(dry.Segments) != 1 {
+		t.Fatalf("dry run: %v, report %+v", err, dry)
+	}
+	rep, err := RestoreQuarantined(dir, []string{q}, QuarantineOptions{})
+	if err == nil || rep == nil || len(rep.Dictionaries) != 0 || len(rep.Segments) != 0 {
+		t.Fatalf("restore: %v, report %+v; want the dictionary move refused and nothing moved", err, rep)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a failed restore changed the store")
+	}
+}
+
+// TestCheckRealDir: a directory passes; a symlink to one, a file, and a missing path do not,
+// unless a missing path is allowed.
+func TestCheckRealDir(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	writeFiles(t, 0, file)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing")
+	for _, tc := range []struct {
+		p           string
+		mayBeAbsent bool
+		ok          bool
+	}{
+		{dir, false, true},
+		{missing, true, true},
+		{missing, false, false},
+		{link, true, false},
+		{file, true, false},
+		{filepath.Join(file, "under"), true, false}, // ENOTDIR is not absence
+	} {
+		if err := checkRealDir(tc.p, tc.mayBeAbsent); (err == nil) != tc.ok {
+			t.Errorf("checkRealDir(%s, %v) = %v; want ok %v", tc.p, tc.mayBeAbsent, err, tc.ok)
+		}
+	}
+}
+
+// TestQuarantineSidecarMoveFailureIsReported: a sidecar that will not move after its segment did
+// returns the error with a report naming exactly the moves made, and the shard's snapshot is
+// dropped. Renaming each reported move back undoes it; RestoreQuarantined refuses, since the
+// sidecar left behind sits where the restored segment's would go.
+func TestQuarantineSidecarMoveFailureIsReported(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := realDir(t, t.TempDir())
+	seg := filepath.Join(dir, "0", "seg-1.d0.dat")
+	writeFiles(t, 4096, seg, filepath.Join(dir, "0", "seg-2.d0.dat"))
+	writeFiles(t, 8, seg+".idx", filepath.Join(dir, "0", dirSnapName))
+	files := func() map[string]string {
+		out := map[string]string{}
+		for p, st := range treeState(t, dir) {
+			if !strings.HasPrefix(st, "true ") && filepath.Base(p) != dirSnapName {
+				out[strings.TrimPrefix(p, dir)] = st[strings.LastIndex(st, " "):]
+			}
+		}
+		return out
+	}
+	before := files()
+	failed := errors.New("injected sidecar rename failure")
+	sidecarRenameFailHook = func(path string) error {
+		if path == seg+".idx" {
+			return failed
+		}
+		return nil
+	}
+	rep, err := QuarantineSegments(dir, []string{seg}, QuarantineOptions{})
+	sidecarRenameFailHook = nil
+	if !errors.Is(err, failed) {
+		t.Fatalf("err %v; want the injected failure", err)
+	}
+	q := filepath.Join(dir, quarantineDir, "0", "seg-1.d0.dat")
+	if rep == nil || len(rep.Segments) != 1 || fmt.Sprint(rep.Segments[0].Moves) != fmt.Sprint([]QuarantineMove{{From: seg, To: q}}) {
+		t.Fatalf("report %+v; want the segment's move alone", rep)
+	}
+	if fmt.Sprint(rep.DroppedSnapshots) != fmt.Sprint([]string{filepath.Join(dir, "0", dirSnapName)}) {
+		t.Errorf("dropped %v; want the shard's snapshot", rep.DroppedSnapshots)
+	}
+	if _, rerr := RestoreQuarantined(dir, []string{q}, QuarantineOptions{}); rerr == nil ||
+		!strings.Contains(rerr.Error(), "already exists") {
+		t.Errorf("restore beside the stranded sidecar: %v", rerr)
+	}
+	for _, mv := range rep.Segments[0].Moves {
+		if rerr := os.Rename(mv.To, mv.From); rerr != nil {
+			t.Fatal(rerr)
+		}
+	}
+	if after := files(); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("undoing the reported moves left\n%v\nwant\n%v", after, before)
+	}
+}

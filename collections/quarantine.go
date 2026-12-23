@@ -512,6 +512,11 @@ func quarantineFiles(dir string, cands []quarantineCand, dryRun bool) ([]Quarant
 	return out, dropped, errors.Join(moveErr, err, syncDirs(sync))
 }
 
+// sidecarRenameFailHook is a test seam: when non-nil and it returns a non-nil error for a
+// sidecar's path, moveSegmentFiles fails that sidecar's rename with the error instead of making
+// it, as a failure after the segment file itself has moved. Nil in production.
+var sidecarRenameFailHook func(path string) error
+
 // moveSegmentFiles renames a segment file from src to dst, then each of its sidecars that
 // exists. With dryRun it lists the same moves and renames nothing. A sidecar that does not
 // exist is not an error; one that exists and will not move is, and so is a destination that
@@ -539,7 +544,13 @@ func moveSegmentFiles(src, dst string, dryRun bool) ([]QuarantineMove, error) {
 	}
 	moves = append(moves, QuarantineMove{From: src, To: dst})
 	for _, suffix := range segmentSidecarSuffixes {
-		err := os.Rename(src+suffix, dst+suffix)
+		var err error
+		if sidecarRenameFailHook != nil {
+			err = sidecarRenameFailHook(src + suffix)
+		}
+		if err == nil {
+			err = os.Rename(src+suffix, dst+suffix)
+		}
 		if os.IsNotExist(err) {
 			continue
 		}
