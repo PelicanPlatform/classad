@@ -315,17 +315,21 @@ func TestScanSegmentsSkipAndStop(t *testing.T) {
 	}
 }
 
-// TestScanSegmentsRefusesPendingRecovery: an interrupted rewrite changes the segment set when the
-// store is opened, so the reader refuses rather than read the set Open would not load.
+// TestScanSegmentsRefusesPendingRecovery: an interrupted rewrite or a retire note changes the
+// segment set when the store is opened, so the reader refuses rather than read the set Open would
+// not load.
 func TestScanSegmentsRefusesPendingRecovery(t *testing.T) {
-	opts, _ := buildScanArchive(t)
-	marker := filepath.Join(opts.Dir, "0", "tmp-merge-99.d0.dat"+mergeMarkerSuffix)
-	if err := os.WriteFile(marker, []byte("seg-1.d0.dat\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err := ScanArchiveSegments(opts, func(SegmentInfo, *SegmentRecord) error { return nil })
-	if !errors.Is(err, ErrPendingRecovery) {
-		t.Fatalf("ScanSegments over a pending merge: %v", err)
+	for _, name := range []string{"tmp-merge-99.d0.dat" + mergeMarkerSuffix, "seg-1.d0.dat" + retireNoteSuffix} {
+		t.Run(name, func(t *testing.T) {
+			opts, _ := buildScanArchive(t)
+			if err := os.WriteFile(filepath.Join(opts.Dir, "0", name), []byte("seg-1.d0.dat\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := ScanArchiveSegments(opts, func(SegmentInfo, *SegmentRecord) error { return nil })
+			if !errors.Is(err, ErrPendingRecovery) {
+				t.Fatalf("ScanSegments over %s: %v", name, err)
+			}
+		})
 	}
 }
 

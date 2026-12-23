@@ -312,6 +312,21 @@ func TestQuarantineSegmentsRefuses(t *testing.T) {
 	if _, err := os.Stat(sealed); err != nil {
 		t.Errorf("the segment moved: %v", err)
 	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	// A pending retire: Open would delete the files the note names before loading.
+	note := filepath.Join(shardDir, "seg-999.d0.dat"+retireNoteSuffix)
+	if err := os.WriteFile(note, []byte(filepath.Base(sealed)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QuarantineSegments(dir, []string{sealed}, QuarantineOptions{}); !errors.Is(err, ErrPendingRecovery) {
+		t.Errorf("a pending retire: %v", err)
+	}
+	if _, err := os.Stat(sealed); err != nil {
+		t.Errorf("the segment moved: %v", err)
+	}
 }
 
 // TestShardWriteTargetIsOpensActiveSegment: the segment refused as the write target is the one Open
@@ -1014,7 +1029,19 @@ func TestRestoreQuarantinedRefuses(t *testing.T) {
 	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
 		t.Error("a refused restore changed the store")
 	}
-	if rerr := os.Remove(marker); rerr != nil {
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	note := filepath.Join(dir, "0", "seg-999.d0.dat"+retireNoteSuffix)
+	writeFiles(t, 0, note)
+	before = treeState(t, dir)
+	if _, err := RestoreQuarantined(dir, []string{good}, QuarantineOptions{}); !errors.Is(err, ErrPendingRecovery) {
+		t.Errorf("a pending retire: %v", err)
+	}
+	if after := treeState(t, dir); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Error("a refused restore changed the store")
+	}
+	if rerr := os.Remove(note); rerr != nil {
 		t.Fatal(rerr)
 	}
 	before = treeState(t, dir)

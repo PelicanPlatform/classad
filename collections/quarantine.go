@@ -108,8 +108,8 @@ var segmentSidecarSuffixes = []string{".idx", ".kidx"}
 // directory of dir -- and is refused otherwise: a path outside the store, a sidecar, a
 // snapshot, a marker, a symlink, a file under quarantine/, a path named twice. It also refuses:
 //
-//   - while a touched shard holds the marker of an interrupted segment rewrite
-//     (ErrPendingRecovery): Open completes it first, which changes the segment set;
+//   - while a touched shard holds the marker of an interrupted segment rewrite or a retire note
+//     (ErrPendingRecovery): Open finishes either first, which changes the segment set;
 //   - the segment Open would make the shard's write target (ErrWriteTarget): the last in the
 //     order recovery loads segments in, by the commit sequence of each one's first record, an
 //     empty segment last and the file number breaking ties. Open does not append to that
@@ -199,7 +199,7 @@ func QuarantineSegments(dir string, segments []string, opts QuarantineOptions) (
 //
 // Each path must be a segment data file directly inside quarantine/<shard>/ of dir, for a
 // numbered shard directory that exists. It refuses while a touched shard holds an interrupted
-// segment rewrite (ErrPendingRecovery), and refuses a segment whose shard already holds a
+// segment rewrite or a retire note (ErrPendingRecovery), and refuses a segment whose shard already holds a
 // segment with the same file number -- the store has reissued the number since, and a shard
 // cannot hold two -- or whose destination, or a sidecar's, exists. quarantine/, quarantine/<n>/
 // and the shard directory must each be a directory, not a symlink.
@@ -620,7 +620,7 @@ func syncDirs(dirs []string) error {
 // ordering key read exactly as recovery reads it -- past a first record its sidecar records as
 // damaged, and nothing at all for an empty segment. A file that will not map is left out: Open
 // cannot load it, so it is not the target. ok is false when no file maps. A shard with an
-// interrupted rewrite is refused (ErrPendingRecovery), as shardSegFiles refuses it.
+// interrupted rewrite or a retire note is refused (ErrPendingRecovery), as shardSegFiles refuses it.
 func shardWriteTarget(shardDir string) (name string, ok bool, err error) {
 	files, err := shardSegFiles(shardDir)
 	if err != nil {

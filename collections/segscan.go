@@ -30,9 +30,10 @@ import (
 var ErrSkipSegment = errors.New("collections: skip this segment")
 
 // ErrPendingRecovery is returned when a shard holds the marker of a segment rewrite that a
-// crash interrupted. Open completes such a rewrite before it loads anything, which changes the
-// set of segment files; open the store once (and close it) before reading or moving segments.
-var ErrPendingRecovery = errors.New("collections: store has an interrupted segment rewrite; open it once to complete it")
+// crash interrupted, or a note naming retired segment files still to delete. Open finishes both
+// before it loads anything, which changes the set of segment files; open the store once (and
+// close it) before reading or moving segments.
+var ErrPendingRecovery = errors.New("collections: store has an interrupted segment rewrite or retire; open it once to complete it")
 
 // SegmentRecordKind says what a SegmentRecord is.
 type SegmentRecordKind uint8
@@ -153,7 +154,8 @@ func ScanArchiveSegments(opts ArchiveOptions, fn func(seg SegmentInfo, rec *Segm
 //
 // The store must be closed. Nothing here takes a lock: a store open in another process can be
 // read, but its newest records may be missing or torn. It refuses with ErrPendingRecovery while
-// a shard holds an interrupted segment rewrite, since Open would change the segment set first.
+// a shard holds an interrupted segment rewrite or a retire note, since Open would change the
+// segment set first.
 //
 // One segment is mapped at a time and records are decoded one at a time; the ads passed to fn
 // do not refer to the mapping and may be kept.
@@ -407,8 +409,8 @@ func (s *segScanner) readRecord(seg *segment, dict *segDictHandle, o uint32) *Se
 
 // shardSegFiles lists the segment data files Open loads from shardDir. It refuses with
 // ErrPendingRecovery a shard holding the marker of a segment rewrite a crash interrupted (see
-// finishPendingMerges): Open completes that rewrite before loading anything, which changes the
-// set of files.
+// finishPendingMerges) or a retire note (see finishPendingRetires): Open finishes either before
+// loading anything, which changes the set of files.
 func shardSegFiles(shardDir string) ([]segFile, error) {
 	entries, err := os.ReadDir(shardDir)
 	if err != nil {
@@ -416,7 +418,7 @@ func shardSegFiles(shardDir string) ([]segFile, error) {
 	}
 	var files []segFile
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), mergeMarkerSuffix) {
+		if strings.HasSuffix(e.Name(), mergeMarkerSuffix) || strings.HasSuffix(e.Name(), retireNoteSuffix) {
 			return nil, fmt.Errorf("%w: %s", ErrPendingRecovery, filepath.Join(shardDir, e.Name()))
 		}
 		if e.IsDir() {
