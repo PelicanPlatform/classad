@@ -120,15 +120,11 @@ func loadOrMintUnprotectedMaster(dir string) ([]byte, error) {
 		return nil, fmt.Errorf("db: creating database directory: %w", err)
 	}
 	path := filepath.Join(dir, unprotectedMasterFile)
-	switch b, err := os.ReadFile(path); {
-	case err == nil:
-		master, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
-		if derr != nil || len(master) == 0 {
-			return nil, fmt.Errorf("db: %s is unreadable: %v", unprotectedMasterFile, derr)
-		}
+	switch master, ok, err := readUnprotectedMaster(dir); {
+	case err != nil:
+		return nil, err
+	case ok:
 		return master, nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return nil, fmt.Errorf("db: reading %s: %w", unprotectedMasterFile, err)
 	}
 	master, err := crypt.NewMaster()
 	if err != nil {
@@ -143,6 +139,61 @@ func loadOrMintUnprotectedMaster(dir string) ([]byte, error) {
 		return nil, fmt.Errorf("db: installing %s: %w", unprotectedMasterFile, err)
 	}
 	return master, nil
+}
+
+// readUnprotectedMaster reads the master of a database with no pool keys from dir; ok is false when
+// none was ever minted there.
+func readUnprotectedMaster(dir string) (master []byte, ok bool, err error) {
+	switch b, rerr := os.ReadFile(filepath.Join(dir, unprotectedMasterFile)); {
+	case rerr == nil:
+		master, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+		if derr != nil || len(master) == 0 {
+			return nil, false, fmt.Errorf("db: %s is unreadable: %v", unprotectedMasterFile, derr)
+		}
+		return master, true, nil
+	case !errors.Is(rerr, fs.ErrNotExist):
+		return nil, false, fmt.Errorf("db: reading %s: %w", unprotectedMasterFile, rerr)
+	}
+	return nil, false, nil
+}
+
+// readCrypto is resolveCrypto for a reader that must not write: it recovers the master already on
+// file in dir and never mints one or adds a wrapping. It returns nil when no master was ever minted
+// there, since then nothing in the store is sealed under one. It errors when a master is on file and
+// no given pool key opens it, including when none are given.
+func readCrypto(dir string, poolKeys []KEK) (*dbCrypto, error) {
+	if len(poolKeys) == 0 {
+		master, ok, err := readUnprotectedMaster(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// A master wrapped under pool keys and no key to open it with: what is sealed cannot be
+			// read, and a scan that went ahead would report every sealed value as missing.
+			if _, serr := os.Stat(filepath.Join(dir, masterKeysFile)); serr == nil {
+				return nil, fmt.Errorf("db: %s is encrypted under pool keys and none were given", dir)
+			}
+			return nil, nil
+		}
+		return newDBCrypto(master, nil, nil, false)
+	}
+	rows, err := loadMasterRows(filepath.Join(dir, masterKeysFile))
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		// Open with pool keys does not read an unprotected master: values sealed under it are not
+		// readable with these keys, and a scan that went ahead would report them as missing.
+		if _, serr := os.Stat(filepath.Join(dir, unprotectedMasterFile)); serr == nil {
+			return nil, fmt.Errorf("db: %s holds an unprotected master and pool keys were given", dir)
+		}
+		return nil, nil
+	}
+	master, err := crypt.OpenMaster(rows, poolKeys)
+	if err != nil {
+		return nil, fmt.Errorf("db: opening encrypted database: %w", err)
+	}
+	return newDBCrypto(master, rows, poolKeys, true)
 }
 
 // loadOrMintMaster recovers (or, on first use, mints and persists) the master key and

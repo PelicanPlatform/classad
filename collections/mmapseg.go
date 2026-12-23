@@ -55,8 +55,23 @@ func newMmapSegment(id uint32, size int, codec Codec, path string) (*segment, er
 // caller after scanning the durable region. The fd is released once mapped (the
 // caller reads through seg.data, not the file); see newMmapSegment.
 func openMmapSegment(id uint32, codec Codec, f *os.File, size int) (*segment, error) {
+	return openMmapSegmentProt(id, codec, f, size, true)
+}
+
+// openMmapSegmentReadOnly maps an existing segment file for reading only, for a reader of
+// a closed store (ScanSegments). f may be opened O_RDONLY. A write through the mapping
+// faults rather than reaching the file.
+func openMmapSegmentReadOnly(id uint32, codec Codec, f *os.File, size int) (*segment, error) {
+	return openMmapSegmentProt(id, codec, f, size, false)
+}
+
+func openMmapSegmentProt(id uint32, codec Codec, f *os.File, size int, writable bool) (*segment, error) {
 	path := f.Name()
-	data, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	prot := unix.PROT_READ
+	if writable {
+		prot |= unix.PROT_WRITE
+	}
+	data, err := unix.Mmap(int(f.Fd()), 0, size, prot, unix.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("mmap fd: %w", err)
 	}

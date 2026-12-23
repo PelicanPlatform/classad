@@ -837,6 +837,41 @@ type segFile struct {
 	name   string
 }
 
+// parseSegFileName parses a segment data file name, "seg-<n>.d<dict>.dat", the only form
+// recovery loads. A sidecar (".idx", ".kidx"), a staged merge output, a marker and any other
+// name is not one.
+func parseSegFileName(name string) (segFile, bool) {
+	// Sscanf ignores trailing input, so a sidecar (seg-N.dX.dat.idx) would otherwise parse.
+	if !strings.HasSuffix(name, ".dat") {
+		return segFile{}, false
+	}
+	var n uint64
+	var dictID uint32
+	if _, err := fmt.Sscanf(name, "seg-%d.d%d.dat", &n, &dictID); err != nil {
+		return segFile{}, false
+	}
+	return segFile{n, dictID, name}, true
+}
+
+// segOrderKey is where recovery puts a segment among its shard's: by the commit sequence of its
+// first record, an empty segment (no first record) last, the file number breaking ties. The last
+// segment in this order is the one recovery makes the shard's write target.
+type segOrderKey struct {
+	firstSeq uint64
+	hasSeq   bool
+	num      uint64
+}
+
+func (a segOrderKey) less(b segOrderKey) bool {
+	if a.hasSeq != b.hasSeq {
+		return a.hasSeq // an empty segment carries no position; sort it last
+	}
+	if a.hasSeq && a.firstSeq != b.firstSeq {
+		return a.firstSeq < b.firstSeq
+	}
+	return a.num < b.num // deterministic tiebreak
+}
+
 // mappedSeg is what mapping one segment file at open yields. Everything in it belongs to that
 // file alone; what it reports into the collection's shared state (a dictionary fingerprint
 // mismatch, the damage its extent recovery found) is carried here and applied by loadShard in
@@ -859,15 +894,32 @@ type mappedSeg struct {
 // segment it creates, process-wide atomic counters, and the collection's atomic record-walk
 // count.
 func (c *Collection) mapSegmentFile(shardDir string, sf segFile, id uint32) (m mappedSeg) {
+	return c.mapSegmentFileMode(shardDir, sf, id, false)
+}
+
+// mapSegmentFileMode is mapSegmentFile, with readOnly mapping the file without write access for
+// a reader of a closed store: the file is opened O_RDONLY and mapped PROT_READ, so nothing done
+// to the segment can reach the file. Everything else -- the trailer, the extent, the damage, the
+// ordering key -- is derived exactly as recovery derives it.
+func (c *Collection) mapSegmentFileMode(shardDir string, sf segFile, id uint32, readOnly bool) (m mappedSeg) {
 	openSegIO(OpenMapSegments)
 	// Decode this segment with the codec it was written under (the dictionary named
 	// in its file). Loaded before this by Open via loadDicts.
 	codec, ok := c.dicts.codecFor(sf.dictID)
-	if !ok {
+	switch {
+	case !ok && readOnly:
+		// A read-only mapping is also made by a caller that reads a segment's framing and
+		// never its records (shardWriteTarget). One that decodes checks the codec first.
+		codec = identityCodec{}
+	case !ok:
 		m.err = fmt.Errorf("segment %s references unknown dictionary %d", sf.name, sf.dictID)
 		return m
 	}
-	f, err := os.OpenFile(filepath.Join(shardDir, sf.name), os.O_RDWR, 0)
+	flag := os.O_RDWR
+	if readOnly {
+		flag = os.O_RDONLY
+	}
+	f, err := os.OpenFile(filepath.Join(shardDir, sf.name), flag, 0)
 	if err != nil {
 		m.err = err
 		return m
@@ -892,7 +944,12 @@ func (c *Collection) mapSegmentFile(shardDir string, sf segFile, id uint32) (m m
 	if hasTrailer {
 		mapSize -= int64(trailer.bytes)
 	}
-	seg, err := openMmapSegment(id, codec, f, int(mapSize))
+	var seg *segment
+	if readOnly {
+		seg, err = openMmapSegmentReadOnly(id, codec, f, int(mapSize))
+	} else {
+		seg, err = openMmapSegment(id, codec, f, int(mapSize))
+	}
 	if err != nil {
 		f.Close()
 		m.err = err
@@ -990,16 +1047,12 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 		if !strings.HasSuffix(e.Name(), ".dat") {
 			continue
 		}
-		var n uint64
-		var dictID uint32
-		if _, err := fmt.Sscanf(e.Name(), "seg-%d.d%d.dat", &n, &dictID); err == nil {
+		if sf, ok := parseSegFileName(e.Name()); ok {
 			if retiredLeft[e.Name()] {
 				continue // retired, and a note still says so: never live again
 			}
-			files = append(files, segFile{n, dictID, e.Name()})
-			if n > maxNum {
-				maxNum = n
-			}
+			files = append(files, sf)
+			maxNum = max(maxNum, sf.num)
 			continue
 		}
 		// A ".dat" that does not parse is a segment whose name was mangled. Recovery
@@ -1089,13 +1142,7 @@ func (c *Collection) loadShard(sh *shard, shardDir string) (uint64, error) {
 	// preserve and the stable sort's extra comparisons buy nothing.
 	sort.Slice(loaded, func(i, j int) bool {
 		li, lj := &loaded[i], &loaded[j]
-		if li.hasSeq != lj.hasSeq {
-			return li.hasSeq // an empty segment carries no position; sort it last
-		}
-		if li.hasSeq && li.firstSeq != lj.firstSeq {
-			return li.firstSeq < lj.firstSeq
-		}
-		return li.num < lj.num // deterministic tiebreak
+		return segOrderKey{li.firstSeq, li.hasSeq, li.num}.less(segOrderKey{lj.firstSeq, lj.hasSeq, lj.num})
 	})
 	for i := range loaded {
 		loaded[i].seg.id = uint32(i)

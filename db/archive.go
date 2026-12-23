@@ -307,46 +307,9 @@ func openArchiveTable(dir string, cfg ArchiveConfig, seal *archiveSealing) (*Arc
 			encAttrs = seal.encAttrs
 		}
 	}
-	// A sealed value is stored opaque and can never satisfy an index, so an attribute both sealed and
-	// indexed is refused (collections.Options.EncryptedAttrs). Here the sealing wins, as it does when a
-	// mutable table reloads its persisted indexes: an archive created before it had a key, or before
-	// the attribute was sealed, may have indexed it, and refusing the open over it would take the
-	// archive -- and the catalog opening it -- down with it.
-	var sealedIndexes []string
-	categorical, value := cfg.CategoricalAttrs, cfg.ValueAttrs
-	if enc != nil {
-		sealed := sealingPolicy(encAttrs)
-		categorical, sealedIndexes = splitSealed(categorical, sealed, sealedIndexes)
-		value, sealedIndexes = splitSealed(value, sealed, sealedIndexes)
-	}
-
-	codec, err := collections.NewZSTDCodec(nil)
+	opts, sealedIndexes, err := archiveStoreOptions(dir, cfg, enc, encAttrs)
 	if err != nil {
 		return nil, err
-	}
-	opts := collections.ArchiveOptions{
-		Dir:                       dir,
-		SegmentSize:               cfg.SegmentSize,
-		RowGroupBytes:             cfg.RowGroupBytes,
-		Codec:                     codec,
-		HotAttrs:                  cfg.HotAttrs,
-		Unordered:                 cfg.Unordered,
-		GroupSchemaCount:          cfg.GroupSchemaCount,
-		GroupStabilityRuns:        cfg.GroupStabilityRuns,
-		GroupMergeJaccard:         cfg.GroupMergeJaccard,
-		GroupMaxPartialFrac:       cfg.GroupMaxPartialFrac,
-		CategoricalAttrs:          categorical,
-		ValueAttrs:                value,
-		CompositeAttrs:            cfg.CompositeAttrs,
-		TextIndexes:               cfg.TextIndexes,
-		CategoricalComponentAttrs: cfg.CategoricalComponentAttrs,
-		ValueComponentAttrs:       cfg.ValueComponentAttrs,
-		ZoneAttrs:                 cfg.ZoneAttrs,
-		SchemaRequireAttrs:        cfg.SchemaRequireAttrs,
-		IndexBackfillBytes:        cfg.backfillHorizon(),
-		Retention:                 cfg.Retention,
-		DataKey:                   enc.data(),
-		EncryptedAttrs:            encAttrs,
 	}
 	// Created or reopened alike: the emptiness CreateArchive would check was checked above.
 	a, err := collections.OpenArchive(opts)
@@ -389,6 +352,55 @@ func openArchiveTable(dir string, cfg ArchiveConfig, seal *archiveSealing) (*Arc
 		}
 	}
 	return t, nil
+}
+
+// archiveStoreOptions is what an archive table at dir is stored with: the collections options built
+// from its config, its resolved encryption state (nil for none) and its sealed attributes, and the
+// configured indexes left out because the attribute is sealed. openArchiveTable opens the archive with
+// these, and ScanArchiveSegments reads its segments with them.
+func archiveStoreOptions(dir string, cfg ArchiveConfig, enc *dbCrypto, encAttrs []string) (collections.ArchiveOptions, []string, error) {
+	// A sealed value is stored opaque and can never satisfy an index, so an attribute both sealed and
+	// indexed is refused (collections.Options.EncryptedAttrs). Here the sealing wins, as it does when a
+	// mutable table reloads its persisted indexes: an archive created before it had a key, or before
+	// the attribute was sealed, may have indexed it, and refusing the open over it would take the
+	// archive -- and the catalog opening it -- down with it.
+	var sealedIndexes []string
+	categorical, value := cfg.CategoricalAttrs, cfg.ValueAttrs
+	if enc != nil {
+		sealed := sealingPolicy(encAttrs)
+		categorical, sealedIndexes = splitSealed(categorical, sealed, sealedIndexes)
+		value, sealedIndexes = splitSealed(value, sealed, sealedIndexes)
+	}
+
+	codec, err := collections.NewZSTDCodec(nil)
+	if err != nil {
+		return collections.ArchiveOptions{}, nil, err
+	}
+	opts := collections.ArchiveOptions{
+		Dir:                       dir,
+		SegmentSize:               cfg.SegmentSize,
+		RowGroupBytes:             cfg.RowGroupBytes,
+		Codec:                     codec,
+		HotAttrs:                  cfg.HotAttrs,
+		Unordered:                 cfg.Unordered,
+		GroupSchemaCount:          cfg.GroupSchemaCount,
+		GroupStabilityRuns:        cfg.GroupStabilityRuns,
+		GroupMergeJaccard:         cfg.GroupMergeJaccard,
+		GroupMaxPartialFrac:       cfg.GroupMaxPartialFrac,
+		CategoricalAttrs:          categorical,
+		ValueAttrs:                value,
+		CompositeAttrs:            cfg.CompositeAttrs,
+		TextIndexes:               cfg.TextIndexes,
+		CategoricalComponentAttrs: cfg.CategoricalComponentAttrs,
+		ValueComponentAttrs:       cfg.ValueComponentAttrs,
+		ZoneAttrs:                 cfg.ZoneAttrs,
+		SchemaRequireAttrs:        cfg.SchemaRequireAttrs,
+		IndexBackfillBytes:        cfg.backfillHorizon(),
+		Retention:                 cfg.Retention,
+		DataKey:                   enc.data(),
+		EncryptedAttrs:            encAttrs,
+	}
+	return opts, sealedIndexes, nil
 }
 
 // Append adds one ad to the archive (append-only; there is no update or per-key delete).

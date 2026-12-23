@@ -124,6 +124,10 @@ func plural2(n int, one, many string) string {
 //
 // It refuses while any missing dictionary is sitting in dicts/attic/, since restoring that
 // file keeps records this pass would otherwise set aside. Force overrides.
+//
+// It also refuses, before moving anything and in a dry run as well, when the destination of
+// any segment file or sidecar under quarantine/ exists. An error after the first move (a
+// rename that fails, a segment's sidecar included) returns the report of what moved with it.
 func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, error) {
 	r := &DictlessReport{Dir: dir, DryRun: opts.DryRun}
 
@@ -188,51 +192,30 @@ func QuarantineDictless(dir string, opts DictlessOptions) (*DictlessReport, erro
 		return r, nil
 	}
 
-	touchedShards := map[string]bool{}
-	for _, c := range cands {
-		seg := DictlessSegment{Path: filepath.Join(c.shardDir, c.name), DictID: c.dictID}
-		if opts.DryRun {
-			r.Moved = append(r.Moved, seg)
-			touchedShards[c.shardDir] = true
-			continue
-		}
-		qdir := filepath.Join(dir, quarantineDir, filepath.Base(c.shardDir))
-		if mkErr := os.MkdirAll(qdir, 0o755); mkErr != nil {
-			return nil, mkErr
-		}
-		dst := filepath.Join(qdir, c.name)
-		if mvErr := os.Rename(seg.Path, dst); mvErr != nil {
-			return nil, fmt.Errorf("quarantine: moving %s: %w", seg.Path, mvErr)
-		}
-		seg.Quarantined = dst
-		// The sidecars describe this segment's records and are worthless without it,
-		// but they move rather than being removed: they are part of the evidence an
-		// operator may want if the dictionary is recovered.
-		for _, suffix := range []string{".idx", ".kidx"} {
-			if mvErr := os.Rename(seg.Path+suffix, dst+suffix); mvErr == nil {
-				seg.Sidecars = append(seg.Sidecars, c.name+suffix)
+	qc := make([]quarantineCand, len(cands))
+	for i, c := range cands {
+		qc[i] = quarantineCand{shardDir: c.shardDir, name: c.name}
+	}
+	if cerr := checkQuarantineTargets(dir, qc); cerr != nil {
+		return nil, fmt.Errorf("quarantine: %w", cerr)
+	}
+	moved, dropped, err := quarantineFiles(dir, qc, opts.DryRun)
+	// moved is a prefix of cands: on an error the report still names every file that moved.
+	for i, m := range moved {
+		seg := DictlessSegment{Path: m.From, DictID: cands[i].dictID}
+		if !opts.DryRun {
+			seg.Quarantined = m.To
+			// The sidecars describe this segment's records and are worthless without it,
+			// but they move rather than being removed: they are part of the evidence an
+			// operator may want if the dictionary is recovered.
+			for _, mv := range m.Moves[1:] {
+				seg.Sidecars = append(seg.Sidecars, filepath.Base(mv.From))
 			}
 		}
 		r.Moved = append(r.Moved, seg)
-		touchedShards[c.shardDir] = true
 	}
-
-	// A directory snapshot names record offsets inside segments that are no longer in the
-	// shard. It is a cache that rebuilds on the next open, and a stale one turns a
-	// readable store into a wrong one -- the same rule Repair follows.
-	for _, shardDir := range sortedShardDirs(touchedShards) {
-		snap := filepath.Join(shardDir, dirSnapName)
-		if opts.DryRun {
-			if _, statErr := os.Stat(snap); statErr == nil {
-				r.DroppedSnapshots = append(r.DroppedSnapshots, snap)
-			}
-			continue
-		}
-		if rmErr := os.Remove(snap); rmErr == nil {
-			r.DroppedSnapshots = append(r.DroppedSnapshots, snap)
-		}
-	}
-	return r, nil
+	r.DroppedSnapshots = dropped
+	return r, err
 }
 
 // dictFilesIn lists the dictionary ids with a file in dictsDir. A missing directory is
