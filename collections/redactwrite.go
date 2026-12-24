@@ -158,7 +158,9 @@ func keylessPartAt(c *Collection, seg *segment, off uint32, reassemble, decompre
 //
 // An interned part is rewritten to inline names first. Each of its sealed values the result keeps --
 // not set or removed by the write, not set by a later part -- is re-sealed in the inline form (see
-// above); every other one is dropped unopened. Inline parts are copied, sealed values unopened.
+// above); every other one is dropped unopened. Inline parts are copied, sealed values unopened. While
+// the store is not certified clean, an unsealed value the policy seals is sealed in whichever part
+// holds it (see sealCopyPending).
 func (c *Collection) composeKeyless(dst []byte, parts []keylessPart, patch *classad.ClassAd, removed []string) (out []byte, resealed int, why readFail) {
 	if len(parts) == 0 {
 		return dst, 0, failDeltaNoVersions
@@ -226,6 +228,22 @@ func (c *Collection) composeKeyless(dst []byte, parts []keylessPart, patch *clas
 				// Malformed, or a carried sealed value that would not open or parse. Either way the
 				// record cannot be composed; the reason is the one a keyed read of it would give.
 				return dst, resealed, failDecode
+			}
+			inl[i] = rec
+		}
+		// The composed record is stored whole, so while the store is not certified clean a value the
+		// policy seals that a part holds unsealed is sealed here rather than copied forward (see
+		// sealCopyPending). Sealing needs only the sealer, not a read of anything sealed.
+		if c.sealCopyPending() && c.recordHasUnsealedValue(nil, inl[i]) {
+			rec, n, err := wire.AppendAdInlineSealedErr(nil, inl[i], c.shouldEncrypt, c.sealer)
+			if errors.Is(err, wire.ErrSealFailed) {
+				return dst, resealed, failSeal
+			}
+			if err != nil {
+				return dst, resealed, failDecode
+			}
+			if n > 0 {
+				sealedOnCopy.Add(1)
 			}
 			inl[i] = rec
 		}

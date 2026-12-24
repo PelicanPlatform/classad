@@ -1182,8 +1182,9 @@ func (db *DB) RefreshHotSet(sampleMax, topN int) int {
 // is disabled or a named attribute is indexed. The policy is persisted so it survives a
 // restart and, in HA, lets a follower converge on reload. New writes seal the new set;
 // existing records are sealed by the migration the next maintenance pass or open runs (see
-// collections.MigrateSealedAttrs) -- compaction copies stored values as they are. Until then
-// unprivileged reads withhold every attribute the set names, whatever form it is stored in.
+// collections.MigrateSealedAttrs), and meanwhile by compaction and the delta collapse in each
+// record they copy. Until then unprivileged reads withhold every attribute the set names,
+// whatever form it is stored in.
 // The named attributes' values must not refer to other attributes (see Config.EncryptedAttrs).
 func (db *DB) SetEncryptedAttrs(attrs []string) error {
 	if err := db.c.SetEncryptedAttrs(attrs); err != nil {

@@ -563,7 +563,7 @@ func (sh *shard) materializeAtWhy(c *Collection, key []byte, h, s0 uint64, want 
 	// participant and the splice falls back to the decode below (that refusal is what
 	// spliceFallbacks counts). Which is precisely why the decode has to be right -- it is where
 	// every chain spanning both encodings ends up for a reader that may open what it reads.
-	if want == mWire {
+	if want&^mStore == mWire && (want&mStore == 0 || !c.chainHoldsUnsealed(dicts[base:], raws[base:])) {
 		if spliced, ok := c.spliceMerge(dst, raws[base:]); ok {
 			return spliced, nil, true, failNone
 		}
@@ -767,6 +767,10 @@ const (
 	// must not use the key either. Meaningful with mWire alone: an object is built by the keyed
 	// decode, so mObj ignores it.
 	mOpaque
+	// mStore: the caller stores the merged bytes (the seal-time collapse, a columnar rebuild).
+	// While the store is not certified clean such a caller is not handed a splice of a chain that
+	// holds a value the policy seals stored unsealed (see chainHoldsUnsealed). Meaningful with mWire.
+	mStore
 )
 
 // decompressState holds one reusable decompression buffer per chain position, for materializeAt.
@@ -856,6 +860,24 @@ func (c *Collection) spliceMerge(dst []byte, raws [][]byte) ([]byte, bool) {
 	}
 	spliceMerges.Add(1)
 	return out, true
+}
+
+// chainHoldsUnsealed reports whether a chain about to be stored holds, in any participant, a value the
+// policy seals stored unsealed, while the store is not yet certified clean (see sealCopyPending). The
+// splice copies entries byte for byte, so it would write such a value into the active segment -- one a
+// seal migration that has already retired its predecessor does not examine. The decode path instead
+// re-encodes the merged ad, which seals it.
+func (c *Collection) chainHoldsUnsealed(dicts []*segDictHandle, raws [][]byte) bool {
+	if !c.sealCopyPending() {
+		return false
+	}
+	for i, r := range raws {
+		if c.recordHasUnsealedValue(dicts[i], r) {
+			sealedOnCopy.Add(1)
+			return true
+		}
+	}
+	return false
 }
 
 // spliceMergeUnopened is spliceMerge for a reader that never opens a sealed value (mOpaque). The
@@ -1443,7 +1465,7 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 		// Commit for one -- ordered-index maintenance and watch publication -- so asking for it
 		// unconditionally would force the decode-and-encode route on every collapse in a collection
 		// that has neither.
-		want := mWire
+		want := mWire | mStore
 		if c.hasOrdered() || sh.hub.watching() {
 			want |= mObj
 		}

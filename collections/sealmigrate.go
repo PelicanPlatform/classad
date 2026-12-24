@@ -278,7 +278,9 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 	//
 	// What this finds is left for the next pass -- the maintenance pass, after the one at open --
 	// rather than rewritten here: chasing the write path under maintMu could go on as long as writes
-	// do, holding off compaction and every other maintenance step meanwhile.
+	// do, holding off compaction and every other maintenance step meanwhile. The next pass converges
+	// because, until the marker is written, the copy paths seal what they carry (see
+	// sealCopyPending), so writes during it add nothing unsealed for it to find.
 	if complete && c.unsealedOutsidePass(covered) {
 		migrateUnsealedAfterPass.Add(1)
 		complete = false

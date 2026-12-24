@@ -1042,8 +1042,15 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 	//
 	// It reports false for a record the transcode will not take (already interned, standalone,
 	// carrying a sealed value, or malformed), and the caller falls back to the ast path, which opens
-	// sealed values with the key and re-seals them in the interned form.
-	appendInternedWire := func(streamSegs *[]*segment, curp **segment, st *internStream, seq uint64, key, w []byte) (*segment, uint32, bool) {
+	// sealed values with the key and re-seals them in the interned form. While the store is not
+	// certified clean it also refuses a record holding a value the policy seals stored unsealed (see
+	// sealCopyPending): the transcode would copy it as it is, and the ast path's encode seals it.
+	appendInternedWire := func(streamSegs *[]*segment, curp **segment, st *internStream, seq uint64, key, w []byte, dict *segDictHandle) (*segment, uint32, bool) {
+		if c.sealCopyPending() && c.recordHasUnsealedValue(dict, w) {
+			sealedOnCopy.Add(1)
+			internViaAST.Add(1)
+			return nil, 0, false
+		}
 		if *curp == nil {
 			*curp = newDst(streamSegs, 0, target)
 			*st = newStream()
@@ -1205,7 +1212,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 				if intern {
 					placed := false
 					if w, ok := srcWire(seg, o); ok {
-						if ds, doff, ok2 := appendInternedWire(&dstSegs, &cur, &curStream, seq, key, w); ok2 {
+						if ds, doff, ok2 := appendInternedWire(&dstSegs, &cur, &curStream, seq, key, w, seg.dict.Load()); ok2 {
 							dstSeg, dstOff, placed = ds, doff, true
 						}
 					}
@@ -1249,7 +1256,7 @@ func (c *Collection) compactShard(sh *shard, target Codec) {
 				key := recKey(seg.data, o)
 				if intern {
 					if w, ok := srcWire(seg, o); ok {
-						if hs, hoff, ok2 := appendInternedWire(&histSegs, &hcur, &hcurStream, seq, key, w); ok2 {
+						if hs, hoff, ok2 := appendInternedWire(&histSegs, &hcur, &hcurStream, seq, key, w, seg.dict.Load()); ok2 {
 							hs.supersedeRec(hoff, sup)
 							off += int(total)
 							continue
