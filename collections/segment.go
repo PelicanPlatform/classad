@@ -153,6 +153,10 @@ type segment struct {
 	minSeq uint64
 	maxSeq uint64
 	maxSup uint64
+	// droppedSup is, for a segment a reseal built, the largest supersededBySeq among the source
+	// records it left out. Publishing the segment reclaims those versions, so the swap raises the
+	// shard's gcFloor to it (see commitSegmentRewrite). Zero for every other segment.
+	droppedSup uint64
 
 	// zones is this sealed segment's per-attribute numeric [min,max] zone map (see
 	// zonemap.go / Options.ZoneAttrs), keyed by interned attr id. Nil for the active

@@ -208,6 +208,12 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	if reconcile != nil {
 		reconcile()
 	}
+	// A reseal that left superseded versions out reclaims them here, as compaction does, so the
+	// floor moves with them: a transaction or paged read whose snapshot could see one must not
+	// trust a walk that no longer finds it (see shard.gcFloor).
+	if out.droppedSup > sh.gcFloor {
+		sh.gcFloor = out.droppedSup
+	}
 	out.id = srcs[0].id
 	sh.segs[srcs[0].id] = out
 	sh.segsChanged()
