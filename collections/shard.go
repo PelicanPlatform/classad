@@ -116,8 +116,10 @@ type shard struct {
 	collapsed collapseMemo
 	// retiredInChain is set once a read merged a delta chain through a version crash recovery
 	// retired at its own sequence (see chainHasRetired). Such a read can succeed stale, so from
-	// then on conflictSince stops mapping collapses in this shard.
-	retiredInChain atomic.Bool
+	// then on conflictSince stops mapping collapses. It is shared by every shard of a
+	// collection: a transaction's stale read of one key can decide its write to a key in
+	// another shard. Read through retiredSeen and set through markRetiredSeen.
+	retiredInChain *atomic.Bool
 
 	// leases protects paged reads' snapshots from reclamation for leaseFor after they are
 	// taken, read through leaseNow (seqlease.go). leaseFor <= 0 disables leasing. Set at
@@ -322,9 +324,25 @@ func newShard(segSize int, onSync func()) *shard {
 		onSync:   onSync,
 		leaseFor: defaultSeqCursorLease,
 		leaseNow: time.Now,
+
+		retiredInChain: new(atomic.Bool),
 	}
 	sh.scond = sync.NewCond(&sh.smu)
 	return sh
+}
+
+// retiredSeen reports whether any read in the collection merged a delta chain through a retired
+// version (see shard.retiredInChain). A shard built without the flag answers true, which only
+// stops collapse mapping.
+func (sh *shard) retiredSeen() bool {
+	return sh.retiredInChain == nil || sh.retiredInChain.Load()
+}
+
+// markRetiredSeen records that a read merged a delta chain through a retired version.
+func (sh *shard) markRetiredSeen() {
+	if sh.retiredInChain != nil {
+		sh.retiredInChain.Store(true)
+	}
 }
 
 // allocSeg creates a new segment via the persistent factory if configured, else a

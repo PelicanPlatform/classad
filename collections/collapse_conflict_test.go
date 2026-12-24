@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -721,53 +722,119 @@ func TestCollapseParentMissMakesChildWriteStrict(t *testing.T) {
 // Crash recovery retires a stale-current version at its own sequence, and the chain-gap check
 // skips such a version because its stamp no longer names its successor -- so a merge through one
 // would not notice a later version going missing, and a read could succeed stale. Once a read has
-// merged through one, the shard stops treating collapses as anything but writes.
+// merged through one, no shard treats collapses as anything but writes: the stale read may decide
+// a write to a key in another shard as well as its own.
 func TestCollapseNotMappedAfterAMergeThroughARetiredVersion(t *testing.T) {
-	c, _ := openDelta(t, 16)
+	for _, tc := range []struct {
+		name      string
+		sameShard bool
+	}{{"same shard", true}, {"other shard", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := openDelta(t, 16)
+			defer c.Close()
+			key := []byte("k.0")
+			seedPatched(t, c, "k.0")
+			patchInt(t, c, "k.0", "Other", 7)
+			sh := c.shards[c.shardOf(key, c.h.Hash(key))]
+			// The key the transaction writes: k.0 itself, or one in another shard.
+			target := key
+			if !tc.sameShard {
+				for i := 0; ; i++ {
+					k := []byte(fmt.Sprintf("b.%d", i))
+					if c.shards[c.shardOf(k, c.h.Hash(k))] != sh {
+						target = k
+						break
+					}
+				}
+				seedPatched(t, c, string(target))
+			}
+
+			// Retire the chain's whole record at its own sequence, as recovery does.
+			retired := false
+			sh.mu.Lock()
+			for _, seg := range sh.segs {
+				if seg == nil {
+					continue
+				}
+				for off := 0; off < seg.used; {
+					o := uint32(off)
+					total := recTotalLen(seg.data, o)
+					if total == 0 {
+						break
+					}
+					if !recIsMarker(seg.data, o) && !recIsDelta(seg.data, o) && bytes.Equal(recKey(seg.data, o), key) {
+						setRecSuperseded(seg.data, o, recSeq(seg.data, o))
+						retired = true
+					}
+					off += int(total)
+				}
+			}
+			sh.mu.Unlock()
+			if !retired {
+				t.Fatal("found no whole record of k.0 to retire")
+			}
+
+			tx := c.Begin()
+			if _, ok := tx.Get(key); !ok {
+				t.Fatal("k.0 does not read through the retired version")
+			}
+			for _, other := range c.shards {
+				if !other.retiredSeen() {
+					t.Fatal("a merge through a retired version was not noticed by every shard")
+				}
+			}
+			bufferWrite(tx, "patch", target)
+			c.collapseLiveChains(false)
+			if c.endsInDelta(target) {
+				t.Fatal("the collapse did not run")
+			}
+			if r := tx.Commit(); !r.Conflicted() {
+				t.Fatalf("a collapse was mapped after a read that may be stale: %+v", r)
+			}
+		})
+	}
+}
+
+// A redacted transaction composes a patch that removes an attribute whole at commit, without the
+// data key, by reading at its snapshot. When that read misses, the transaction's other writes must
+// be strict, as for a keyed composition's miss.
+func TestCollapseKeylessCompositionMissIsSuspect(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	_, dk := deriveDataKey(t)
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 16, DeltaMax: 16, DataKey: dk})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer c.Close()
-	key := []byte("k.0")
-	seedPatched(t, c, "k.0")
-	patchInt(t, c, "k.0", "Other", 7)
-	sh := c.shards[c.shardOf(key, c.h.Hash(key))]
+	if !c.SealsValues() {
+		t.Skip("store does not seal values")
+	}
+	sh := c.shards[0]
+	a, b := []byte("a.0"), []byte("b.0")
+	seedPatched(t, c, "a.0")
+	seedPatched(t, c, "b.0")
 
-	// Retire the chain's whole record at its own sequence, as recovery does.
-	retired := false
-	sh.mu.Lock()
-	for _, seg := range sh.segs {
-		if seg == nil {
-			continue
-		}
-		for off := 0; off < seg.used; {
-			o := uint32(off)
-			total := recTotalLen(seg.data, o)
-			if total == 0 {
-				break
-			}
-			if !recIsMarker(seg.data, o) && !recIsDelta(seg.data, o) && bytes.Equal(recKey(seg.data, o), key) {
-				setRecSuperseded(seg.data, o, recSeq(seg.data, o))
-				retired = true
-			}
-			off += int(total)
-		}
-	}
-	sh.mu.Unlock()
-	if !retired {
-		t.Fatal("found no whole record of k.0 to retire")
-	}
+	tx := c.BeginRedacted()
+	tx.Has([]byte("other"))
 
-	tx := c.Begin()
-	if _, ok := tx.Get(key); !ok {
-		t.Fatal("k.0 does not read through the retired version")
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	if c.endsInDelta(a) || c.endsInDelta(b) {
+		t.Fatal("the seal did not collapse both keys")
 	}
-	if !sh.retiredInChain.Load() {
-		t.Fatal("a merge through a retired version was not noticed")
+	if c.Compact() == 0 {
+		t.Fatal("compaction reclaimed nothing")
 	}
-	bufferWrite(tx, "patch", key)
-	c.collapseLiveChains(false)
-	if c.endsInDelta(key) {
-		t.Fatal("the collapse did not run")
+	p := classad.New()
+	p.InsertAttr("Mark", int64(1))
+	tx.PatchAttrs(a, p, []string{"Pad00"}) // a removal: composed whole at commit, keyless
+	tx.Put(b, jobAd(9, nil))
+	r := tx.Commit()
+	if len(r.Unapplied) != 1 || string(r.Unapplied[0]) != "a.0" {
+		t.Fatalf("a.0's keyless composition did not miss: %+v", r)
 	}
-	if r := tx.Commit(); !r.Conflicted() {
-		t.Fatalf("a collapse was mapped in a shard whose reads may be stale: %+v", r)
+	if len(r.Conflicts) != 1 || string(r.Conflicts[0]) != "b.0" {
+		t.Fatalf("b.0 committed beside a keyless composition that missed a.0: %+v", r)
 	}
 }

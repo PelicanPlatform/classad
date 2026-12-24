@@ -177,7 +177,7 @@ func (sh *shard) hasAt(h uint64, key []byte, s0 uint64) bool {
 // compaction, a reseal or a reclaim may then drop them, after which a read at s0 finds
 // the key absent or unreadable. A read that SUCCEEDS is sound whatever was dropped: a
 // chain that lost a version fails to merge rather than merging stale (see
-// deltaChainGap; a shard where that check could not be trusted stops mapping, see
+// deltaChainGap; once that check could not be trusted, no shard maps, see
 // shard.retiredInChain). So only a transaction with a suspect miss (Txn.suspectMiss), or
 // that scanned and could not tell, must still count collapses as writes. See
 // txnWrite.strict.
@@ -199,7 +199,7 @@ func (sh *shard) changedSince(h uint64, key []byte, s0 uint64, mapCollapses bool
 	conflict := false
 	var memo collapseVer
 	collapsed := false
-	if mapCollapses && !sh.retiredInChain.Load() {
+	if mapCollapses && !sh.retiredSeen() {
 		memo, collapsed = sh.collapsed.lookup(key)
 	}
 	logical := func(seq uint64) uint64 {

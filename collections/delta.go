@@ -714,8 +714,8 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 		deltaChainGapsUnclosed.Add(1)
 		return nil, -1, failDeltaChainGap
 	}
-	if !sh.retiredInChain.Load() && chainHasRetired(vers[base:]) {
-		sh.retiredInChain.Store(true)
+	if !sh.retiredSeen() && chainHasRetired(vers[base:]) {
+		sh.markRetiredSeen()
 	}
 	return vers, base, failNone
 }
