@@ -166,22 +166,24 @@ func (sh *shard) hasAt(h uint64, key []byte, s0 uint64) bool {
 // supersede clause is what catches it). Caller holds at least the read lock.
 //
 // A delta-chain collapse is not a modification: its record holds the value the key
-// already had. Both tests therefore ask about the write a sequence carries, which for a
-// collapse is the write it rewrote (see collapseseq.go). That write's sequence is
-// remembered with the collapse rather than read off the record it replaced, so a record
-// gone since cannot hide a write.
+// already had. With mapCollapses, both tests therefore ask about the write a sequence
+// carries, which for a collapse is the write it rewrote (see collapseseq.go). That
+// write's sequence is remembered with the collapse rather than read off the record it
+// replaced, so a record gone since cannot hide a write.
 //
-// Only while nothing has been reclaimed since s0, though. A collapse makes the versions a
-// reader at s0 resolves the key through superseded -- the record it replaced, and the whole
-// record that record's delta chain merges onto -- and a reclaim may then drop them. A read
-// of the key through this transaction after that finds it absent or unreadable, and a write
-// built on that read must not commit as though the read had been sound. Reclaiming raises
-// gcFloor, so a snapshot below it treats a collapse as the write it was counted as before.
-func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
+// The caller passes mapCollapses false for a write whose transaction may have read the
+// key wrongly. A collapse supersedes the versions a reader at s0 resolves the key
+// through -- the record it replaced, and the whole record that record's chain merges
+// onto -- and compaction, a reseal or a reclaim may then drop them, after which a read at
+// s0 finds the key absent or unreadable. A read that SUCCEEDS is sound whatever was
+// dropped: a chain that lost a version fails to merge rather than merging stale (see
+// deltaChainGap). So only a transaction that missed the key, or that scanned and could
+// not tell, must still count the collapse as a write. See txnWrite.strict.
+func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64, mapCollapses bool) bool {
 	hasLive, conflict := false, false
 	var memo collapseVer
 	collapsed := false
-	if s0 >= sh.gcFloor {
+	if mapCollapses {
 		memo, collapsed = sh.collapsed.lookup(key)
 	}
 	logical := func(seq uint64) uint64 {
@@ -250,8 +252,12 @@ type txnWrite struct {
 	// collapse marks a delta-chain collapse: a whole record of the key's current value, which
 	// later commits' conflict checks do not count as a write (see putCollapseLocked).
 	collapse bool
-	base     uint64 // snapshot S0: conflict if the key changed after this
-	adObj    *classad.ClassAd
+	// strict makes the conflict check count a collapse as a write: the transaction read the
+	// key at its snapshot and missed, or scanned, so it may have acted on versions a reclaim
+	// took after the collapse. See conflictSince.
+	strict bool
+	base   uint64 // snapshot S0: conflict if the key changed after this
+	adObj  *classad.ClassAd
 	// buf is the originating buffered write, so ordered-index maintenance can materialize
 	// a wire-ingested ad on demand -- a collection with no ordered index never does.
 	buf *txnBuf
@@ -318,7 +324,7 @@ func (sh *shard) applyTxnLocked(ws []*txnWrite) (changed bool, seq uint64) {
 	for _, w := range ws {
 		if !fast {
 			conflictCheckCount.Add(1)
-			if sh.conflictSince(w.hash, w.key, w.base) {
+			if sh.conflictSince(w.hash, w.key, w.base, !w.strict) {
 				w.ok = false
 				continue
 			}
@@ -350,7 +356,7 @@ func (sh *shard) conflictPassLocked(ws []*txnWrite) []*txnWrite {
 	var bad []*txnWrite
 	for _, w := range ws {
 		conflictCheckCount.Add(1)
-		if sh.conflictSince(w.hash, w.key, w.base) {
+		if sh.conflictSince(w.hash, w.key, w.base, !w.strict) {
 			bad = append(bad, w)
 		}
 	}
@@ -456,6 +462,11 @@ type Txn struct {
 	// allOrNothing makes Commit atomic across every key it touches (Txn.SetAtomic).
 	// Off by default: the default commit applies each key independently.
 	allOrNothing bool
+	// missed names the keys a read at the snapshot did not find, or could not read; scanned
+	// records that the transaction scanned at its snapshot. Either makes the key's write
+	// strict (see txnWrite.strict). Writes alone never set them.
+	missed  map[string]struct{}
+	scanned bool
 	// redact is this transaction's entitlement to sealed values: a redacted transaction reads with no
 	// key, so a sealed attribute comes back undefined (see Collection.QueryRedacted). Set once at Begin
 	// and never changed, so every read through the transaction inherits it -- a per-read flag would let
@@ -734,6 +745,7 @@ func (tx *Txn) readStored(key []byte) (*classad.ClassAd, bool) {
 // readStoredWhy is readStored carrying the reason for a miss. See readFail.
 func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	if readStoredMissHook != nil && readStoredMissHook(key) {
+		tx.noteMiss(key)
 		return nil, false, failNotVisible // test-only: see readStoredMissHook
 	}
 	h := tx.c.h.Hash(key)
@@ -741,6 +753,7 @@ func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	s0 := tx.snapOf(idx)
 	stored, codec, dict, obj, ok, why := tx.c.shards[idx].getAtWhy(tx.c, h, key, s0, readWant(tx.redact))
 	if !ok {
+		tx.noteMiss(key)
 		return nil, false, why
 	}
 	// A merged delta chain arrives as the object it was encoded from; decoding the bytes back
@@ -751,6 +764,7 @@ func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	}
 	ad, err := tx.c.decodeAdDictAs(dict, stored, codec, tx.redact)
 	if err != nil {
+		tx.noteMiss(key)
 		return nil, false, failDecode
 	}
 	return ad, true, failNone
@@ -768,7 +782,19 @@ func (tx *Txn) Has(key []byte) bool {
 	}
 	h := tx.c.h.Hash(key)
 	idx := tx.c.shardOf(key, h)
-	return tx.c.shards[idx].hasAt(h, key, tx.snapOf(idx))
+	if !tx.c.shards[idx].hasAt(h, key, tx.snapOf(idx)) {
+		tx.noteMiss(key)
+		return false
+	}
+	return true
+}
+
+// noteMiss records that a read of key at the snapshot came back empty. See Txn.missed.
+func (tx *Txn) noteMiss(key []byte) {
+	if tx.missed == nil {
+		tx.missed = make(map[string]struct{})
+	}
+	tx.missed[string(key)] = struct{}{}
 }
 
 // putWireAd buffers a whole record the caller already holds in encoded form, skipping the
@@ -1016,6 +1042,8 @@ func (tx *Txn) Commit() CommitResult {
 		h := tx.c.h.Hash(b.key)
 		idx := tx.c.shardOf(b.key, h)
 		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b, collapse: b.collapse}
+		_, w.strict = tx.missed[string(b.key)]
+		w.strict = w.strict || tx.scanned
 		w.codec = tx.c.currentCodec() // a delete's marker allocates a segment with it if it must
 		if !b.del {
 			// Refused before anything below runs: encoding a delta advances the key's chain in the

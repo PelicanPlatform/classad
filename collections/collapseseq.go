@@ -10,8 +10,8 @@ import "time"
 // collapse rewrites are by construction the ones being written.
 //
 // A shard therefore remembers, per key, which of its sequences are collapses and which write they
-// carry, and conflictSince asks about that write instead, for a snapshot nothing has been
-// reclaimed since (see conflictSince for why). The memory is in RAM only, which is
+// carry, and conflictSince asks about that write instead -- unless the transaction missed the key
+// in a read, or scanned (see conflictSince for why). The memory is in RAM only, which is
 // enough: a transaction never spans an open. It is also only ever a way to REMOVE a conflict:
 // when an entry is missing (forgotten, aged out, or never made), a collapse's record counts as a
 // write, which is what it did before.

@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
 )
@@ -146,42 +147,51 @@ func TestCollapseIsNotAConflictingWrite(t *testing.T) {
 
 // A reclaim after the collapse can take every version a reader at the transaction's snapshot
 // resolves the key through, so a read of it through the transaction comes back empty. A write
-// built on that read must not commit: once anything has been reclaimed since the snapshot, a
-// collapse counts as the write it always did.
+// built on that read must not commit: for a transaction that missed the key, a collapse counts as
+// the write it always did.
 func TestCollapseThenReclaimStillConflicts(t *testing.T) {
-	c, sh := openReclaimDelta(t)
-	defer c.Close()
-	key := []byte("k.0")
-	seedPatched(t, c, "k.0")
+	for _, read := range []string{"get", "has"} {
+		t.Run(read, func(t *testing.T) {
+			c, sh := openReclaimDelta(t)
+			defer c.Close()
+			key := []byte("k.0")
+			seedPatched(t, c, "k.0")
 
-	tx := c.Begin()
-	tx.Has([]byte("other")) // takes the snapshot of the (only) shard
+			tx := c.Begin()
+			tx.Has([]byte("other")) // takes the snapshot of the (only) shard
 
-	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
-	if c.endsInDelta(key) {
-		t.Fatal("the seal did not collapse k.0")
-	}
-	if c.Compact() == 0 {
-		t.Fatal("compaction reclaimed nothing")
-	}
-	if n := keyRecords(sh, key); n != 1 {
-		t.Fatalf("k.0 has %d records after compaction, want only the collapse's", n)
-	}
+			deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+			if c.endsInDelta(key) {
+				t.Fatal("the seal did not collapse k.0")
+			}
+			if c.Compact() == 0 {
+				t.Fatal("compaction reclaimed nothing")
+			}
+			if n := keyRecords(sh, key); n != 1 {
+				t.Fatalf("k.0 has %d records after compaction, want only the collapse's", n)
+			}
 
-	// What the transaction sees of k.0 now is not what it held at the snapshot.
-	if _, ok := tx.Get(key); !ok {
-		tx.Put(key, jobAd(9, nil)) // "absent, so create it"
-	} else {
-		bufferWrite(tx, "patch", key)
-	}
-	if r := tx.Commit(); len(r.Conflicts) != 1 || string(r.Conflicts[0]) != "k.0" {
-		t.Fatalf("a transaction spanning a collapse and a reclaim did not conflict on k.0: %+v", r)
-	}
-	if got := getInt(t, c, "k.0", "ClusterId"); got != 1 {
-		t.Errorf("ClusterId = %d, want 1: the conflicted write was applied", got)
-	}
-	if got := getInt(t, c, "k.0", "JobStatus"); got != 4 {
-		t.Errorf("JobStatus = %d, want 4", got)
+			// What the transaction sees of k.0 now is not what it held at the snapshot.
+			var found bool
+			if read == "get" {
+				_, found = tx.Get(key)
+			} else {
+				found = tx.Has(key)
+			}
+			if found {
+				t.Fatal("k.0 still found at the snapshot: the reclaim did not drop what the test needs")
+			}
+			tx.Put(key, jobAd(9, nil)) // "absent, so create it"
+			if r := tx.Commit(); len(r.Conflicts) != 1 || string(r.Conflicts[0]) != "k.0" {
+				t.Fatalf("a transaction spanning a collapse and a reclaim did not conflict on k.0: %+v", r)
+			}
+			if got := getInt(t, c, "k.0", "ClusterId"); got != 1 {
+				t.Errorf("ClusterId = %d, want 1: the conflicted write was applied", got)
+			}
+			if got := getInt(t, c, "k.0", "JobStatus"); got != 4 {
+				t.Errorf("JobStatus = %d, want 4", got)
+			}
+		})
 	}
 }
 
@@ -380,5 +390,225 @@ func TestCollapseRaceKeepsTheNewerValue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A transaction that only writes the key needs no sound read of it, so a collapse followed by a
+// reclaim that drops everything the snapshot resolved the key through is still not a conflict.
+// So does one whose read succeeded before the drop: a successful read is the snapshot's value.
+// This is the compaction pass's shape -- collapse, then reclaim -- and the common case for a
+// mirror's writer.
+func TestCollapseAndReclaimDoNotConflictASoundWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		buf  func(t *testing.T, tx *Txn, key []byte)
+		kind string
+	}{
+		{"patch", func(t *testing.T, tx *Txn, key []byte) { bufferWrite(tx, "patch", key) }, "patch"},
+		{"delete", func(t *testing.T, tx *Txn, key []byte) { bufferWrite(tx, "delete", key) }, "delete"},
+		{"present", func(t *testing.T, tx *Txn, key []byte) {
+			if !tx.Has(key) {
+				t.Fatal("k.0 absent at the snapshot")
+			}
+			bufferWrite(tx, "patch", key)
+		}, "patch"},
+		{"read-then-put", func(t *testing.T, tx *Txn, key []byte) {
+			ad, ok := tx.Get(key)
+			if !ok {
+				t.Fatal("k.0 unreadable at the snapshot")
+			}
+			ad.InsertAttr("Mark", int64(1))
+			tx.Put(key, ad)
+		}, "patch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sh := openReclaimDelta(t)
+			defer c.Close()
+			key := []byte("k.0")
+			seedPatched(t, c, "k.0")
+
+			tx := c.Begin()
+			tc.buf(t, tx, key)
+
+			deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+			if c.endsInDelta(key) {
+				t.Fatal("the seal did not collapse k.0")
+			}
+			if c.Compact() == 0 {
+				t.Fatal("compaction reclaimed nothing")
+			}
+			if n := keyRecords(sh, key); n != 1 {
+				t.Fatalf("k.0 has %d records after compaction, want only the collapse's", n)
+			}
+
+			if r := tx.Commit(); r.Conflicted() || r.Committed != 1 {
+				t.Fatalf("a collapse and reclaim conflicted a sound write: %+v", r)
+			}
+			checkWrite(t, c, tc.kind, key)
+		})
+	}
+}
+
+// A scan cannot say which rows it did not see, so a transaction that scanned counts a collapse
+// as a write.
+func TestCollapseConflictsATransactionThatScanned(t *testing.T) {
+	c, _ := openDelta(t, 16)
+	defer c.Close()
+	key := []byte("k.0")
+	seedPatched(t, c, "k.0")
+
+	tx := c.Begin()
+	for range tx.KeysWhere(mustQuery(t, "ClusterId == 1")) {
+	}
+	bufferWrite(tx, "patch", key)
+	c.collapseLiveChains(false)
+
+	if r := tx.Commit(); !r.Conflicted() {
+		t.Fatalf("a transaction that scanned committed over a collapse: %+v", r)
+	}
+}
+
+// A reseal (MigrateSealedAttrs) drops superseded deltas. With the key's chain collapsed after the
+// snapshot, it drops the delta the snapshot resolved the key through, and a read at the snapshot
+// then finds the key absent. A write built on that read conflicts.
+func TestCollapseThenResealStillConflicts(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	dir := t.TempDir()
+	const secret = "ClaimId-reseal"
+	opts := Options{Shards: 1, Dir: dir, SegmentSize: 1 << 16, DeltaMax: 16}
+	pre, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("k.0")
+	tx0 := pre.Begin()
+	tx0.Put(key, mustAd(t, `[ClusterId=1; JobStatus=1; ClaimId="`+secret+`"]`))
+	if r := tx0.Commit(); r.Committed != 1 {
+		t.Fatalf("seed: %+v", r)
+	}
+	p := classad.New()
+	p.InsertAttr("JobStatus", int64(4))
+	p.InsertAttrString("ClaimId", secret+"-2")
+	tx1 := pre.Begin()
+	tx1.PatchAttrs(key, p, nil)
+	if r := tx1.Commit(); r.Committed != 1 {
+		t.Fatalf("patch: %+v", r)
+	}
+	if err = pre.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening with a data key gives MigrateSealedAttrs something to reseal.
+	_, dataKey := deriveDataKey(t)
+	opts.DataKey = dataKey
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.endsInDelta(key) {
+		t.Fatal("k.0 does not end in a delta after reopen")
+	}
+
+	tx := c.Begin()
+	tx.Has([]byte("other")) // the snapshot; nothing of k.0 read yet
+
+	c.collapseLiveChains(true)
+	if c.endsInDelta(key) {
+		t.Fatal("collapse did not run")
+	}
+	before := resealDroppedDeltas.Load()
+	c.MigrateSealedAttrs(1)
+	if resealDroppedDeltas.Load() == before {
+		t.Fatal("migration dropped no superseded delta")
+	}
+
+	if _, ok := tx.Get(key); ok {
+		t.Fatal("k.0 still reads at the snapshot: the reseal did not drop what the test needs")
+	}
+	tx.Put(key, mustAd(t, `[ClusterId=9; JobStatus=2]`)) // "absent, so create it"
+	if r := tx.Commit(); len(r.Conflicts) != 1 {
+		t.Fatalf("a write built on a read the reseal invalidated committed: %+v", r)
+	}
+	if got := getInt(t, c, "k.0", "ClusterId"); got != 1 {
+		t.Errorf("ClusterId = %d, want 1: the conflicted write was applied", got)
+	}
+}
+
+// A delta store opened with time travel keeps reading deltas, and its retain floor is the window's,
+// which can sit at or below a transaction's snapshot. Compaction then drops the base of a chain
+// collapsed after the snapshot without moving gcFloor past it, and a read at the snapshot finds the
+// key absent. A write built on that read conflicts.
+func TestCollapseThenTimeTravelReclaimStillConflicts(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	clock := uint64(1_000_000_000)
+	old := nowMillisFn
+	nowMillisFn = func() uint64 { return clock }
+	defer func() { nowMillisFn = old }()
+
+	dir := t.TempDir()
+	opts := Options{Shards: 1, Dir: dir, SegmentSize: 1 << 16, DeltaMax: 16}
+	pre, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPatched(t, pre, "k.0")
+	if err = pre.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.DeltaMax = 0
+	opts.TimeTravel = &TimeTravelOptions{MaxDistance: 10 * time.Second, CheckpointInterval: time.Millisecond}
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	sh := c.shards[0]
+	key := []byte("k.0")
+	if !c.deltaRead || !c.endsInDelta(key) {
+		t.Fatalf("deltaRead=%v endsInDelta=%v", c.deltaRead, c.endsInDelta(key))
+	}
+
+	clock += 5
+	ftx := c.Begin()
+	ftx.Put([]byte("f"), jobAd(7, nil)) // a commit records a checkpoint at this instant
+	if r := ftx.Commit(); r.Committed != 1 {
+		t.Fatalf("filler: %+v", r)
+	}
+
+	tx := c.Begin()
+	tx.Has([]byte("other")) // the snapshot
+
+	clock += 11_000 // the checkpoint is now older than MaxDistance
+
+	c.collapseLiveChains(true)
+	if c.endsInDelta(key) {
+		t.Fatal("collapse did not run")
+	}
+	c.maintMu.Lock()
+	c.compactShard(sh, c.currentCodec())
+	c.maintMu.Unlock()
+	c.reindexAfterCompaction()
+	sh.mu.RLock()
+	floor, s0 := sh.gcFloor, tx.snap[0]
+	sh.mu.RUnlock()
+	if floor > s0 {
+		t.Fatalf("gcFloor %d passed the snapshot %d: not the case under test", floor, s0)
+	}
+
+	if _, ok := tx.Get(key); ok {
+		t.Fatal("k.0 still reads at the snapshot: compaction did not drop what the test needs")
+	}
+	tx.Put(key, jobAd(9, nil)) // "absent, so create it"
+	if r := tx.Commit(); len(r.Conflicts) != 1 {
+		t.Fatalf("a write built on a read the reclaim invalidated committed: %+v", r)
+	}
+	if got := getInt(t, c, "k.0", "ClusterId"); got != 1 {
+		t.Errorf("ClusterId = %d, want 1: the conflicted write was applied", got)
 	}
 }
