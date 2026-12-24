@@ -40,13 +40,17 @@ const (
 	// generation -- any restart of a mutable collection and an unclean restart of an
 	// append-only one (see watchepoch.go).
 	WatchReset
-	// WatchSynced marks the end of the initial catch-up/snapshot: the client is now
-	// live. Its Cursor is a durable resume point (and, after a Reset, the point to
-	// swap the shadow state live).
+	// WatchSynced marks the end of a catch-up: the client is now live. Its Cursor is a
+	// durable resume point (and, after a Reset, the point to swap the shadow state
+	// live). It ends the initial catch-up/snapshot, and again each catch-up a watch
+	// that fell behind runs in place (see WatchResync), which never opens with a Reset.
 	WatchSynced
-	// WatchResync tells the client the live stream fell behind, or the collection was
-	// truncated, and it must reconnect with its last persisted cursor (which re-enters
-	// catch-up; after a Truncate that cursor gets a Reset). No state is implied.
+	// WatchResync tells the client the stream cannot continue and it must reconnect with
+	// its last persisted cursor (which re-enters catch-up; after a Truncate that cursor
+	// gets a Reset). No state is implied. A watch that merely falls behind -- its live
+	// buffer overflows -- catches up from its own cursor without ending; Resync is for
+	// when that catch-up would have to Reset (the collection was truncated, or the cursor
+	// fell behind the delete journal) and for a chained collection.
 	WatchResync
 )
 
@@ -581,8 +585,9 @@ func (h *watchHub) deregister(w *watcher) {
 }
 
 // send fans one committed change out to every active watcher, non-blocking: a
-// watcher whose buffer is full is marked lagged (it will be told to resync) rather
-// than stalling the commit path. Callers go through seqPublisher.
+// watcher whose buffer is full is marked lagged (its watch catches up from its last
+// cursor, or is told to resync) rather than stalling the commit path. Callers go
+// through seqPublisher.
 func (h *watchHub) send(ev rawEvent) {
 	if !h.active.Load() {
 		return
@@ -605,8 +610,9 @@ func (h *watchHub) send(ev rawEvent) {
 
 // kick forces every attached watcher to resync: each is marked lagged, exactly as if its
 // buffer had overflowed, and woken with an inert event in case it is idle waiting for one.
-// A lagged watcher yields WatchResync instead of anything it receives afterwards, and its
-// client reconnects with its last cursor. Truncate calls this under the shard write lock
+// A lagged watcher delivers nothing it receives afterwards; its catch-up from its cursor
+// finds the floor Truncate raised past it and yields WatchResync, and its client
+// reconnects with its last cursor. Truncate calls this under the shard write lock
 // (lock order: shard.mu, then h.mu, as publishing takes pub.mu then h.mu).
 func (h *watchHub) kick() {
 	h.mu.Lock()
@@ -666,7 +672,7 @@ func (c *Collection) watchAs(ctx context.Context, cursor []byte, redact bool) (i
 	}
 	return func(yield func(WatchEvent) bool) {
 		w := c.hub.register(c.watchBuf)
-		defer c.hub.deregister(w)
+		defer func() { c.hub.deregister(w) }() // w is replaced when a lagging watch catches up
 
 		// Decide incremental vs. full replay.
 		epoch, seqs, ok := decodeCursor(cursor)
@@ -682,46 +688,7 @@ func (c *Collection) watchAs(ctx context.Context, cursor []byte, redact bool) (i
 			reason = WatchResetEpoch
 		}
 
-		// Snapshot each shard's commit sequence: S_reg, the upper bound of catch-up. The
-		// watcher is already registered, so every commit past S_reg reaches it live.
-		//
-		// Invariant: every event with seq in (cursor, S_reg] is delivered exactly once, in
-		// catch-up; every event with seq > S_reg exactly once, live. Everything catch-up
-		// reads -- records and the delete journal -- is written under the shard write lock
-		// in the same critical section that advances commitSeq, so it is complete through
-		// S_reg the moment S_reg is read; catch-up reads only seq <= S_reg; and the live
-		// phase drops seq <= S_reg. Publishing runs after unlock and sync, so the live
-		// buffer may hold events at or below S_reg -- those are exactly the ones dropped.
-		//
-		// The fan-out baseline is seeded HERE, from the same snapshot, for the same
-		// reason: a parent's live change is emitted only where it differs from what the
-		// watcher last saw, so the baseline has to be the state at S_reg exactly. Seeding
-		// it later -- after catch-up, which is unbounded -- reads a parent that a live
-		// write has already moved, the diff then finds nothing to fan out, and the
-		// children of that write are never delivered.
-		sReg := make([]uint64, len(c.shards))
-		parentSig := map[string]map[string]string{}
-		chained := c.parentKeyFor != nil && c.isStructural != nil
-		for i, sh := range c.shards {
-			if !chained {
-				sh.mu.RLock()
-				sReg[i] = sh.commitSeq
-				sh.mu.RUnlock()
-				continue
-			}
-			// snapshot returns the commit sequence and the windows together, under one
-			// lock, which is what makes the two agree.
-			s0, wins := sh.snapshot()
-			sReg[i] = s0
-			c.seedParentSigInto(parentSig, s0, wins, redact)
-			releaseWindows(wins)
-		}
-		// Catch-up reads the store through S_reg, so make it durable first: a deferred
-		// append at or below S_reg would otherwise reach this watcher in catch-up before a
-		// sync covers it, and a crash could take it back.
-		for i, sh := range c.shards {
-			sh.syncFor(sReg[i])
-		}
+		sReg, parentSig := c.watchSnapshot(redact)
 		if watchSnapshotHook != nil {
 			watchSnapshotHook(c)
 		}
@@ -736,63 +703,151 @@ func (c *Collection) watchAs(ctx context.Context, cursor []byte, redact bool) (i
 
 		// Live phase: stream buffered + new events, advancing a running cursor vector.
 		vec := append([]uint64(nil), sReg...)
-		if c.watchCoalesce > 0 {
-			c.liveCoalesced(ctx, w, sReg, vec, yield, redact, parentSig)
-			return
-		}
 		for {
-			if w.lagged.Load() {
+			var lagged bool
+			if c.watchCoalesce > 0 {
+				lagged = c.liveCoalesced(ctx, w, sReg, vec, yield, redact, parentSig)
+			} else {
+				lagged = c.live(ctx, w, sReg, vec, yield, redact, parentSig)
+			}
+			if !lagged {
+				return
+			}
+			// The watcher's buffer overflowed: a commit published more events than it holds
+			// faster than the consumer read them. Everything through vec has been delivered,
+			// so the rest is a catch-up from vec -- what the client would get by reconnecting
+			// with its last cursor, run here without ending the stream. The old watcher, and
+			// whatever it still holds, is dropped; a new one is registered before S_reg is read
+			// again, which restores the invariant the first catch-up relies on (a commit made
+			// while neither is registered is at or below the new S_reg).
+			//
+			// A catch-up that would have to Reset (the cursor fell behind the delete journal,
+			// or a Truncate raised the floor past it) still ends with Resync: a Reset in the
+			// middle of a stream is not something a consumer is told to expect. So does a
+			// chained collection: its live phase delivers a parent's change as upserts of the
+			// children, and a catch-up emits only the records that changed.
+			if c.parentKeyFor != nil && c.isStructural != nil {
 				yield(WatchEvent{Kind: WatchResync})
 				return
 			}
-			select {
-			case <-ctx.Done():
+			c.hub.deregister(w)
+			w = c.hub.register(c.watchBuf)
+			sReg, parentSig = c.watchSnapshot(redact)
+			plan := c.planCatchup(vec, sReg, WatchResetNone)
+			if plan.full {
+				plan.release()
+				yield(WatchEvent{Kind: WatchResync})
 				return
-			case raw := <-w.ch:
-				if w.lagged.Load() {
-					// An event was dropped before this one was sent, and this one's
-					// through may cover it: never hand out that cursor.
-					yield(WatchEvent{Kind: WatchResync})
-					return
-				}
-				if raw.seq <= sReg[raw.shard] {
-					continue // already covered by catch-up
-				}
-				vec[raw.shard] = max(vec[raw.shard], raw.through)
-				if !raw.deleted && c.watchHidden(raw.key) {
-					// A structural (parent) change: fan out to its children if an
-					// inherited attribute changed; the parent itself is not emitted.
-					for _, ce := range c.fanoutChildren(raw, parentSig, redact) {
-						ad, ok := c.watchAdAs(ce.key, ce.ad, ce.codec, redact)
-						if !ok {
-							continue
-						}
-						if !yield(WatchEvent{Kind: WatchUpsert, Key: ce.key, Ad: ad, Stamp: raw.stamp, Cursor: encodeCursor(c.hub.epoch, vec)}) {
-							return
-						}
-					}
-					continue
-				}
-				ev := WatchEvent{Key: raw.key, Stamp: raw.stamp, Cursor: encodeCursor(c.hub.epoch, vec)}
-				if raw.deleted {
-					if c.watchHidden(raw.key) {
-						continue // structural delete: hidden
-					}
-					ev.Kind = WatchDelete
-				} else {
-					ad, ok := c.watchAdAs(raw.key, raw.ad, raw.codec, redact)
-					if !ok {
-						continue // undecodable or a hidden structural ad
-					}
-					ev.Kind = WatchUpsert
-					ev.Ad = ad
-				}
-				if !yield(ev) {
-					return
-				}
 			}
+			if !c.runCatchup(&plan, vec, sReg, yield, redact) {
+				return
+			}
+			if !yield(WatchEvent{Kind: WatchSynced, Stamp: c.WatchWatermark(), Cursor: encodeCursor(c.hub.epoch, sReg)}) {
+				return
+			}
+			copy(vec, sReg)
 		}
 	}, nil
+}
+
+// watchSnapshot reads each shard's commit sequence: S_reg, the upper bound of catch-up. The
+// caller has already registered the watcher, so every commit past S_reg reaches it live.
+//
+// Invariant: every event with seq in (cursor, S_reg] is delivered exactly once, in
+// catch-up; every event with seq > S_reg exactly once, live. Everything catch-up
+// reads -- records and the delete journal -- is written under the shard write lock
+// in the same critical section that advances commitSeq, so it is complete through
+// S_reg the moment S_reg is read; catch-up reads only seq <= S_reg; and the live
+// phase drops seq <= S_reg. Publishing runs after unlock and sync, so the live
+// buffer may hold events at or below S_reg -- those are exactly the ones dropped.
+//
+// The fan-out baseline is seeded HERE, from the same snapshot, for the same
+// reason: a parent's live change is emitted only where it differs from what the
+// watcher last saw, so the baseline has to be the state at S_reg exactly. Seeding
+// it later -- after catch-up, which is unbounded -- reads a parent that a live
+// write has already moved, the diff then finds nothing to fan out, and the
+// children of that write are never delivered.
+func (c *Collection) watchSnapshot(redact bool) ([]uint64, map[string]map[string]string) {
+	sReg := make([]uint64, len(c.shards))
+	parentSig := map[string]map[string]string{}
+	chained := c.parentKeyFor != nil && c.isStructural != nil
+	for i, sh := range c.shards {
+		if !chained {
+			sh.mu.RLock()
+			sReg[i] = sh.commitSeq
+			sh.mu.RUnlock()
+			continue
+		}
+		// snapshot returns the commit sequence and the windows together, under one
+		// lock, which is what makes the two agree.
+		s0, wins := sh.snapshot()
+		sReg[i] = s0
+		c.seedParentSigInto(parentSig, s0, wins, redact)
+		releaseWindows(wins)
+	}
+	// Catch-up reads the store through S_reg, so make it durable first: a deferred
+	// append at or below S_reg would otherwise reach this watcher in catch-up before a
+	// sync covers it, and a crash could take it back.
+	for i, sh := range c.shards {
+		sh.syncFor(sReg[i])
+	}
+	return sReg, parentSig
+}
+
+// live streams the uncoalesced live phase. It returns true when the watcher's buffer
+// overflowed (see watchHub.send), and false when ctx ended or the consumer stopped.
+func (c *Collection) live(ctx context.Context, w *watcher, sReg, vec []uint64, yield func(WatchEvent) bool, redact bool, parentSig map[string]map[string]string) bool {
+	for {
+		if w.lagged.Load() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case raw := <-w.ch:
+			if w.lagged.Load() {
+				// An event was dropped before this one was sent, and this one's
+				// through may cover it: never hand out that cursor. vec stops short
+				// of it, so the catch-up from vec delivers it.
+				return true
+			}
+			if raw.seq <= sReg[raw.shard] {
+				continue // already covered by catch-up
+			}
+			vec[raw.shard] = max(vec[raw.shard], raw.through)
+			if !raw.deleted && c.watchHidden(raw.key) {
+				// A structural (parent) change: fan out to its children if an
+				// inherited attribute changed; the parent itself is not emitted.
+				for _, ce := range c.fanoutChildren(raw, parentSig, redact) {
+					ad, ok := c.watchAdAs(ce.key, ce.ad, ce.codec, redact)
+					if !ok {
+						continue
+					}
+					if !yield(WatchEvent{Kind: WatchUpsert, Key: ce.key, Ad: ad, Stamp: raw.stamp, Cursor: encodeCursor(c.hub.epoch, vec)}) {
+						return false
+					}
+				}
+				continue
+			}
+			ev := WatchEvent{Key: raw.key, Stamp: raw.stamp, Cursor: encodeCursor(c.hub.epoch, vec)}
+			if raw.deleted {
+				if c.watchHidden(raw.key) {
+					continue // structural delete: hidden
+				}
+				ev.Kind = WatchDelete
+			} else {
+				ad, ok := c.watchAdAs(raw.key, raw.ad, raw.codec, redact)
+				if !ok {
+					continue // undecodable or a hidden structural ad
+				}
+				ev.Kind = WatchUpsert
+				ev.Ad = ad
+			}
+			if !yield(ev) {
+				return false
+			}
+		}
+	}
 }
 
 // WatchFilter wraps a Watch event stream to deliver only events for keys whose
@@ -873,8 +928,10 @@ func WatchFilter(seq iter.Seq[WatchEvent], match func(*classad.ClassAd) bool) it
 // mid-window resumes from the prior window and re-delivers -- at-least-once is
 // preserved. The running cursor vector still advances on every event received.
 // liveCoalesced streams coalesced live events; redact is the watcher's entitlement to sealed values (see
-// WatchRedacted), threaded because this decodes ads itself.
-func (c *Collection) liveCoalesced(ctx context.Context, w *watcher, sReg, vec []uint64, yield func(WatchEvent) bool, redact bool, parentSig map[string]map[string]string) {
+// WatchRedacted), threaded because this decodes ads itself. Like live, it returns true when the
+// watcher's buffer overflowed, having flushed the window it holds, and false when ctx ended or the
+// consumer stopped.
+func (c *Collection) liveCoalesced(ctx context.Context, w *watcher, sReg, vec []uint64, yield func(WatchEvent) bool, redact bool, parentSig map[string]map[string]string) bool {
 	pending := map[string]rawEvent{}
 	order := make([]string, 0, 16) // first-seen order; keys are unique per window
 
@@ -921,27 +978,19 @@ func (c *Collection) liveCoalesced(ctx context.Context, w *watcher, sReg, vec []
 
 	for {
 		if w.lagged.Load() {
-			if !flush() {
-				return
-			}
-			yield(WatchEvent{Kind: WatchResync})
-			return
+			return flush()
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-ticker.C:
 			if !flush() {
-				return
+				return false
 			}
 		case raw := <-w.ch:
 			if w.lagged.Load() {
-				// Dropped event before this one; see the uncoalesced loop.
-				if !flush() {
-					return
-				}
-				yield(WatchEvent{Kind: WatchResync})
-				return
+				// Dropped event before this one; see live.
+				return flush()
 			}
 			if raw.seq <= sReg[raw.shard] {
 				continue // already covered by catch-up

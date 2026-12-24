@@ -22,12 +22,14 @@ const (
 	// initial full replay, or a re-sync after the cursor fell out of retention). Key
 	// and Ad are empty.
 	WatchReset
-	// WatchSynced: end of the initial catch-up/replay; the watcher is now live. Cursor is
-	// a durable resume point (and, after a Reset, the point at which a shadow rebuild goes
-	// live). Key and Ad are empty.
+	// WatchSynced: end of a catch-up/replay; the watcher is now live. Cursor is a durable
+	// resume point (and, after a Reset, the point at which a shadow rebuild goes live). It
+	// follows the initial catch-up, and again each catch-up a watch that fell behind runs
+	// without ending. Key and Ad are empty.
 	WatchSynced
-	// WatchResync: the live stream fell behind; reconnect with the last persisted cursor
-	// (which re-enters catch-up). Key and Ad are empty; no state is implied.
+	// WatchResync: the stream cannot continue; reconnect with the last persisted cursor
+	// (which re-enters catch-up). A watch that only fell behind catches up in place and
+	// does not end; see collections.WatchResync. Key and Ad are empty; no state is implied.
 	WatchResync
 )
 
