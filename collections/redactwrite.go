@@ -256,6 +256,9 @@ func (tx *Txn) encodePatchKeyless(dst []byte, b *txnBuf, h uint64) (raw []byte, 
 	storeReads.Add(1)
 	idx := c.shardOf(b.key, h)
 	parts, why := c.shards[idx].keylessParts(c, b.key, h, tx.snapOf(idx))
+	if why != failNone {
+		tx.noteMiss(b.key) // see Txn.suspectMiss
+	}
 	if why == failNone {
 		var out []byte
 		var n int

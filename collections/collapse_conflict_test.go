@@ -612,3 +612,162 @@ func TestCollapseThenTimeTravelReclaimStillConflicts(t *testing.T) {
 		t.Errorf("ClusterId = %d, want 1: the conflicted write was applied", got)
 	}
 }
+
+// A read of one key can decide a write to another: "a.0 is absent, so b.0 starts over". When the
+// miss on a.0 comes from versions dropped after a collapse, every write of the transaction counts a
+// collapse as a write -- here b.0's, collapsed by the same pass.
+func TestCollapseMissOnOneKeyMakesEveryWriteStrict(t *testing.T) {
+	c, sh := openReclaimDelta(t)
+	defer c.Close()
+	a, b := []byte("a.0"), []byte("b.0")
+	seedPatched(t, c, "a.0")
+	seedPatched(t, c, "b.0")
+
+	tx := c.Begin()
+	tx.Has([]byte("other")) // the snapshot; nothing of a.0 or b.0 read yet
+
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	if c.endsInDelta(a) || c.endsInDelta(b) {
+		t.Fatal("the seal did not collapse both keys")
+	}
+	if c.Compact() == 0 {
+		t.Fatal("compaction reclaimed nothing")
+	}
+
+	if _, ok := tx.Get(a); ok {
+		t.Fatal("a.0 still reads at the snapshot: the reclaim did not drop what the test needs")
+	}
+	tx.Put(b, jobAd(9, nil))
+	if r := tx.Commit(); len(r.Conflicts) != 1 || string(r.Conflicts[0]) != "b.0" {
+		t.Fatalf("a write decided by a read the reclaim made wrong committed: %+v", r)
+	}
+	if got := getInt(t, c, "b.0", "ClusterId"); got != 1 {
+		t.Errorf("b.0 ClusterId = %d, want 1: the conflicted write was applied", got)
+	}
+}
+
+// A miss on a key that is simply absent is a sound read, and leaves the transaction's other writes
+// free to commit over a collapse and reclaim.
+func TestCollapseAbsentKeyMissIsSound(t *testing.T) {
+	c, sh := openReclaimDelta(t)
+	defer c.Close()
+	key := []byte("k.0")
+	seedPatched(t, c, "k.0")
+
+	tx := c.Begin()
+	if tx.Has([]byte("nobody.0")) {
+		t.Fatal("nobody.0 exists")
+	}
+	if _, ok := tx.Get([]byte("nobody.0")); ok {
+		t.Fatal("nobody.0 reads")
+	}
+	bufferWrite(tx, "patch", key)
+
+	deleteAll(t, c, fillUntilRoll(t, c, sh, "f"))
+	if c.Compact() == 0 {
+		t.Fatal("compaction reclaimed nothing")
+	}
+
+	if r := tx.Commit(); r.Conflicted() || r.Committed != 1 {
+		t.Fatalf("a miss on an absent key made the transaction conflict: %+v", r)
+	}
+	checkWrite(t, c, "patch", key)
+}
+
+// On a chained collection a child reads with its parent merged in, and a parent that misses leaves
+// the child's read successful but partial. That miss makes the transaction's writes strict too.
+func TestCollapseParentMissMakesChildWriteStrict(t *testing.T) {
+	c, err := Open(Options{Dir: t.TempDir(), Shards: 1, SegmentSize: 1 << 16, DeltaMax: 16,
+		ParentKeyFor: jobParentKey, IsStructural: jobStructural})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	parent, child := []byte("1.-1"), []byte("1.0")
+	seed := c.Begin()
+	seed.Put(parent, mustAd(t, `[ClusterId=1; Owner="alice"]`))
+	seed.Put(child, mustAd(t, `[ClusterId=1; ProcId=0; JobStatus=1]`))
+	if r := seed.Commit(); r.Committed != 2 {
+		t.Fatalf("seed: %+v", r)
+	}
+	patchInt(t, c, "1.-1", "Prio", 5)
+	patchInt(t, c, "1.0", "JobStatus", 2)
+
+	tx := c.Begin()
+	tx.Has([]byte("other")) // the snapshot
+	c.collapseLiveChains(false)
+	if c.endsInDelta(parent) || c.endsInDelta(child) {
+		t.Fatal("the collapse did not run on both keys")
+	}
+
+	// The parent's snapshot versions going missing is what a reclaim after the collapse does; the
+	// hook stands in for it so the child's own read stays whole.
+	readStoredMissHook = func(key []byte) bool { return bytes.Equal(key, parent) }
+	ad, ok := tx.Get(child)
+	readStoredMissHook = nil
+	if !ok {
+		t.Fatal("the child does not read")
+	}
+	if _, has := ad.Lookup("Owner"); has {
+		t.Fatal("the child read whole: the parent did not miss")
+	}
+	ad.InsertAttr("Mark", int64(1))
+	tx.Put(child, ad)
+	if r := tx.Commit(); len(r.Conflicts) != 1 || string(r.Conflicts[0]) != "1.0" {
+		t.Fatalf("a write built on a partial chained read committed: %+v", r)
+	}
+}
+
+// Crash recovery retires a stale-current version at its own sequence, and the chain-gap check
+// skips such a version because its stamp no longer names its successor -- so a merge through one
+// would not notice a later version going missing, and a read could succeed stale. Once a read has
+// merged through one, the shard stops treating collapses as anything but writes.
+func TestCollapseNotMappedAfterAMergeThroughARetiredVersion(t *testing.T) {
+	c, _ := openDelta(t, 16)
+	defer c.Close()
+	key := []byte("k.0")
+	seedPatched(t, c, "k.0")
+	patchInt(t, c, "k.0", "Other", 7)
+	sh := c.shards[c.shardOf(key, c.h.Hash(key))]
+
+	// Retire the chain's whole record at its own sequence, as recovery does.
+	retired := false
+	sh.mu.Lock()
+	for _, seg := range sh.segs {
+		if seg == nil {
+			continue
+		}
+		for off := 0; off < seg.used; {
+			o := uint32(off)
+			total := recTotalLen(seg.data, o)
+			if total == 0 {
+				break
+			}
+			if !recIsMarker(seg.data, o) && !recIsDelta(seg.data, o) && bytes.Equal(recKey(seg.data, o), key) {
+				setRecSuperseded(seg.data, o, recSeq(seg.data, o))
+				retired = true
+			}
+			off += int(total)
+		}
+	}
+	sh.mu.Unlock()
+	if !retired {
+		t.Fatal("found no whole record of k.0 to retire")
+	}
+
+	tx := c.Begin()
+	if _, ok := tx.Get(key); !ok {
+		t.Fatal("k.0 does not read through the retired version")
+	}
+	if !sh.retiredInChain.Load() {
+		t.Fatal("a merge through a retired version was not noticed")
+	}
+	bufferWrite(tx, "patch", key)
+	c.collapseLiveChains(false)
+	if c.endsInDelta(key) {
+		t.Fatal("the collapse did not run")
+	}
+	if r := tx.Commit(); !r.Conflicted() {
+		t.Fatalf("a collapse was mapped in a shard whose reads may be stale: %+v", r)
+	}
+}

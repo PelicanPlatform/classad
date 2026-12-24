@@ -114,6 +114,10 @@ type shard struct {
 	// collapsed remembers which of this shard's records are delta-chain collapses, so
 	// conflictSince does not take one for a write (see collapseseq.go). Guarded by mu.
 	collapsed collapseMemo
+	// retiredInChain is set once a read merged a delta chain through a version crash recovery
+	// retired at its own sequence (see chainHasRetired). Such a read can succeed stale, so from
+	// then on conflictSince stops mapping collapses in this shard.
+	retiredInChain atomic.Bool
 
 	// leases protects paged reads' snapshots from reclamation for leaseFor after they are
 	// taken, read through leaseNow (seqlease.go). leaseFor <= 0 disables leasing. Set at
