@@ -426,7 +426,8 @@ type Options struct {
 	// markers that ride the existing msync.
 	WatchRetain time.Duration
 	// WatchBuffer is the per-watcher live event-channel capacity (default 1024). A
-	// watcher that overflows it is told to resync rather than stalling writers.
+	// watcher that overflows it loses its buffered events rather than stalling writers,
+	// and its watch catches up from its last cursor (see WatchResync).
 	WatchBuffer int
 	// WatchCoalesce, if > 0, batches live Watch events into windows of this
 	// duration and emits only the newest event per key in each window (default 0 =

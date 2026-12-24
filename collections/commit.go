@@ -194,7 +194,7 @@ type deferredEvent struct {
 //
 // Held events are capped at maxHeldDeferred: the append that reaches the cap syncs, which
 // publishes them. A sync publishes its events in one burst, and a burst larger than a
-// watcher's buffer overflows it and forces a resync.
+// watcher's buffer overflows it and sends its watch back through catch-up.
 //
 // Persistent append-only shards only; callers route anything else through commitOne.
 func (sh *shard) commitDeferred(p pendingPut) {
