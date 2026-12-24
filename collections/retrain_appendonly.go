@@ -246,7 +246,6 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 	// new segment needs so it fits in a single segment (append order is 1:1).
 	var entries []resealEntry
 	total, dropped := 0, 0
-	var droppedSup uint64 // see segment.droppedSup
 	var wireBuf []byte
 	for _, src := range srcs {
 		for off := 0; off < src.used; {
@@ -293,7 +292,6 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 				}
 				resealDroppedDeltas.Add(1)
 				dropped++
-				droppedSup = max(droppedSup, recSuperseded(src.data, o))
 				off += int(rl)
 				continue
 			}
@@ -366,7 +364,7 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 		newseg = s
 	}
 
-	newseg.droppedSup = droppedSup
+	newseg.droppedVersions = dropped > 0
 	// Pass 2: append the staged records in order.
 	for _, e := range entries {
 		if e.marker {

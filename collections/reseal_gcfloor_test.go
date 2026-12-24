@@ -122,3 +122,85 @@ func TestSeqCursorResealDropRaisesFloor(t *testing.T) {
 		t.Fatalf("err %v, want ErrSeqCursorExpired", resumed.Err)
 	}
 }
+
+// A reseal rewrites only the segments holding an unsealed value. When a chain's earlier delta sits
+// in such a segment and a later delta of the same superseded chain sits in one it does not
+// rewrite, the reseal drops the earlier delta and keeps the later one. A snapshot between the later
+// delta and the chain's collapse reads the later delta, finds a gap, and does not see the key, far
+// above the dropped delta's own stamp. A cursor at that snapshot must be refused, not resumed
+// without the key.
+func TestSeqCursorPartialResealRaisesFloor(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	key := []byte("k.0")
+	const others = 12
+	c := openResealable(t, Options{Shards: 1, SegmentSize: 1 << 16, DeltaMax: 16, SeqCursorLease: -1}, func(pre *Collection) {
+		pre.collapsing.Store(true) // keep the seal from collapsing k.0
+		sh := pre.shards[0]
+		for i := range others {
+			tx := pre.Begin()
+			tx.Put([]byte(fmt.Sprintf("a.%02d", i)), jobAd(i, nil))
+			tx.Commit()
+		}
+		tx := pre.Begin()
+		tx.Put(key, mustAd(t, `[ClusterId=1; JobStatus=1; ClaimId="gap-1"]`))
+		tx.Commit()
+		p := classad.New()
+		p.InsertAttrString("ClaimId", "gap-2") // the earlier delta: an unsealed value, in a segment the reseal rewrites
+		tx = pre.Begin()
+		tx.PatchAttrs(key, p, nil)
+		tx.Commit()
+		fillUntilRoll(t, pre, sh, "f")
+		p2 := classad.New()
+		p2.InsertAttr("JobStatus", int64(4)) // the later delta: nothing to seal, in a segment the reseal leaves
+		tx = pre.Begin()
+		tx.PatchAttrs(key, p2, nil)
+		tx.Commit()
+		if !pre.endsInDelta(key) {
+			t.Fatal("k.0 does not end in a delta")
+		}
+	})
+	defer c.Close()
+	sh := c.shards[0]
+
+	total := 0
+	seq, page := c.QueryRawFromSeq(nil, nil, SeqCursor{}, 5)
+	for range seq {
+		total++
+	}
+	if page.Err != nil || !page.More {
+		t.Fatalf("first page: err %v more %v", page.Err, page.More)
+	}
+	want := c.Len()
+
+	fillUntilRoll(t, c, sh, "g") // seal the later delta's segment, so the collapse lands after it
+	c.collapseLiveChains(true)
+	if c.endsInDelta(key) {
+		t.Fatal("collapse did not run")
+	}
+	before := resealDroppedDeltas.Load()
+	c.MigrateSealedAttrs(1)
+	if resealDroppedDeltas.Load() == before {
+		t.Fatal("the reseal dropped no delta")
+	}
+
+	next := page.Next
+	for {
+		seq, p := c.QueryRawFromSeq(nil, nil, next, 5)
+		for range seq {
+			total++
+		}
+		if errors.Is(p.Err, ErrSeqCursorExpired) {
+			return
+		}
+		if p.Err != nil {
+			t.Fatalf("err %v", p.Err)
+		}
+		if !p.More {
+			break
+		}
+		next = p.Next
+	}
+	t.Fatalf("a cursor from before the reseal resumed (%d rows of %d) instead of being refused", total, want)
+}

@@ -208,11 +208,18 @@ func (c *Collection) commitSegmentRewrite(sh *shard, srcs []*segment, out *segme
 	if reconcile != nil {
 		reconcile()
 	}
-	// A reseal that left superseded versions out reclaims them here, as compaction does, so the
-	// floor moves with them: a transaction or paged read whose snapshot could see one must not
-	// trust a walk that no longer finds it (see shard.gcFloor).
-	if out.droppedSup > sh.gcFloor {
-		sh.gcFloor = out.droppedSup
+	// A reseal that left superseded versions out reclaims them here, so the floor moves with
+	// them: a transaction or paged read whose snapshot could see one must not trust a walk that
+	// no longer finds it (see shard.gcFloor). The floor is the current sequence, not the dropped
+	// versions' own stamps. A reseal rewrites only the segments holding an unsealed value, so it
+	// can drop a chain's earlier delta and keep a later one in a segment it does not rewrite; a
+	// snapshot that reads that later delta then finds a gap in its chain until the record that
+	// collapsed the chain, which may be far above any dropped stamp. Finding that record means
+	// walking each dropped key's chain; every dropped version was superseded at or below the
+	// current sequence, and a reseal is a rare maintenance pass, so the cost of the coarse floor
+	// is only refusing the paged reads and absent-key writes that began before it.
+	if out.droppedVersions {
+		sh.gcFloor = max(sh.gcFloor, sh.commitSeq)
 	}
 	out.id = srcs[0].id
 	sh.segs[srcs[0].id] = out
