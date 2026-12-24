@@ -88,6 +88,28 @@ func awaitModel(t *testing.T, m *lagModel, want map[string]int64) {
 	}
 }
 
+// awaitSynced waits for the consumer to have applied n WatchSynced events. A catch-up's last
+// data event comes before its Synced, so a consumer whose copy has just converged may not have
+// reached the Synced yet; failing on the count at that instant reports a catch-up that ran as
+// one that did not.
+func awaitSynced(t *testing.T, m *lagModel, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		s, resyncs, _, ended := m.counts()
+		if s >= n {
+			return
+		}
+		if ended || resyncs > 0 {
+			t.Fatalf("watch ended (resyncs=%d) with %d Synced, want %d", resyncs, s, n)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d Synced after 10s, want %d", s, n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func (c *Collection) watcherCount() int {
 	c.hub.mu.Lock()
 	defer c.hub.mu.Unlock()
@@ -173,6 +195,7 @@ func TestWatchOverflowCatchesUpInPlace(t *testing.T) {
 			awaitModel(t, m, want)
 
 			// The overflow ran a catch-up (a second Synced), not a reconnect.
+			awaitSynced(t, m, 2)
 			if s, r, resets, _ := m.counts(); s < 2 || r != 0 || resets != 1 {
 				t.Fatalf("synced=%d resyncs=%d resets=%d: want a second Synced, no Resync, only the initial Reset", s, r, resets)
 			}

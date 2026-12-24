@@ -13,7 +13,7 @@ import (
 // live buffer holds (the default, 1024), committed while the watch is live but its consumer
 // is not reading, must not end the watch. It used to end with WatchResync within
 // milliseconds of the commit, having delivered nothing. Now every key arrives, and so does a
-// later change.
+// later change, in whatever order across keys the catch-up walks them.
 func TestWatchBigCommitDoesNotEndWatch(t *testing.T) {
 	t.Parallel()
 	d, err := Open(t.TempDir())
@@ -54,9 +54,13 @@ func TestWatchBigCommitDoesNotEndWatch(t *testing.T) {
 				}
 			case WatchResync:
 				r.resyncs++
+				return
 			case WatchUpsert:
+				// Wait for every key, not for "last": per-key order is all a watch promises,
+				// and a catch-up walks the shards in turn, so "last" can come before keys of
+				// the big commit that sit in a later shard.
 				r.seen[ev.Key] = true
-				if ev.Key == "last" {
+				if len(r.seen) == n+1 {
 					return
 				}
 			}
@@ -82,7 +86,7 @@ func TestWatchBigCommitDoesNotEndWatch(t *testing.T) {
 	select {
 	case r = <-got:
 	case <-time.After(30 * time.Second):
-		t.Fatal("the watch did not deliver the change after the big commit")
+		t.Fatal("the watch did not deliver every key of the big commit and the change after it")
 	}
 	if r.resyncs != 0 {
 		t.Fatalf("the watch ended with Resync after a %d-key commit", n)
@@ -91,5 +95,8 @@ func TestWatchBigCommitDoesNotEndWatch(t *testing.T) {
 		if !r.seen[fmt.Sprintf("k%d", i)] {
 			t.Fatalf("k%d of the %d-key commit was never delivered", i, n)
 		}
+	}
+	if !r.seen["last"] {
+		t.Fatal("the change after the big commit was never delivered")
 	}
 }

@@ -13,17 +13,33 @@ import (
 // watcher's buffer holds. The stream must stay open and carry every key, then the next
 // change; it used to end with WatchResync before delivering any of them.
 func TestWatchTableSurvivesBigCommit(t *testing.T) {
-	c, cleanup := catServerPair(t, ServeOptions{Privileged: true})
-	defer cleanup()
+	cat, openErr := db.OpenCatalog(t.TempDir())
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	s := NewServerCatalog(cat)
+	defer cat.Close()
+	defer s.Close()
+	connect := func() *Client {
+		cconn, sconn := netPipe()
+		go func() { _ = s.ServeConnOpts(sconn, ServeOptions{Privileged: true}) }()
+		return NewClient(cconn)
+	}
+	// The writes go over a connection of their own. One goroutine reads every frame of a
+	// connection, so a call made on the watch's connection while nothing reads the watch
+	// waits behind its frames forever.
+	c, writer := connect(), connect()
+	defer c.Close()
+	defer writer.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := c.CreateTable(ctx, "jobs"); err != nil {
+	if err := writer.CreateTable(ctx, "jobs"); err != nil {
 		t.Fatal(err)
 	}
 	write := func(keys ...string) {
 		t.Helper()
-		tx, err := c.BeginTable(ctx, "jobs")
+		tx, err := writer.BeginTable(ctx, "jobs")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,8 +73,10 @@ func TestWatchTableSurvivesBigCommit(t *testing.T) {
 	write(keys...) // nothing reads events meanwhile
 	write("last")
 
+	// Read until every key has arrived, not until "last": per-key order is all a watch
+	// promises, and a catch-up walks the shards in turn, so "last" can come first.
 	seen := map[string]bool{}
-	for !seen["last"] {
+	for len(seen) < n+1 {
 		ev, ok := nextWatchEvent(t, events)
 		if !ok {
 			t.Fatalf("stream closed after %d of %d keys", len(seen), n)
@@ -70,7 +88,7 @@ func TestWatchTableSurvivesBigCommit(t *testing.T) {
 			seen[ev.Key] = true
 		}
 	}
-	for _, k := range keys {
+	for _, k := range append(keys, "last") {
 		if !seen[k] {
 			t.Fatalf("%s was never delivered", k)
 		}
