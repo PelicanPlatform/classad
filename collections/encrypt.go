@@ -323,16 +323,17 @@ func (c *Collection) SetEncryptedAttrs(attrs []string) error {
 	c.narrowSealMarkerLocked(next)
 	prev := c.encryptedAttrs()
 	c.encAttrs.Store(&encSetHolder{set: next})
-	c.sealMarkerMu.Unlock()
 	for name := range next {
 		if _, had := prev[name]; !had {
 			// Widened: records written before now may hold this attribute in the clear, and a
 			// computed value derived from it. Bumped after the store, so a reader that sees the new
-			// generation also sees the set that caused it.
+			// generation also sees the set that caused it; and under sealMarkerMu, so a migration
+			// certifying its pass under the same lock sees the widen (see certifySealMigration).
 			c.sealGen.Add(1)
 			break
 		}
 	}
+	c.sealMarkerMu.Unlock()
 	return nil
 }
 
