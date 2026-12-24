@@ -226,24 +226,6 @@ func (c *Collection) keylessHidesAny(names ...string) bool {
 	return false
 }
 
-// anySealedAttr reports whether any of the interned attribute ids this collection just streamed names an
-// attribute it would seal. Used to defer a streaming ingest to the sealing path for that ad only (see
-// encodeOld); the id set is one ad's worth.
-func (c *Collection) anySealedAttr(seen map[uint32]struct{}) bool {
-	for id := range seen {
-		name, ok := c.intern.Name(id)
-		if !ok {
-			// An id whose name will not resolve cannot be checked, so it is treated as sealable: a
-			// wrong guess here stores a secret in the clear.
-			return true
-		}
-		if c.shouldEncrypt(name) {
-			return true
-		}
-	}
-	return false
-}
-
 // sealCopyPending reports whether the store may still hold a value the sealing policy names stored
 // unsealed: it seals, and no seal migration has certified it clean under the current policy (see
 // MigrateSealedAttrs). While it does, the paths that copy stored records forward without re-encoding
