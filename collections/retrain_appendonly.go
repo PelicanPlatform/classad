@@ -364,6 +364,7 @@ func (c *Collection) resealSegmentsFiltered(sh *shard, srcs []*segment, targetCo
 		newseg = s
 	}
 
+	newseg.droppedVersions = dropped > 0
 	// Pass 2: append the staged records in order.
 	for _, e := range entries {
 		if e.marker {

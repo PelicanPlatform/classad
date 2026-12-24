@@ -153,6 +153,10 @@ type segment struct {
 	minSeq uint64
 	maxSeq uint64
 	maxSup uint64
+	// droppedVersions is set on a segment a reseal built when it left superseded versions of
+	// its sources out. Publishing the segment reclaims them, so the swap raises the shard's
+	// gcFloor (see commitSegmentRewrite). False for every other segment.
+	droppedVersions bool
 
 	// zones is this sealed segment's per-attribute numeric [min,max] zone map (see
 	// zonemap.go / Options.ZoneAttrs), keyed by interned attr id. Nil for the active
