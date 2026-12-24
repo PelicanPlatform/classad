@@ -128,6 +128,11 @@ type WatchEvent struct {
 	// delivery-ordered -- two shards publish independently -- so a consumer that needs a
 	// non-decreasing version takes a running maximum. WatchWatermark is the value that is
 	// closed across every shard.
+	//
+	// A watch that fell behind and catches up in place (see WatchResync) is the other case
+	// for the running maximum: its catch-up events carry no stamp, and the WatchSynced that
+	// ends the catch-up carries the watermark, which can be below stamps the live phase
+	// already delivered.
 	Stamp uint64
 	// Reason says why a WatchReset was issued; WatchResetNone on every other kind.
 	Reason WatchResetReason
@@ -670,7 +675,12 @@ func (c *Collection) watchAs(ctx context.Context, cursor []byte, redact bool) (i
 	if c.hub == nil {
 		return nil, errors.New("collections: Watch requires Options.WatchHistory > 0")
 	}
-	return func(yield func(WatchEvent) bool) {
+	return func(consumer func(WatchEvent) bool) {
+		// A cancelled watch ends at its next event, in catch-up as in the live phase. A
+		// consumer that keeps ranging after its context ends (a server whose client went away
+		// drops what it is handed) would otherwise keep a watch that falls behind catching up
+		// for as long as writers outpace it.
+		yield := func(ev WatchEvent) bool { return ctx.Err() == nil && consumer(ev) }
 		w := c.hub.register(c.watchBuf)
 		defer func() { c.hub.deregister(w) }() // w is replaced when a lagging watch catches up
 
@@ -710,7 +720,7 @@ func (c *Collection) watchAs(ctx context.Context, cursor []byte, redact bool) (i
 			} else {
 				lagged = c.live(ctx, w, sReg, vec, yield, redact, parentSig)
 			}
-			if !lagged {
+			if !lagged || ctx.Err() != nil {
 				return
 			}
 			// The watcher's buffer overflowed: a commit published more events than it holds
@@ -798,6 +808,9 @@ func (c *Collection) watchSnapshot(redact bool) ([]uint64, map[string]map[string
 // overflowed (see watchHub.send), and false when ctx ended or the consumer stopped.
 func (c *Collection) live(ctx context.Context, w *watcher, sReg, vec []uint64, yield func(WatchEvent) bool, redact bool, parentSig map[string]map[string]string) bool {
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		if w.lagged.Load() {
 			return true
 		}
@@ -977,6 +990,9 @@ func (c *Collection) liveCoalesced(ctx context.Context, w *watcher, sReg, vec []
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		if w.lagged.Load() {
 			return flush()
 		}

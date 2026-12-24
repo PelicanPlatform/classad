@@ -278,3 +278,49 @@ func TestWatchSlowConsumerConverges(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// TestWatchCancelledEndsDespiteOverflow: once its ctx is cancelled a watch must end, even for
+// a consumer that keeps ranging and relies on ctx alone (a server whose client went away drops
+// what it is handed and keeps reading). Writers that overflow the watcher during every
+// catch-up -- buf+1 keys written at each Synced, deterministically -- must not keep it
+// catching up in place.
+func TestWatchCancelledEndsDespiteOverflow(t *testing.T) {
+	t.Parallel()
+	for _, coalesce := range []time.Duration{0, 5 * time.Millisecond} {
+		t.Run(fmt.Sprintf("coalesce=%s", coalesce), func(t *testing.T) {
+			t.Parallel()
+			const buf = 4
+			c := New(Options{Shards: 1, WatchHistory: 1024, WatchBuffer: buf, WatchCoalesce: coalesce})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			seq, err := c.Watch(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncedAfterCancel, round := 0, 0
+			for ev := range seq {
+				if ev.Kind != WatchSynced {
+					continue
+				}
+				if round > 0 {
+					syncedAfterCancel++
+				}
+				if syncedAfterCancel >= 50 {
+					break
+				}
+				cancel()
+				round++
+				b := make([]AdUpdate, 0, buf+1)
+				for i := 0; i < buf+1; i++ {
+					b = append(b, AdUpdate{Key: wkey(round*100 + i), Ad: mustAd(t, fmt.Sprintf(`[Id=%d; V=%d]`, i, round))})
+				}
+				if err := c.Update(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if syncedAfterCancel > 0 {
+				t.Fatalf("the watch ran %d catch-ups after its ctx was cancelled", syncedAfterCancel)
+			}
+		})
+	}
+}
