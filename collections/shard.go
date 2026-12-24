@@ -111,6 +111,16 @@ type shard struct {
 	// recorded. Guarded by mu.
 	gcFloor uint64
 
+	// collapsed remembers which of this shard's records are delta-chain collapses, so
+	// conflictSince does not take one for a write (see collapseseq.go). Guarded by mu.
+	collapsed collapseMemo
+	// retiredInChain is set once a read merged a delta chain through a version crash recovery
+	// retired at its own sequence (see chainHasRetired). Such a read can succeed stale, so from
+	// then on conflictSince stops mapping collapses. It is shared by every shard of a
+	// collection: a transaction's stale read of one key can decide its write to a key in
+	// another shard. Read through retiredSeen and set through markRetiredSeen.
+	retiredInChain *atomic.Bool
+
 	// leases protects paged reads' snapshots from reclamation for leaseFor after they are
 	// taken, read through leaseNow (seqlease.go). leaseFor <= 0 disables leasing. Set at
 	// construction.
@@ -314,9 +324,25 @@ func newShard(segSize int, onSync func()) *shard {
 		onSync:   onSync,
 		leaseFor: defaultSeqCursorLease,
 		leaseNow: time.Now,
+
+		retiredInChain: new(atomic.Bool),
 	}
 	sh.scond = sync.NewCond(&sh.smu)
 	return sh
+}
+
+// retiredSeen reports whether any read in the collection merged a delta chain through a retired
+// version (see shard.retiredInChain). A shard built without the flag answers true, which only
+// stops collapse mapping.
+func (sh *shard) retiredSeen() bool {
+	return sh.retiredInChain == nil || sh.retiredInChain.Load()
+}
+
+// markRetiredSeen records that a read merged a delta chain through a retired version.
+func (sh *shard) markRetiredSeen() {
+	if sh.retiredInChain != nil {
+		sh.retiredInChain.Store(true)
+	}
 }
 
 // allocSeg creates a new segment via the persistent factory if configured, else a
@@ -519,6 +545,7 @@ func (sh *shard) put(h uint64, key, ad []byte, seq uint64, codec Codec, hdrFlags
 		}
 		return
 	}
+	sh.collapsed.forget(key) // a collapse remembers itself again after this; see putCollapseLocked
 	head := sh.dirGet(h)
 	// Write the new record first: if segment allocation fails (persistent store,
 	// disk full), the key is left unchanged rather than superseded-with-no-successor.
@@ -580,6 +607,7 @@ func (sh *shard) del(h uint64, key []byte, seq uint64, codec Codec) (removed, pa
 	if sh.alloc != nil && !sh.writeDeleteMarker(seq, key, codec) {
 		return false, false
 	}
+	sh.collapsed.forget(key)
 	seg := sh.segs[old.seg]
 	seg.supersedeRec(old.off, seq)
 	if sh.alloc != nil {

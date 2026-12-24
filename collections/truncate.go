@@ -46,6 +46,7 @@ func (c *Collection) Truncate() {
 		sh.dropDeferredLocked()
 		sh.count = 0
 		sh.sysCount = 0
+		sh.collapsed.reset()
 		// Bump the commit sequence and floor so an older transaction snapshot cannot be
 		// applied over the truncated state (it conflicts), and new scans see the reset.
 		sh.commitSeq++

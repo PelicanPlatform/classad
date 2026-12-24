@@ -164,15 +164,57 @@ func (sh *shard) hasAt(h uint64, key []byte, s0 uint64) bool {
 // after s0 (recSeq > s0: an update or insert) or the s0-era version was superseded
 // after s0 (a later update or delete; delete leaves no new record, so the
 // supersede clause is what catches it). Caller holds at least the read lock.
-func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
-	hasLive, conflict := false, false
+//
+// A delta-chain collapse is not a modification: its record holds the value the key
+// already had. With mapCollapses, both tests therefore ask about the write a sequence
+// carries, which for a collapse is the write it rewrote (see collapseseq.go). That
+// write's sequence is remembered with the collapse rather than read off the record it
+// replaced, so a record gone since cannot hide a write.
+//
+// The caller passes mapCollapses false for a write whose transaction may have read
+// wrongly. A collapse supersedes the versions a reader at s0 resolves the key through --
+// the record it replaced, and the whole record that record's chain merges onto -- and
+// compaction, a reseal or a reclaim may then drop them, after which a read at s0 finds
+// the key absent or unreadable. A read that SUCCEEDS is sound whatever was dropped: a
+// chain that lost a version fails to merge rather than merging stale (see
+// deltaChainGap; once that check could not be trusted, no shard maps, see
+// shard.retiredInChain). So only a transaction with a suspect miss (Txn.suspectMiss), or
+// that scanned and could not tell, must still count collapses as writes. See
+// txnWrite.strict.
+func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64, mapCollapses bool) bool {
+	changed, hasLive := sh.changedSince(h, key, s0, mapCollapses)
+	if changed {
+		return true
+	}
+	// A currently-absent key whose snapshot predates the last compaction: its delete
+	// evidence may have been reclaimed, so we cannot prove it was not deleted after s0.
+	// Conservatively conflict (the caller retries with a fresh snapshot). A key with a
+	// live record is always decided exactly above, compaction notwithstanding.
+	return !hasLive && s0 < sh.gcFloor
+}
+
+// changedSince is conflictSince's walk over the key's records: whether any of them shows a
+// write after s0, and whether the key has a live record. Caller holds at least the read lock.
+func (sh *shard) changedSince(h uint64, key []byte, s0 uint64, mapCollapses bool) (changed, hasLive bool) {
+	conflict := false
+	var memo collapseVer
+	collapsed := false
+	if mapCollapses && !sh.retiredSeen() {
+		memo, collapsed = sh.collapsed.lookup(key)
+	}
+	logical := func(seq uint64) uint64 {
+		if collapsed {
+			return memo.logicalOf(seq)
+		}
+		return seq
+	}
 	// check applies the conflict test to one record; returns false to stop the scan.
 	check := func(seg *segment, off uint32) bool {
-		if recSeq(seg.data, off) > s0 {
+		if logical(recSeq(seg.data, off)) > s0 {
 			conflict = true
 			return false
 		}
-		if sup := recSuperseded(seg.data, off); sup != seqMax && sup > s0 {
+		if sup := recSuperseded(seg.data, off); sup != seqMax && logical(sup) > s0 {
 			conflict = true
 			return false
 		}
@@ -187,7 +229,7 @@ func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
 			break
 		}
 		if bytes.Equal(recKey(seg.data, l.off), key) && !check(seg, l.off) {
-			return true
+			return true, hasLive
 		}
 		l = recNext(seg.data, l.off)
 	}
@@ -195,17 +237,7 @@ func (sh *shard) conflictSince(h uint64, key []byte, s0 uint64) bool {
 	// versions live one per segment, so the chain walk above plus this cover them all
 	// (an overlap is harmless -- check is an idempotent predicate).
 	sh.forEachSealedRecord(key, h, check)
-	if conflict {
-		return true
-	}
-	// A currently-absent key whose snapshot predates the last compaction: its delete
-	// evidence may have been reclaimed, so we cannot prove it was not deleted after s0.
-	// Conservatively conflict (the caller retries with a fresh snapshot). A key with a
-	// live record is always decided exactly above, compaction notwithstanding.
-	if !hasLive && s0 < sh.gcFloor {
-		return true
-	}
-	return false
+	return conflict, hasLive
 }
 
 // txnWrite is one buffered write ready to apply, with its snapshot base for the
@@ -222,9 +254,17 @@ type txnWrite struct {
 	// so and readers can tell without decompressing it (see segment.deltaFlag).
 	delta bool
 	// raw records that ad is the wire bytes themselves rather than codec's output (rawFlag).
-	raw   bool
-	base  uint64 // snapshot S0: conflict if the key changed after this
-	adObj *classad.ClassAd
+	raw bool
+	// collapse marks a delta-chain collapse: a whole record of the key's current value, which
+	// later commits' conflict checks do not count as a write (see putCollapseLocked).
+	collapse bool
+	// strict makes the conflict check count a collapse as a write, because the transaction
+	// may have acted on a read that versions dropped after a collapse made wrong (see
+	// Txn.suspectMiss). Set for every write of such a transaction, not just the key read: a
+	// read of one key can decide a write to another. See conflictSince.
+	strict bool
+	base   uint64 // snapshot S0: conflict if the key changed after this
+	adObj  *classad.ClassAd
 	// buf is the originating buffered write, so ordered-index maintenance can materialize
 	// a wire-ingested ad on demand -- a collection with no ordered index never does.
 	buf *txnBuf
@@ -291,7 +331,7 @@ func (sh *shard) applyTxnLocked(ws []*txnWrite) (changed bool, seq uint64) {
 	for _, w := range ws {
 		if !fast {
 			conflictCheckCount.Add(1)
-			if sh.conflictSince(w.hash, w.key, w.base) {
+			if sh.conflictSince(w.hash, w.key, w.base, !w.strict) {
 				w.ok = false
 				continue
 			}
@@ -323,7 +363,7 @@ func (sh *shard) conflictPassLocked(ws []*txnWrite) []*txnWrite {
 	var bad []*txnWrite
 	for _, w := range ws {
 		conflictCheckCount.Add(1)
-		if sh.conflictSince(w.hash, w.key, w.base) {
+		if sh.conflictSince(w.hash, w.key, w.base, !w.strict) {
 			bad = append(bad, w)
 		}
 	}
@@ -352,6 +392,10 @@ func (sh *shard) applyOneLocked(w *txnWrite, seq uint64) bool {
 	if w.del {
 		removed, _ := sh.del(w.hash, w.key, seq, w.codec)
 		return removed
+	}
+	if w.collapse {
+		sh.putCollapseLocked(w, seq)
+		return true
 	}
 	sh.put(w.hash, w.key, w.ad, seq, w.codec, w.hdrFlags(), w.ct)
 	return true
@@ -425,6 +469,11 @@ type Txn struct {
 	// allOrNothing makes Commit atomic across every key it touches (Txn.SetAtomic).
 	// Off by default: the default commit applies each key independently.
 	allOrNothing bool
+	// missed names the keys a read at the snapshot did not find, or could not read; scanned
+	// records that the transaction scanned at its snapshot. See Txn.suspectMiss and
+	// txnWrite.strict. Writes alone never set them.
+	missed  map[string]struct{}
+	scanned bool
 	// redact is this transaction's entitlement to sealed values: a redacted transaction reads with no
 	// key, so a sealed attribute comes back undefined (see Collection.QueryRedacted). Set once at Begin
 	// and never changed, so every read through the transaction inherits it -- a per-read flag would let
@@ -458,6 +507,9 @@ type txnBuf struct {
 	// delta is not permissible it is here, once, that the stored ad is read and merged.
 	patch   *classad.ClassAd
 	removed []string
+	// collapse marks a write buffered by putCollapse. Any other write to the key replaces the
+	// buffer, and with it the mark.
+	collapse bool
 }
 
 // live reports whether this buffer holds an ad -- as an object OR as wire bytes not yet
@@ -700,6 +752,7 @@ func (tx *Txn) readStored(key []byte) (*classad.ClassAd, bool) {
 // readStoredWhy is readStored carrying the reason for a miss. See readFail.
 func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	if readStoredMissHook != nil && readStoredMissHook(key) {
+		tx.noteMiss(key)
 		return nil, false, failNotVisible // test-only: see readStoredMissHook
 	}
 	h := tx.c.h.Hash(key)
@@ -707,6 +760,7 @@ func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	s0 := tx.snapOf(idx)
 	stored, codec, dict, obj, ok, why := tx.c.shards[idx].getAtWhy(tx.c, h, key, s0, readWant(tx.redact))
 	if !ok {
+		tx.noteMiss(key)
 		return nil, false, why
 	}
 	// A merged delta chain arrives as the object it was encoded from; decoding the bytes back
@@ -717,6 +771,7 @@ func (tx *Txn) readStoredWhy(key []byte) (*classad.ClassAd, bool, readFail) {
 	}
 	ad, err := tx.c.decodeAdDictAs(dict, stored, codec, tx.redact)
 	if err != nil {
+		tx.noteMiss(key)
 		return nil, false, failDecode
 	}
 	return ad, true, failNone
@@ -734,7 +789,49 @@ func (tx *Txn) Has(key []byte) bool {
 	}
 	h := tx.c.h.Hash(key)
 	idx := tx.c.shardOf(key, h)
-	return tx.c.shards[idx].hasAt(h, key, tx.snapOf(idx))
+	if !tx.c.shards[idx].hasAt(h, key, tx.snapOf(idx)) {
+		tx.noteMiss(key)
+		return false
+	}
+	return true
+}
+
+// noteMiss records that a read of key at the snapshot came back empty. See Txn.missed.
+func (tx *Txn) noteMiss(key []byte) {
+	if tx.missed == nil {
+		tx.missed = make(map[string]struct{})
+	}
+	tx.missed[string(key)] = struct{}{}
+}
+
+// suspectMiss reports whether a read this transaction missed may have been wrong. A key absent
+// at the snapshot, or unreadable there for a reason of its own, has nothing written after it. A
+// miss caused by versions dropped since the snapshot does: only a superseded version is dropped,
+// and what superseded it came after the snapshot -- a record, still there because the key's newest
+// record is never dropped, or a delete, whose stamp can go with the record but which leaves the key
+// absent now too, so the read was not wrong about the present. Each missed key's records are
+// therefore checked with collapses counted as writes (and without conflictSince's gcFloor clause,
+// which is about absent keys), and any one with something after the snapshot makes every write of
+// the transaction strict. A partial read of a chained child counts as well: the parent's miss is
+// recorded here.
+func (tx *Txn) suspectMiss() bool {
+	for k := range tx.missed {
+		key := []byte(k)
+		h := tx.c.h.Hash(key)
+		idx := tx.c.shardOf(key, h)
+		s0, ok := tx.snap[idx]
+		if !ok {
+			return true
+		}
+		sh := tx.c.shards[idx]
+		sh.mu.RLock()
+		changed, _ := sh.changedSince(h, key, s0, false)
+		sh.mu.RUnlock()
+		if changed {
+			return true
+		}
+	}
+	return false
 }
 
 // putWireAd buffers a whole record the caller already holds in encoded form, skipping the
@@ -753,6 +850,14 @@ func (tx *Txn) putWireAd(key, enc []byte, ad *classad.ClassAd, decode func([]byt
 	tx.writes[string(key)] = &txnBuf{
 		key: append([]byte(nil), key...), wire: enc, ad: ad, decodeWireFn: decode,
 	}
+}
+
+// putCollapse is putWireAd for a delta-chain collapse: enc is key's current value, read at this
+// transaction's snapshot and encoded whole. It commits only if the key is unchanged since, like
+// any write, and once committed it is not a change to the key for anyone else's commit.
+func (tx *Txn) putCollapse(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error)) {
+	tx.putWireAd(key, enc, ad, decode)
+	tx.writes[string(key)].collapse = true
 }
 
 // PatchAttrs buffers a change to key expressed ONLY as the attributes it changes -- the whole
@@ -973,7 +1078,7 @@ func (tx *Txn) Commit() CommitResult {
 		}
 		h := tx.c.h.Hash(b.key)
 		idx := tx.c.shardOf(b.key, h)
-		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b}
+		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b, collapse: b.collapse}
 		w.codec = tx.c.currentCodec() // a delete's marker allocates a segment with it if it must
 		if !b.del {
 			// Refused before anything below runs: encoding a delta advances the key's chain in the
@@ -1024,6 +1129,14 @@ func (tx *Txn) Commit() CommitResult {
 			w.raw = f != 0
 		}
 		byShard[idx] = append(byShard[idx], w)
+	}
+	// After every write is encoded, because composing a patch reads at the snapshot too.
+	if tx.scanned || tx.suspectMiss() {
+		for _, ws := range byShard {
+			for _, w := range ws {
+				w.strict = true
+			}
+		}
 	}
 	// Phase 1: apply each touched shard's writes under its own lock (fast; disjoint locks).
 	commits := make([]shardCommit, 0, len(byShard))

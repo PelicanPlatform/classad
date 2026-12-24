@@ -714,7 +714,25 @@ func (sh *shard) chainVersions(key []byte, h, s0 uint64) ([]deltaVer, int, readF
 		deltaChainGapsUnclosed.Add(1)
 		return nil, -1, failDeltaChainGap
 	}
+	if !sh.retiredSeen() && chainHasRetired(vers[base:]) {
+		sh.markRetiredSeen()
+	}
 	return vers, base, failNone
+}
+
+// chainHasRetired reports whether a chain that passed deltaChainGap did so by skipping a version
+// recovery retired at its own sequence that is not a duplicate of the next one. Such a version says
+// nothing about its successor, so the gap check cannot tell whether one was dropped after it -- by a
+// reseal or a time-travel reclaim of a chain a collapse has superseded -- and the merge may be
+// stale. See shard.retiredInChain.
+func chainHasRetired(vers []deltaVer) bool {
+	for i := 0; i+1 < len(vers); i++ {
+		v := vers[i]
+		if recSuperseded(v.seg.data, v.off) == v.seq && vers[i+1].seq != v.seq {
+			return true
+		}
+	}
+	return false
 }
 
 // headVisible reports whether the newest of a key's sorted versions is live at s0. Versions that
@@ -1452,7 +1470,7 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 		if collapseRaceHook != nil {
 			collapseRaceHook(key)
 		}
-		tx.putWireAd(key, merged, mergedAd, c.decodeWireAd)
+		tx.putCollapse(key, merged, mergedAd, c.decodeWireAd)
 		n++
 		nbytes += len(merged)
 		if n >= maxCollapseBatch || nbytes >= maxCollapseBatchBytes {

@@ -1019,8 +1019,10 @@ func New(opts Options) *Collection {
 		codec = identityCodec{}
 	}
 	shards := make([]*shard, n)
+	retired := new(atomic.Bool) // shard.retiredInChain, one for the collection
 	for i := range shards {
 		shards[i] = newShard(segSize, opts.CommitSync)
+		shards[i].retiredInChain = retired
 		shards[i].appendOnly = opts.AppendOnly
 		if opts.SeqCursorLease != 0 {
 			shards[i].leaseFor = opts.SeqCursorLease
