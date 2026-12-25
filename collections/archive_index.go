@@ -133,25 +133,113 @@ func writeSidecarIndex(path string, si *segIndex) error {
 // anonymous region (an in-memory one), so the same immutable index representation serves
 // both tiers.
 func buildSidecarIndex(si *segIndex) ([]byte, error) {
-	b := make([]byte, 0, 256)
+	return buildSidecarIndexMode(si, false)
+}
+
+// buildSidecarIndexReleasing is buildSidecarIndex for a caller that discards si afterwards: each
+// posting bitmap is dropped from si as soon as it is written, so the collector can reclaim the
+// postings while the bytes that replace them are still being written. Without it the whole
+// in-RAM index and its serialized form were live together -- for a 400k-record segment with a
+// full-text index, the larger part of a rewrite's peak heap. si must not be used afterwards
+// except for what the serializer itself reads (keys and stats).
+func buildSidecarIndexReleasing(si *segIndex) ([]byte, error) {
+	return buildSidecarIndexMode(si, true)
+}
+
+// sidecarAppender appends whatever is written to it to *b, so a bitmap serializes straight into
+// the sidecar buffer rather than into a temporary that is then copied.
+type sidecarAppender struct{ b *[]byte }
+
+func (w sidecarAppender) Write(p []byte) (int, error) {
+	*w.b = append(*w.b, p...)
+	return len(p), nil
+}
+
+// sidecarSizeHint estimates the serialized size of si, so the buffer is allocated once instead of
+// grown by copying: at hundreds of MiB, each growth briefly holds the old and new buffers both.
+// The bitmaps are counted exactly; keys, stats and directories are estimated, with slack.
+func sidecarSizeHint(si *segIndex) int {
+	n := 1 << 10
+	bm := func(b *roaring.Bitmap) {
+		n += 4
+		if b != nil {
+			n += int(b.GetSerializedSizeInBytes())
+		} else {
+			n += 8
+		}
+	}
+	bm(si.all)
+	for _, cp := range si.cat {
+		for k, b := range cp.post {
+			bm(b)
+			n += 2*len(k) + 24
+		}
+		for k, b := range cp.exact {
+			bm(b)
+			n += len(k) + 12
+		}
+		bm(cp.exc)
+		bm(cp.posted)
+		if cp.stats.bloom != nil {
+			n += 8 * len(cp.stats.bloom.bits)
+		}
+		n += 4 << 10
+	}
+	for _, vp := range si.val {
+		for _, b := range vp.post {
+			bm(b)
+			n += 12
+		}
+		bm(vp.exc)
+		bm(vp.posted)
+		n += 4 << 10
+	}
+	for _, cp := range si.comp {
+		for k, b := range cp.post {
+			bm(b)
+			n += len(k) + 12
+		}
+		bm(cp.exc)
+	}
+	for _, tp := range si.text {
+		for k, b := range tp.post {
+			bm(b)
+			n += len(k) + 16
+		}
+		bm(tp.exc)
+	}
+	return n + n/8
+}
+
+func buildSidecarIndexMode(si *segIndex, release bool) ([]byte, error) {
+	b := make([]byte, 0, sidecarSizeHint(si))
 	b = appendU32(b, sidecarMagic)
 	b = appendU16(b, sidecarVersion)
 	metaOffPos := len(b)
 	b = appendU32(b, 0) // metaOff placeholder; bitmaps region begins here (offset 10)
 
 	// emit appends a length-prefixed bitmap to the bitmaps region and returns its
-	// absolute file offset.
+	// absolute file offset. The bytes are exactly MarshalBinary's, written in place.
 	emit := func(bm *roaring.Bitmap) (uint32, error) {
 		if bm == nil {
 			bm = roaring.New()
 		}
-		p, err := bm.MarshalBinary()
-		if err != nil {
+		off := uint32(len(b))
+		b = appendU32(b, uint32(bm.GetSerializedSizeInBytes()))
+		start := len(b)
+		if _, err := bm.WriteTo(sidecarAppender{&b}); err != nil {
 			return 0, err
 		}
-		off := uint32(len(b))
-		b = appendBytes(b, p)
+		if uint64(len(b)-start) != bm.GetSerializedSizeInBytes() {
+			return 0, fmt.Errorf("collections: bitmap serialized to %d bytes, expected %d", len(b)-start, bm.GetSerializedSizeInBytes())
+		}
 		return off, nil
+	}
+	// drop releases a posting once it is written, in release mode.
+	drop := func(m map[string]*roaring.Bitmap, k string) {
+		if release {
+			m[k] = nil
+		}
 	}
 
 	allOff, err := emit(si.all)
@@ -188,6 +276,7 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 				return nil, err
 			}
 			foldedOff[k] = bmOffs[i]
+			drop(cp.post, k)
 		}
 		// Exact-case run for =?=/=!=. A case-uniform bucket (in exactCase) reuses its
 		// folded bitmap offset -- no duplicate payload on disk; a mixed-case bucket
@@ -216,6 +305,7 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 				if emitErr != nil {
 					return nil, emitErr
 				}
+				drop(cp.exact, e)
 				exPairs = append(exPairs, exPair{e, off})
 			}
 		}
@@ -249,6 +339,9 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 		for i, k := range keys {
 			if bmOffs[i], err = emit(vp.post[k]); err != nil {
 				return nil, err
+			}
+			if release {
+				vp.post[k] = nil
 			}
 		}
 		excOff, err := emit(vp.exc)
@@ -286,6 +379,7 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 			if bmOffs[i], emitErr = emit(cp.post[k]); emitErr != nil {
 				return nil, emitErr
 			}
+			drop(cp.post, k)
 		}
 		excOff, offErr := emit(cp.exc)
 		if offErr != nil {
@@ -296,7 +390,7 @@ func buildSidecarIndex(si *segIndex) ([]byte, error) {
 	sort.Slice(compBlks, func(i, j int) bool { return compBlks[i].spec.key < compBlks[j].spec.key })
 
 	// Full-text postings (v13), into the bitmaps region with the rest.
-	textBlks, textErr := emitTextBlocks(si, emit)
+	textBlks, textErr := emitTextBlocks(si, emit, release)
 	if textErr != nil {
 		return nil, textErr
 	}

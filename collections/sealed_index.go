@@ -347,7 +347,7 @@ func (c *Collection) reindexSealed(sh *shard, seg *segment, spec *indexSpec) boo
 	}
 	c.rezoneSealed(sh, seg)
 	if seg.persistent {
-		return c.reindexSealedFile(sh, seg, si)
+		return c.reindexSealedFile(sh, seg, si, true) // si is ours alone: release postings as written
 	}
 	return c.reindexSealedAnon(sh, seg, si)
 }
@@ -377,12 +377,15 @@ func (c *Collection) rezoneSealed(sh *shard, seg *segment) {
 // key index) and swaps the whole mapping. The key index is rebuilt from the same immutable
 // bytes, so it is byte-identical to the one being replaced -- it is regenerated rather than
 // copied out of the live mapping so the new container is self-contained.
-func (c *Collection) reindexSealedFile(sh *shard, seg *segment, si *segIndex) bool {
+//
+// release says si belongs to this call alone (see buildSidecarIndexReleasing); a caller that keeps
+// si as the segment's in-RAM index when the rewrite fails passes false.
+func (c *Collection) reindexSealedFile(sh *shard, seg *segment, si *segIndex, release bool) bool {
 	path := snapshotPath(seg)
 	if path == "" {
 		return false
 	}
-	attrBlob, err := buildSidecarIndex(si)
+	attrBlob, err := buildSidecarIndexMode(si, release)
 	if err != nil {
 		return false
 	}

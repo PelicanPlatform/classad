@@ -138,7 +138,7 @@ func (c *Collection) Reindex() {
 					// so writing through it would leave this index on the heap for the life of
 					// the process and rebuild it from every record at every open. Rewrite the
 					// sidecar with the attribute section instead.
-					c.reindexSealedFile(sh, t.seg, si)
+					c.reindexSealedFile(sh, t.seg, si, false) // si stays on the segment if this fails
 				} else if persistent {
 					c.sealSegmentIndex(t.seg, si)
 				} else {
