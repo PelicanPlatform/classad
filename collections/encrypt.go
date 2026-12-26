@@ -229,10 +229,11 @@ func (c *Collection) keylessHidesAny(names ...string) bool {
 // sealCopyPending reports whether the store may still hold a value the sealing policy names stored
 // unsealed: it seals, and no seal migration has certified it clean under the current policy (see
 // MigrateSealedAttrs). While it does, the paths that copy stored records forward without re-encoding
-// them -- the seal-time collapse's splice, compaction's wire-level re-intern, a keyless patch's
-// composition -- check each record they copy and seal such a value on the way rather than carry it
-// into a segment the migration may already have examined. Once the store is certified this is two
-// atomic loads, and they copy as they always have.
+// them -- the seal-time collapse's splice, a mutable store's compaction re-interning at the wire
+// level, a keyless patch's composition -- check each record they copy and seal such a value on the way
+// rather than carry it into a segment the migration may already have examined. Once the store is
+// certified this is two atomic loads, and they copy as they always have. An append-only store's
+// compaction, and a record any compaction cannot decode, still copy as they are.
 func (c *Collection) sealCopyPending() bool {
 	return c.SealsValues() && c.sealCleanGen.Load() != int64(c.sealGen.Load())
 }
@@ -302,9 +303,11 @@ func (c *Collection) EncryptedAttrNames() []string {
 // The named attributes' values must not refer to other attributes; see
 // Options.EncryptedAttrs.
 // New records use the new set immediately; existing records keep their prior form until
-// MigrateSealedAttrs rewrites them. Until that migration certifies the store clean, the paths that
-// copy records forward (the collapse, compaction, a keyless patch) seal such a value in each record
-// they copy; once it has, they copy stored values as they are.
+// MigrateSealedAttrs rewrites them. Until that migration certifies the store clean, the delta
+// collapse, a keyless patch, and a compaction of a mutable store (which re-interns what it copies) seal
+// such a value in each record they copy; once it has, they copy stored values as they are. A
+// compaction of an append-only store copies stored values as they are either way, as does any
+// compaction for a record it cannot decode; compaction holds maintMu, so it never runs during a pass.
 // The migration's marker records the set it ran under, so the next pass after a change runs it.
 // Reads not entitled to sealed values withhold every attribute the set names from the moment it
 // is installed, whatever form a record stores it in (see hidesClearSealed).
