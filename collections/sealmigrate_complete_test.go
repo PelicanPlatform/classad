@@ -1,6 +1,8 @@
 package collections
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -317,5 +319,157 @@ func TestMigrateSealedAttrsRecheckFindsAWriteCommittedDuringThePass(t *testing.T
 	}
 	if s, _ := ad.EvaluateAttr("SecretX").StringValue(); s != marker {
 		t.Fatalf("SecretX = %q after the migration", s)
+	}
+}
+
+// segmentsCarryingDictBelow names the segments whose trailer carries a copy of a dictionary with an id
+// below id.
+func segmentsCarryingDictBelow(c *Collection, id uint32) []string {
+	var out []string
+	for si, sh := range c.shards {
+		sh.mu.RLock()
+		for _, sg := range sh.segs {
+			if sg != nil && sg.used > 0 && segCarriesDictBelow(sg, id) {
+				out = append(out, fmt.Sprintf("shard %d segment %d", si, sg.id))
+			}
+		}
+		sh.mu.RUnlock()
+	}
+	return out
+}
+
+// The dictionary replica census takes no maintMu, so while the pass runs it can copy a dictionary the
+// pass is retiring into a segment's trailer, including one the pass has already rewritten. The pass
+// must not report Complete with such a copy left.
+func TestMigrateSealedAttrsIncompleteWhileARetiredDictionaryIsCopied(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	// Segments large enough to carry a trained dictionary in their trailer (replicaSizeRatio).
+	opts := Options{Shards: 1, Dir: t.TempDir(), SegmentSize: 1 << 20, DeltaMax: 16}
+	pre, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for b := range 3 {
+		batch := make([]AdUpdate, 0, 1000)
+		for j := range 1000 {
+			i := b*1000 + j
+			batch = append(batch, AdUpdate{Key: []byte(fmt.Sprintf("%d.0", i)), Ad: mustAd(t, fmt.Sprintf(
+				`[ClusterId=%d; JobStatus=1; Owner="u%d"; Cmd="/bin/sleep"; Args="%d %d"; ClaimId="ClaimIdDictCopyFixture-%d"]`,
+				i, i%7, i*7919, i*104729, i))})
+		}
+		if err = pre.Update(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = pre.RetrainDict(1000); err != nil {
+		t.Fatal(err)
+	}
+	if err = pre.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, opts.DataKey = deriveDataKey(t)
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	var retiredBelow uint32
+	var carriers []string
+	fired := false
+	sealMigrateHook = func(stage string) {
+		if stage != "resealed" || fired {
+			return
+		}
+		fired = true
+		if prog := c.loadSealProgress(); prog != nil {
+			retiredBelow = prog.RetiredBelow
+		}
+		// Enough incompressible writes to roll the active segment, so a segment the job list does
+		// not name is sealed with room in its trailer.
+		sh := c.shards[0]
+		sh.mu.RLock()
+		var before uint32
+		for _, sg := range sh.segs {
+			if sg != nil && sg.id > before {
+				before = sg.id
+			}
+		}
+		sh.mu.RUnlock()
+		for i := range 12 {
+			pad := make([]byte, 50_000)
+			if _, err := rand.Read(pad); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := c.Put([]byte(fmt.Sprintf("big.%d", i)), mustAd(t, fmt.Sprintf(`[Owner="b"; Pad=%q]`, hex.EncodeToString(pad)))); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		// Then what the replica census does when it finds a dictionary below its copy target: put
+		// a copy in the newest sealed segment. Placed directly, since whether the census still
+		// needs a copy depends on what earlier censuses placed.
+		var dst *segment
+		sh.mu.RLock()
+		for _, sg := range sh.segs {
+			if sg != nil && sg != sh.act && sg.id > before && sg.used > 0 && (dst == nil || sg.id > dst.id) {
+				dst = sg
+			}
+		}
+		var path string
+		var used int
+		if dst != nil {
+			path, used = dst.path, dst.used
+		}
+		sh.mu.RUnlock()
+		if dst == nil {
+			t.Error("the writes sealed no segment")
+			return
+		}
+		for id := uint32(1); id < retiredBelow; id++ {
+			c.dicts.mu.Lock()
+			pin := c.dicts.pins[id]
+			c.dicts.mu.Unlock()
+			if pin == nil {
+				continue
+			}
+			if err := addDictReplica(path, used, id, pin.loaded()); err != nil {
+				t.Errorf("copying dictionary %d: %v", id, err)
+				return
+			}
+			noteCarried(sh, dst, id)
+		}
+		carriers = segmentsCarryingDictBelow(c, retiredBelow)
+	}
+	defer func() { sealMigrateHook = nil }()
+	found0 := migrateRetiredDictAfterPass.Load()
+	r := c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 1})
+	sealMigrateHook = nil
+	t.Logf("pass: %+v", r)
+	if retiredBelow == 0 {
+		t.Fatal("the pass retired no dictionary, so this proves nothing")
+	}
+	carriers = segmentsCarryingDictBelow(c, retiredBelow)
+	if len(carriers) == 0 {
+		t.Fatal("the census left no retired dictionary copy, so this proves nothing")
+	}
+	if r.Complete {
+		t.Fatalf("the pass reported Complete with a retired dictionary copied into %v", carriers)
+	}
+	if migrateRetiredDictAfterPass.Load() == found0 {
+		t.Error("the pass's check after its rewrites did not find the copy")
+	}
+	for i := 0; ; i++ {
+		if i == 3 {
+			t.Fatalf("no follow-up pass completed; carriers %v", segmentsCarryingDictBelow(c, retiredBelow))
+		}
+		if c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 1}).Complete {
+			break
+		}
+	}
+	if left := segmentsCarryingDictBelow(c, retiredBelow); len(left) > 0 {
+		t.Errorf("a completed pass left retired dictionary copies in %v", left)
 	}
 }

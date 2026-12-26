@@ -223,7 +223,7 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 	prog := newSealMigrateProgress(opts.ReportProgress, c.dir, len(jobs))
 	// covered is every segment the pass examined or wrote: the job list, and each rewrite it
 	// installed. Anything else in a shard afterwards came into being while the pass ran and is
-	// checked before the marker is written (see unsealedOutsidePass).
+	// checked before the marker is written (see leftOutsidePass).
 	covered := make(map[*segment]struct{}, 2*len(jobs))
 	for _, j := range jobs {
 		covered[j.src] = struct{}{}
@@ -281,8 +281,7 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 	// do, holding off compaction and every other maintenance step meanwhile. The next pass converges
 	// because, until the marker is written, the copy paths seal what they carry (see
 	// sealCopyPending), so writes during it add nothing unsealed for it to find.
-	if complete && c.unsealedOutsidePass(covered) {
-		migrateUnsealedAfterPass.Add(1)
+	if complete && c.leftOutsidePass(covered, retiring, retiredBelow) {
 		complete = false
 	}
 
@@ -326,34 +325,79 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 }
 
 // migrateUnsealedAfterPass counts seal migration passes that found a value left unsealed in a segment
-// created while the pass ran, and so did not report Complete (see unsealedOutsidePass).
+// created while the pass ran, and so did not report Complete (see leftOutsidePass).
 var migrateUnsealedAfterPass atomic.Int64
 
-// unsealedOutsidePass reports whether any segment not in covered -- the active segment that replaced
-// the one the pass retired, and any sealed since -- holds a value the policy seals stored unsealed.
+// migrateRetiredDictAfterPass counts seal migration passes that found a segment on, or carrying a copy
+// of, a dictionary the pass retires once it was done rewriting, and so did not report Complete (see
+// leftOutsidePass).
+var migrateRetiredDictAfterPass atomic.Int64
+
+// leftOutsidePass reports whether the store still holds something the pass exists to remove that its
+// job list did not cover. covered is every segment the pass examined or wrote.
 //
-// Each shard is checked under its lock, and a shard found clean stays clean until the marker is
-// written: a new value is sealed when it is encoded, and a copy within the shard has only sealed
-// sources to copy from. A widen of the policy in the meantime is caught by the generation check in
-// certifySealMigration.
-func (c *Collection) unsealedOutsidePass(covered map[*segment]struct{}) bool {
+//   - A segment not in covered -- the active segment that replaced the one the pass retired, and any
+//     sealed since -- holding a value the policy seals stored unsealed, or written under a dictionary
+//     the pass retires.
+//   - Any segment whose trailer carries a copy of a dictionary the pass retires. The dictionary replica
+//     census (ensureDictReplicas) takes no maintMu, so it can add one while the pass runs, to a
+//     segment the pass has already examined as easily as to a new one. The archive's pass makes the
+//     same test of every segment (sealMigrationComplete).
+//
+// The dictionary tests read lists the shard lock guards and are cheap, so they run under it. The walk
+// for unsealed values does not: it decompresses every record written during the pass, and a writer
+// queued on the lock would stall the shard behind it. The segments to walk are pinned, and each one's
+// extent read, under the lock, then walked off it. Records appended to the active segment after its
+// extent was read are not walked, and need not be: when every record up to then holds nothing unsealed,
+// a later record is either a new value, sealed when it is encoded (freshSealBody covers one encoded
+// before a widen), or a copy, and while the store is not certified the copy paths seal what they carry
+// (sealCopyPending). A widen in the meantime is caught by the generation check in certifySealMigration.
+func (c *Collection) leftOutsidePass(covered map[*segment]struct{}, retiring bool, retiredBelow uint32) bool {
+	type walk struct {
+		seg  *segment
+		upto int
+	}
 	for _, sh := range c.shards {
-		hit := false
+		var walks []walk
+		dict := false
 		sh.mu.RLock()
 		for _, s := range sh.segs {
 			if s == nil || s.used == 0 {
 				continue
 			}
+			if retiring && segCarriesDictBelow(s, retiredBelow) {
+				dict = true
+				break
+			}
 			if _, ok := covered[s]; ok {
 				continue
 			}
-			if c.segmentHasUnsealedValue(s, s.used) {
-				hit = true
+			if c.onRetiredDict(s, retiring, retiredBelow) {
+				dict = true
 				break
 			}
+			s.pin() // documented as "called under the shard read lock"
+			walks = append(walks, walk{seg: s, upto: s.used})
 		}
 		sh.mu.RUnlock()
-		if hit {
+		unsealed := false
+		if !dict {
+			for _, w := range walks {
+				if c.segmentHasUnsealedValue(w.seg, w.upto) {
+					unsealed = true
+					break
+				}
+			}
+		}
+		for _, w := range walks {
+			w.seg.unpin()
+		}
+		switch {
+		case dict:
+			migrateRetiredDictAfterPass.Add(1)
+			return true
+		case unsealed:
+			migrateUnsealedAfterPass.Add(1)
 			return true
 		}
 	}
