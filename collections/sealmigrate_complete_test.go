@@ -105,9 +105,11 @@ func migrateUntilComplete(t *testing.T, c *Collection, dir, marker string, limit
 
 // Writes that land while the pass rewrites can roll the active segment the pass has just retired, and
 // the seal-time collapse that follows writes each collapsed record into the new active segment, which
-// was not in the pass's job list. A collapse of a chain whose base was written before sealing copies
-// that base's unsealed ClaimId into it. The pass must not report Complete over it.
-func TestMigrateSealedAttrsIncompleteWhenWritesRollASegment(t *testing.T) {
+// was not in the pass's job list. A collapse of a chain whose base was written before sealing would
+// copy that base's unsealed ClaimId into it. Either the collapse seals the copy (sealCopyPending) or the
+// pass's check of the segments outside its job list finds it and the pass reports incomplete; whichever
+// does, no pass reports Complete with a value left unsealed, and the store ends with none.
+func TestMigrateSealedAttrsLeavesNothingUnsealedWhenWritesRollASegment(t *testing.T) {
 	if !mmapSupported {
 		t.Skip("persistence is unix-only")
 	}
@@ -255,5 +257,65 @@ func TestCertifySealMigrationRefusesAfterAWiden(t *testing.T) {
 	}
 	if !c.certifySealMigration(stamp, c.sealGen.Load()) {
 		t.Error("did not certify a pass under the current generation")
+	}
+}
+
+// A write encoded before the policy is widened, committed while the pass runs, lands unsealed in the
+// active segment that replaced the one the pass retired. No copy path is involved and the policy did not
+// change during the pass, so the check of the segments outside the job list is what finds it. The
+// apply-time check (freshSealBody) would seal the write as it lands, so it is turned off here to reach
+// the pass's own check.
+func TestMigrateSealedAttrsRecheckFindsAWriteCommittedDuringThePass(t *testing.T) {
+	if !mmapSupported {
+		t.Skip("persistence is unix-only")
+	}
+	applyResealDisabled.Store(true)
+	defer applyResealDisabled.Store(false)
+	dir := t.TempDir()
+	opts := writeUnsealedStore(t, dir, "UnsealedClaimRecheckFixture", 50, 8)
+	c, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	const marker = "UnsealedSecretRecheckMarker"
+	tx := c.Begin()
+	if !tx.PutOld([]byte("late"), "Owner = \"a\"\nSecretX = \""+marker+"\"\n") {
+		t.Fatal("PutOld refused a well-formed ad")
+	}
+	if err := c.SetEncryptedAttrs([]string{"SecretX"}); err != nil {
+		t.Fatal(err)
+	}
+	fired := false
+	sealMigrateHook = func(stage string) {
+		if stage != "resealed" || fired {
+			return
+		}
+		fired = true
+		if res := tx.Commit(); len(res.Conflicts) > 0 || len(res.Unapplied) > 0 {
+			t.Errorf("commit: %+v", res)
+		}
+	}
+	defer func() { sealMigrateHook = nil }()
+	found0 := migrateUnsealedAfterPass.Load()
+	r := c.MigrateSealedAttrsWith(MigrateSealedOptions{Workers: 1})
+	sealMigrateHook = nil
+	if !fired {
+		t.Fatal("the hook never fired")
+	}
+	checkCompleteMeansSealed(t, c, dir, marker, r, "first pass")
+	if r.Complete {
+		t.Fatal("the pass reported Complete over a value committed unsealed while it ran")
+	}
+	if migrateUnsealedAfterPass.Load() == found0 {
+		t.Error("the check of the segments outside the job list did not find the value")
+	}
+	migrateUntilComplete(t, c, dir, marker, 3)
+	ad, ok := c.Get([]byte("late"))
+	if !ok {
+		t.Fatal("late missing after the migration")
+	}
+	if s, _ := ad.EvaluateAttr("SecretX").StringValue(); s != marker {
+		t.Fatalf("SecretX = %q after the migration", s)
 	}
 }
