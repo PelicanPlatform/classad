@@ -202,20 +202,23 @@ type deferredEvent struct {
 //
 // Persistent append-only shards only; callers route anything else through commitOne.
 func (sh *shard) commitDeferred(p pendingPut) {
-	rl := recordLen(len(p.key), len(p.ad))
 	for tries := 0; ; tries++ {
 		acq, held := sh.lockWrite()
 		if sh.closed {
 			sh.unlockWrite(acq, held)
 			return // emptied by Close: nothing written, nothing to hold for publish
 		}
+		// Seal before sizing: a record sealed as it is stored is longer than the one encoded, and
+		// the roll test must see the bytes put will write. A repeat after a retry finds nothing
+		// left unsealed and returns the body as it is.
+		sh.freshSealPut(&p)
+		rl := recordLen(len(p.key), len(p.ad))
 		if tries < 2 && sh.rollLeavesUnsyncedLocked(rl, p.codec) {
 			sh.unlockWrite(acq, held)
 			sh.sync()
 			continue
 		}
 		seq := sh.commitSeq + 1
-		sh.freshSealPut(&p)
 		sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 		sh.commitSeq = seq
 		full := false
