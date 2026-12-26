@@ -28,6 +28,8 @@ type pendingPut struct {
 	hdrFlags uint32
 	// ct reports that the ad names CurrentTime (see Collection.namesCurrentTime).
 	ct bool
+	// sealGen is the collection's sealGen read before ad was encoded (see freshSealBody).
+	sealGen uint64
 }
 
 // bodyCodec is the codec ad decodes under, for a watcher handed the stored bytes: codec, or
@@ -137,6 +139,7 @@ func (sh *shard) applyWrites(writes []pendingPut) {
 	}
 	seq := sh.commitSeq + 1
 	for i := range writes {
+		sh.freshSealPut(&writes[i])
 		sh.put(writes[i].hash, writes[i].key, writes[i].ad, seq, writes[i].codec, writes[i].hdrFlags, writes[i].ct)
 	}
 	sh.commitSeq = seq
@@ -160,6 +163,7 @@ func (sh *shard) applyOne(p pendingPut) {
 		return // emptied by Close: nothing written, nothing to publish; the caller reports ErrClosed
 	}
 	seq := sh.commitSeq + 1
+	sh.freshSealPut(&p)
 	sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 	sh.commitSeq = seq
 	sh.trackPublishLocked(seq)
@@ -211,6 +215,7 @@ func (sh *shard) commitDeferred(p pendingPut) {
 			continue
 		}
 		seq := sh.commitSeq + 1
+		sh.freshSealPut(&p)
 		sh.put(p.hash, p.key, p.ad, seq, p.codec, p.hdrFlags, p.ct)
 		sh.commitSeq = seq
 		full := false
@@ -319,6 +324,7 @@ func (sh *shard) applyBatch(batch []*commitReq) {
 	seq := sh.commitSeq + 1
 	for _, r := range batch {
 		for i := range r.writes {
+			sh.freshSealPut(&r.writes[i])
 			sh.put(r.writes[i].hash, r.writes[i].key, r.writes[i].ad, seq, r.writes[i].codec, r.writes[i].hdrFlags, r.writes[i].ct)
 		}
 	}

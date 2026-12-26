@@ -1469,6 +1469,7 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 		if c.hasOrdered() || sh.hub.watching() {
 			want |= mObj
 		}
+		gen := c.sealGen.Load() // before the materialize reads the policy: see freshSealBody
 		sh.mu.RLock()
 		// nil dst: the collapse buffers these nbytes until its commit lands.
 		merged, mergedAd, ok, why := sh.materializeAtWhy(c, key, h, s0, want, nil)
@@ -1492,7 +1493,7 @@ func (c *Collection) collapseBatch(keys [][]byte) (retry [][]byte, failed []coll
 		if collapseRaceHook != nil {
 			collapseRaceHook(key)
 		}
-		tx.putCollapse(key, merged, mergedAd, c.decodeWireAd)
+		tx.putCollapse(key, merged, mergedAd, c.decodeWireAd, gen)
 		n++
 		nbytes += len(merged)
 		if n >= maxCollapseBatch || nbytes >= maxCollapseBatchBytes {

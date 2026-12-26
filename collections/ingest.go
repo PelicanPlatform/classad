@@ -52,6 +52,7 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 		return nil
 	}
 	codec := c.currentCodec()
+	gen := c.sealGen.Load() // before any encode reads the policy: see freshSealBody
 	enc := c.newStreamEncoder()
 	seen := make(map[uint32]struct{}, 128)
 	var unesc []byte // reused string-unescape scratch (see fastString)
@@ -64,7 +65,7 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 		stored, flags := storeBody(codec, nil, wireBytes, c.rawWhole())
 		h := c.h.Hash(batch[i].Key)
 		byShard[int(h&c.mask)] = append(byShard[int(h&c.mask)], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec,
-			hdrFlags: flags, ct: c.namesCurrentTime(wireBytes)})
+			hdrFlags: flags, ct: c.namesCurrentTime(wireBytes), sealGen: gen})
 	}
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)

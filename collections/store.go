@@ -838,10 +838,11 @@ type Collection struct {
 	// are always sealed regardless). Encrypted attributes are never indexed and never hot.
 	sealer   wire.Sealer
 	encAttrs atomic.Pointer[encSetHolder]
-	// sealGen counts the widenings of the explicit set (SetEncryptedAttrs adding a name), and
-	// sealCleanGen is the sealGen under which the store was last known to hold no value the policy
-	// names in the clear -- a clean seal migration, or a store that had no records when it opened --
-	// or -1 when it never was. See computedTrusted.
+	// sealGen counts the widenings of the explicit set (SetEncryptedAttrs adding a name) and each
+	// withdrawal of the store's certification (uncertifySeal); every write records the value it was
+	// encoded under (see freshSealBody). sealCleanGen is the sealGen under which the store was last
+	// known to hold no value the policy names in the clear -- a clean seal migration, or a store that
+	// had no records when it opened -- or -1 when it never was. See computedTrusted.
 	sealGen      atomic.Uint64
 	sealCleanGen atomic.Int64
 	// computedIDs is every schema field id some columnar block installed in this collection keeps
@@ -1180,6 +1181,7 @@ func New(opts Options) *Collection {
 		c.encAttrs.Store(&encSetHolder{set: enc})
 		for _, sh := range c.shards {
 			sh.sealsName = c.shouldEncrypt
+			sh.freshSeal = c.freshSealBody
 		}
 	}
 	if opts.WatchHistory > 0 {
@@ -1294,6 +1296,7 @@ func (c *Collection) Update(batch []AdUpdate) error {
 	}
 	codec := c.currentCodec()
 	byShard := make(map[int][]pendingPut, len(c.shards))
+	gen := c.sealGen.Load() // before any encode reads the policy: see freshSealBody
 	for i := range batch {
 		// Encoded before any shard commits, so a value that will not seal refuses the whole batch,
 		// as a too-deep ad does above.
@@ -1304,7 +1307,7 @@ func (c *Collection) Update(batch []AdUpdate) error {
 		stored, flags := storeBody(codec, nil, raw, c.rawWhole())
 		h := c.h.Hash(batch[i].Key)
 		si := c.shardOf(batch[i].Key, h)
-		byShard[si] = append(byShard[si], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw)})
+		byShard[si] = append(byShard[si], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw), sealGen: gen})
 	}
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)
@@ -1358,6 +1361,7 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 		return err
 	}
 	codec := c.currentCodec()
+	gen := c.sealGen.Load() // before the encode reads the policy: see freshSealBody
 	raw, err := c.encodeAd(ad.AST())
 	if err != nil {
 		return err // a value that would not seal: nothing is stored, rather than the value in the clear
@@ -1365,7 +1369,7 @@ func (c *Collection) put(key []byte, ad *classad.ClassAd, deferred bool) error {
 	stored, flags := storeBody(codec, nil, raw, c.rawWhole())
 	h := c.h.Hash(key)
 	sh := c.shards[c.shardOf(key, h)]
-	p := pendingPut{hash: h, key: key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw)}
+	p := pendingPut{hash: h, key: key, ad: stored, codec: codec, hdrFlags: flags, ct: c.namesCurrentTime(raw), sealGen: gen}
 	if deferred && sh.appendOnly && sh.alloc != nil {
 		sh.commitDeferred(p)
 	} else {
