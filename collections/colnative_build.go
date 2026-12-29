@@ -935,7 +935,9 @@ func (c *Collection) persistColumnarizedSidecar(sh *shard, dst *segment) {
 	var attrBlob []byte
 	if c.spec.Load().any() {
 		if si := buildSegIndex(c, dst, dst.used, c.spec.Load()); si != nil {
-			if b, e := buildSidecarIndex(si); e == nil {
+			// si is built here for this file and nothing else, so its postings may go as they are
+			// written: at a few hundred thousand records they are the larger part of the rewrite's heap.
+			if b, e := buildSidecarIndexReleasing(si); e == nil {
 				attrBlob = b
 			}
 		}

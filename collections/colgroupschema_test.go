@@ -371,13 +371,13 @@ func TestGroupGateMatchesByOverlap(t *testing.T) {
 		{"present in one derivation only", []string{"X", "Y", "Z", "W", "V"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := groupRecurs(tc.cand, hist, defaultGroupRecurOverlap); got != tc.want {
+			if got := groupRecurs(tc.cand, hist); got != tc.want {
 				t.Errorf("groupRecurs(%v) = %v, want %v", tc.cand, got, tc.want)
 			}
 		})
 	}
 	// No history at all means the gate is off, not that everything fails.
-	if !groupRecurs([]string{"A"}, nil, defaultGroupRecurOverlap) {
+	if !groupRecurs([]string{"A"}, nil) {
 		t.Error("an empty history must not reject; that is the gate being disabled")
 	}
 }

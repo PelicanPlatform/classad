@@ -37,7 +37,7 @@ func syntheticTextIndexes(t testing.TB, tokens []string, posts func(i int) []uin
 		data = appendBytes(data, p)
 		return off, nil
 	}
-	blks, err := emitTextBlocks(mem, emit)
+	blks, err := emitTextBlocks(mem, emit, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -255,7 +255,8 @@ type Options struct {
 	// The row cap and the 8-row group alignment are deliberately not configurable.
 	RowGroupBytes int
 	// GroupStabilityRuns is how many consecutive derivations a group's members must have
-	// co-occurred in before its blocks are built. 0 uses the default; 1 disables the gate.
+	// co-occurred in before its blocks are built, and absent from before they are dropped. 0 uses
+	// the default; 1 disables the gate. Values above the derivations kept (16) are taken as 16.
 	GroupStabilityRuns int
 	// GroupMergeJaccard widens a group by absorbing attributes whose presence pattern is at least
 	// this similar. 0 uses defaultGroupJaccard; a NEGATIVE value keeps exact co-occurrence only.

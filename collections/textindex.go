@@ -656,7 +656,7 @@ type textBlk struct {
 }
 
 // emitTextBlocks writes each text index's postings into the bitmaps region via emit.
-func emitTextBlocks(si *segIndex, emit func(*roaring.Bitmap) (uint32, error)) ([]textBlk, error) {
+func emitTextBlocks(si *segIndex, emit func(*roaring.Bitmap) (uint32, error), release bool) ([]textBlk, error) {
 	blks := make([]textBlk, 0, len(si.text))
 	for key, tp := range si.text {
 		toks := tp.sorted
@@ -672,6 +672,9 @@ func emitTextBlocks(si *segIndex, emit func(*roaring.Bitmap) (uint32, error)) ([
 				return nil, err
 			}
 			blk.cnts[i] = uint32(bm.GetCardinality())
+			if release {
+				tp.post[t] = nil // written; see buildSidecarIndexReleasing
+			}
 		}
 		var err error
 		if blk.excOff, err = emit(tp.exc); err != nil {
