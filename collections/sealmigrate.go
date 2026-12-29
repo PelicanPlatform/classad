@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PelicanPlatform/classad/collections/wire"
@@ -93,8 +94,9 @@ type MigrateSealedResult struct {
 	Examined  int
 	// Complete reports that the store holds nothing the current policy seals in the clear and the
 	// marker says so, so later passes cost a file read until the policy widens. When it is false the
-	// next pass resumes: a shard skipped for a live delta, a segment that would not rewrite, a stop
-	// or a policy widened mid-pass leave work behind, and only that work is redone.
+	// next pass resumes: a shard skipped for a live delta, a segment that would not rewrite, a stop,
+	// a policy widened mid-pass, or a value left unsealed in a segment written while the pass ran
+	// leave work behind, and only that work is redone.
 	Complete bool
 	// Resumed reports that the pass continued one an earlier pass left incomplete under the same
 	// policy, keeping the dictionary that pass rotated to rather than rotating again.
@@ -219,10 +221,17 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 	// Scan and rewrite off the shard locks; only each swap takes its shard's. A segment is swapped as
 	// soon as its rewrite is done, so a crash or a stop part way through keeps every finished one.
 	prog := newSealMigrateProgress(opts.ReportProgress, c.dir, len(jobs))
+	// covered is every segment the pass examined or wrote: the job list, and each rewrite it
+	// installed. Anything else in a shard afterwards came into being while the pass ran and is
+	// checked before the marker is written (see leftOutsidePass).
+	covered := make(map[*segment]struct{}, 2*len(jobs))
+	for _, j := range jobs {
+		covered[j.src] = struct{}{}
+	}
 	var (
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, workers)
-		mu  sync.Mutex // guards res and complete
+		mu  sync.Mutex // guards res, complete and covered
 	)
 	for _, j := range jobs {
 		wg.Add(1)
@@ -240,14 +249,16 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 			rewrite := c.onRetiredDict(j.src, retiring, retiredBelow) || j.carries ||
 				c.segmentHasUnsealedValue(j.src, j.src.used)
 			ok := true
+			var dst *segment
 			if rewrite {
-				dst := c.resealOneSegment(j.sh, j.src, codec)
+				dst = c.resealOneSegment(j.sh, j.src, codec)
 				ok = dst != nil && c.swapResealed(j.sh, j.src, dst)
 			}
 			mu.Lock()
 			res.Examined++
 			if rewrite && ok {
 				res.Rewritten++
+				covered[dst] = struct{}{}
 			}
 			if !ok {
 				complete = false
@@ -256,6 +267,23 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 		}()
 	}
 	wg.Wait()
+
+	// The job list was taken when each shard's active segment was retired, and writes went on while
+	// the rewrites ran. Those writes land in a new active segment, and when one rolls, in segments
+	// sealed since, none of which the list names. A new value is sealed when it is encoded, but a
+	// record can also reach them as a copy -- the seal-time collapse of a delta chain whose base the
+	// pass had not yet rewritten, say -- and a copy holds whatever its source held. So the pass is
+	// complete only if those segments hold nothing unsealed either. Their size is bounded by what was
+	// written during the pass.
+	//
+	// What this finds is left for the next pass -- the maintenance pass, after the one at open --
+	// rather than rewritten here: chasing the write path under maintMu could go on as long as writes
+	// do, holding off compaction and every other maintenance step meanwhile. The next pass converges
+	// because, until the marker is written, the copy paths seal what they carry (see
+	// sealCopyPending), so writes during it add nothing unsealed for it to find.
+	if complete && c.leftOutsidePass(covered, retiring, retiredBelow) {
+		complete = false
+	}
 
 	if res.Rewritten > 0 {
 		// EVERY STRUCTURE THAT NAMES A (segment, offset) IS NOW STALE. A reseal re-encodes each record
@@ -287,13 +315,93 @@ func (c *Collection) MigrateSealedAttrsWith(opts MigrateSealedOptions) MigrateSe
 		// keeps the bound, and the next pass resumes and deletes it without rotating again.
 		complete = false
 	}
-	if complete && c.markSealMigrationDone(stamp) {
+	if complete && c.certifySealMigration(stamp, gen) {
 		c.sealCleanGen.Store(int64(gen))
 		// The marker now certifies what the progress file was for.
 		_ = os.Remove(c.sealProgressPath()) //nolint:errcheck // a stale one names a policy the marker covers
 		res.Complete = true
 	}
 	return res
+}
+
+// migrateUnsealedAfterPass counts seal migration passes that found a value left unsealed in a segment
+// created while the pass ran, and so did not report Complete (see leftOutsidePass).
+var migrateUnsealedAfterPass atomic.Int64
+
+// migrateRetiredDictAfterPass counts seal migration passes that found a segment on, or carrying a copy
+// of, a dictionary the pass retires once it was done rewriting, and so did not report Complete (see
+// leftOutsidePass).
+var migrateRetiredDictAfterPass atomic.Int64
+
+// leftOutsidePass reports whether the store still holds something the pass exists to remove that its
+// job list did not cover. covered is every segment the pass examined or wrote.
+//
+//   - A segment not in covered -- the active segment that replaced the one the pass retired, and any
+//     sealed since -- holding a value the policy seals stored unsealed, or written under a dictionary
+//     the pass retires.
+//   - Any segment whose trailer carries a copy of a dictionary the pass retires. The dictionary replica
+//     census (ensureDictReplicas) takes no maintMu, so it can add one while the pass runs, to a
+//     segment the pass has already examined as easily as to a new one. The archive's pass makes the
+//     same test of every segment (sealMigrationComplete).
+//
+// The dictionary tests read lists the shard lock guards and are cheap, so they run under it. The walk
+// for unsealed values does not: it decompresses every record written during the pass, and a writer
+// queued on the lock would stall the shard behind it. The segments to walk are pinned, and each one's
+// extent read, under the lock, then walked off it. Records appended to the active segment after its
+// extent was read are not walked, and need not be: when every record up to then holds nothing unsealed,
+// a later record is either a new value, sealed when it is encoded (freshSealBody covers one encoded
+// before a widen), or a copy, and while the store is not certified the copy paths seal what they carry
+// (sealCopyPending). A widen in the meantime is caught by the generation check in certifySealMigration.
+func (c *Collection) leftOutsidePass(covered map[*segment]struct{}, retiring bool, retiredBelow uint32) bool {
+	type walk struct {
+		seg  *segment
+		upto int
+	}
+	for _, sh := range c.shards {
+		var walks []walk
+		dict := false
+		sh.mu.RLock()
+		for _, s := range sh.segs {
+			if s == nil || s.used == 0 {
+				continue
+			}
+			if retiring && segCarriesDictBelow(s, retiredBelow) {
+				dict = true
+				break
+			}
+			if _, ok := covered[s]; ok {
+				continue
+			}
+			if c.onRetiredDict(s, retiring, retiredBelow) {
+				dict = true
+				break
+			}
+			s.pin() // documented as "called under the shard read lock"
+			walks = append(walks, walk{seg: s, upto: s.used})
+		}
+		sh.mu.RUnlock()
+		unsealed := false
+		if !dict {
+			for _, w := range walks {
+				if c.segmentHasUnsealedValue(w.seg, w.upto) {
+					unsealed = true
+					break
+				}
+			}
+		}
+		for _, w := range walks {
+			w.seg.unpin()
+		}
+		switch {
+		case dict:
+			migrateRetiredDictAfterPass.Add(1)
+			return true
+		case unsealed:
+			migrateUnsealedAfterPass.Add(1)
+			return true
+		}
+	}
+	return false
 }
 
 // sealMigrationDict returns the codec a pass reseals under and the dictionaries it retires: every
@@ -795,6 +903,23 @@ func (c *Collection) sealMigrationDoneFor(stamp string) bool {
 	return err == nil && string(got) == stamp
 }
 
+// certifySealMigration is markSealMigrationDone for a pass that started under sealGen gen: it writes
+// nothing when the policy was widened since, even back to the set stamp names. A set narrowed and then
+// widened back during the pass leaves stamp covering the policy again, while a record written in between
+// may hold an attribute of the restored set unsealed. A widen always advances sealGen (SetEncryptedAttrs
+// does so under sealMarkerMu), so comparing it under the same lock leaves no window between the two.
+func (c *Collection) certifySealMigration(stamp string, gen uint64) bool {
+	if c.dir == "" {
+		return false
+	}
+	c.sealMarkerMu.Lock()
+	defer c.sealMarkerMu.Unlock()
+	if c.sealGen.Load() != gen {
+		return false
+	}
+	return c.markSealMigrationDoneLocked(stamp)
+}
+
 // markSealMigrationDone records a clean pass under stamp, the policy the pass ran under. What it writes
 // is the CURRENT policy, and only when stamp covers it: a set narrowed during the pass is certified
 // (clean under the wider set is clean under the narrower), while a set widened during the pass is not,
@@ -806,6 +931,11 @@ func (c *Collection) markSealMigrationDone(stamp string) bool {
 	}
 	c.sealMarkerMu.Lock()
 	defer c.sealMarkerMu.Unlock()
+	return c.markSealMigrationDoneLocked(stamp)
+}
+
+// markSealMigrationDoneLocked is markSealMigrationDone with sealMarkerMu held.
+func (c *Collection) markSealMigrationDoneLocked(stamp string) bool {
 	cur := c.sealMigrationStamp()
 	if !sealStampCovers(stamp, cur) {
 		return false

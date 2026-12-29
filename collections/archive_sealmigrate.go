@@ -239,7 +239,7 @@ func (c *Collection) sealMigratePass(opts SealMigrateOptions) SealMigrateResult 
 	}
 	if !pending && c.sealMigrationComplete(verified, oldDict, prog.RetiredBelow) {
 		c.pruneDicts()
-		if !c.deleteDictsBelow(prog.RetiredBelow) && c.markSealMigrationDone(stamp) {
+		if !c.deleteDictsBelow(prog.RetiredBelow) && c.certifySealMigration(stamp, gen) {
 			c.sealCleanGen.Store(int64(gen))
 			_ = os.Remove(c.sealProgressPath()) //nolint:errcheck // a stale progress file names a policy the marker already certifies
 			res.Done = true

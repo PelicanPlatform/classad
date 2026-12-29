@@ -271,6 +271,8 @@ type txnWrite struct {
 	ok  bool // committed (true) or conflicted (false)
 	// closed reports a write not applied because the collection was closed (ErrClosed).
 	closed bool
+	// sealGen is the collection's sealGen read before ad was encoded (see freshSealBody).
+	sealGen uint64
 }
 
 // hdrFlags returns the record header flag bits for this write.
@@ -393,6 +395,7 @@ func (sh *shard) applyOneLocked(w *txnWrite, seq uint64) bool {
 		removed, _ := sh.del(w.hash, w.key, seq, w.codec)
 		return removed
 	}
+	sh.freshSealWrite(w)
 	if w.collapse {
 		sh.putCollapseLocked(w, seq)
 		return true
@@ -510,6 +513,9 @@ type txnBuf struct {
 	// collapse marks a write buffered by putCollapse. Any other write to the key replaces the
 	// buffer, and with it the mark.
 	collapse bool
+	// sealGen is the collection's sealGen read before wire was encoded, for a write buffered
+	// already encoded (PutOld, putWireAd). See freshSealBody.
+	sealGen uint64
 }
 
 // live reports whether this buffer holds an ad -- as an object OR as wire bytes not yet
@@ -845,18 +851,20 @@ func (tx *Txn) suspectMiss() bool {
 // maintenance, watch publication) gets it for free instead of decoding the bytes back into the
 // object they were just encoded from. decode is still required: ad may be nil, and a later
 // caller may need to materialize from bytes alone.
-func (tx *Txn) putWireAd(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error)) {
+//
+// gen is the collection's sealGen read before enc was produced (see freshSealBody).
+func (tx *Txn) putWireAd(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error), gen uint64) {
 	tx.snapOf(tx.c.shardOf(key, tx.c.h.Hash(key)))
 	tx.writes[string(key)] = &txnBuf{
-		key: append([]byte(nil), key...), wire: enc, ad: ad, decodeWireFn: decode,
+		key: append([]byte(nil), key...), wire: enc, ad: ad, decodeWireFn: decode, sealGen: gen,
 	}
 }
 
 // putCollapse is putWireAd for a delta-chain collapse: enc is key's current value, read at this
 // transaction's snapshot and encoded whole. It commits only if the key is unchanged since, like
 // any write, and once committed it is not a change to the key for anyone else's commit.
-func (tx *Txn) putCollapse(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error)) {
-	tx.putWireAd(key, enc, ad, decode)
+func (tx *Txn) putCollapse(key, enc []byte, ad *classad.ClassAd, decode func([]byte) (*classad.ClassAd, error), gen uint64) {
+	tx.putWireAd(key, enc, ad, decode, gen)
 	tx.writes[string(key)].collapse = true
 }
 
@@ -932,12 +940,13 @@ func (tx *Txn) PutOld(key []byte, text string) bool {
 	enc := tx.c.newStreamEncoder()
 	seen := make(map[uint32]struct{}, 64)
 	var unesc []byte
+	gen := tx.c.sealGen.Load() // before the encode reads the policy: see freshSealBody
 	w, err := tx.c.encodeOld(text, enc, seen, &unesc)
 	if err != nil {
 		return false // malformed, or a shape the streaming encoder defers: let the caller parse
 	}
 	tx.snapOf(tx.c.shardOf(key, tx.c.h.Hash(key)))
-	tx.writes[string(key)] = &txnBuf{key: append([]byte(nil), key...), wire: w, text: text}
+	tx.writes[string(key)] = &txnBuf{key: append([]byte(nil), key...), wire: w, text: text, sealGen: gen}
 	return true
 }
 
@@ -1069,6 +1078,9 @@ func (tx *Txn) Commit() CommitResult {
 	var unreadable [][]byte
 	var unreadableWhy []string
 	var unreadableErr []error
+	// The policy generation every write encoded below is encoded under, read before any of them
+	// reads the policy. A write buffered already encoded carries its own (see freshSealBody).
+	encGen := tx.c.sealGen.Load()
 	for _, b := range tx.writes {
 		if b.del && tx.c.deltas != nil {
 			// The key's records are going away, so the tracker must stop believing a full
@@ -1078,7 +1090,10 @@ func (tx *Txn) Commit() CommitResult {
 		}
 		h := tx.c.h.Hash(b.key)
 		idx := tx.c.shardOf(b.key, h)
-		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b, collapse: b.collapse}
+		w := &txnWrite{hash: h, key: b.key, del: b.del, base: tx.snap[idx], adObj: b.ad, buf: b, collapse: b.collapse, sealGen: encGen}
+		if b.wire != nil {
+			w.sealGen = b.sealGen
+		}
 		w.codec = tx.c.currentCodec() // a delete's marker allocates a segment with it if it must
 		if !b.del {
 			// Refused before anything below runs: encoding a delta advances the key's chain in the

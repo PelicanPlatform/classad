@@ -699,7 +699,7 @@ func (c *Collection) planDeltasLocked(sh *shard, src *segment) *deltaPlan {
 				// come out of here as whole ads.
 				key := recKey(src.data, o)
 				h := c.h.Hash(key)
-				merged, _, ok := sh.materializeAt(c, key, h, recSeq(src.data, o), mWire, nil)
+				merged, _, ok := sh.materializeAt(c, key, h, recSeq(src.data, o), mWire|mStore, nil)
 				if !ok {
 					colDeltaUnresolved.Add(1)
 					plan.unresolved = true

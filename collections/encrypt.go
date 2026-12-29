@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/crypt"
@@ -225,23 +226,21 @@ func (c *Collection) keylessHidesAny(names ...string) bool {
 	return false
 }
 
-// anySealedAttr reports whether any of the interned attribute ids this collection just streamed names an
-// attribute it would seal. Used to defer a streaming ingest to the sealing path for that ad only (see
-// encodeOld); the id set is one ad's worth.
-func (c *Collection) anySealedAttr(seen map[uint32]struct{}) bool {
-	for id := range seen {
-		name, ok := c.intern.Name(id)
-		if !ok {
-			// An id whose name will not resolve cannot be checked, so it is treated as sealable: a
-			// wrong guess here stores a secret in the clear.
-			return true
-		}
-		if c.shouldEncrypt(name) {
-			return true
-		}
-	}
-	return false
+// sealCopyPending reports whether the store may still hold a value the sealing policy names stored
+// unsealed: it seals, and no seal migration has certified it clean under the current policy (see
+// MigrateSealedAttrs). While it does, the paths that copy stored records forward without re-encoding
+// them -- the seal-time collapse's splice, a mutable store's compaction re-interning at the wire
+// level, a keyless patch's composition -- check each record they copy and seal such a value on the way
+// rather than carry it into a segment the migration may already have examined. Once the store is
+// certified this is two atomic loads, and they copy as they always have. An append-only store's
+// compaction, and a record any compaction cannot decode, still copy as they are.
+func (c *Collection) sealCopyPending() bool {
+	return c.SealsValues() && c.sealCleanGen.Load() != int64(c.sealGen.Load())
 }
+
+// sealedOnCopy counts records a copy path re-encoded, rather than copied, because they held a value
+// the policy seals stored unsealed while the store was not yet certified clean (see sealCopyPending).
+var sealedOnCopy atomic.Int64
 
 // EncryptionEnabled reports whether this collection has a data key (encryption at
 // rest is active). Without it, EncryptedAttrs is inert.
@@ -304,7 +303,11 @@ func (c *Collection) EncryptedAttrNames() []string {
 // The named attributes' values must not refer to other attributes; see
 // Options.EncryptedAttrs.
 // New records use the new set immediately; existing records keep their prior form until
-// MigrateSealedAttrs rewrites them. Compaction does not: it copies stored values as they are.
+// MigrateSealedAttrs rewrites them. Until that migration certifies the store clean, the delta
+// collapse, a keyless patch, and a compaction of a mutable store (which re-interns what it copies) seal
+// such a value in each record they copy; once it has, they copy stored values as they are. A
+// compaction of an append-only store copies stored values as they are either way, as does any
+// compaction for a record it cannot decode; compaction holds maintMu, so it never runs during a pass.
 // The migration's marker records the set it ran under, so the next pass after a change runs it.
 // Reads not entitled to sealed values withhold every attribute the set names from the moment it
 // is installed, whatever form a record stores it in (see hidesClearSealed).
@@ -323,16 +326,17 @@ func (c *Collection) SetEncryptedAttrs(attrs []string) error {
 	c.narrowSealMarkerLocked(next)
 	prev := c.encryptedAttrs()
 	c.encAttrs.Store(&encSetHolder{set: next})
-	c.sealMarkerMu.Unlock()
 	for name := range next {
 		if _, had := prev[name]; !had {
 			// Widened: records written before now may hold this attribute in the clear, and a
 			// computed value derived from it. Bumped after the store, so a reader that sees the new
-			// generation also sees the set that caused it.
+			// generation also sees the set that caused it; and under sealMarkerMu, so a migration
+			// certifying its pass under the same lock sees the widen (see certifySealMigration).
 			c.sealGen.Add(1)
 			break
 		}
 	}
+	c.sealMarkerMu.Unlock()
 	return nil
 }
 

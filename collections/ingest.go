@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/collections/wire"
@@ -23,6 +24,14 @@ var errDuplicate = errors.New("duplicate attribute")
 // expressions lex identically in both, so they keep the fast path. Like errDuplicate, the
 // whole ad is re-encoded via ParseOld.
 var errDeferOld = errors.New("defer to old-ClassAd parser")
+
+// errDeferSeal signals that an ad names an attribute the collection seals. The streaming encoder does
+// not seal, so the whole ad is re-encoded via ParseOld and the sealing encoder, as for errDeferOld.
+var errDeferSeal = errors.New("defer to the sealing encoder")
+
+// oldSealDeferrals counts old-ClassAd ads routed off the streaming path because they name an attribute
+// the collection seals (errDeferSeal).
+var oldSealDeferrals atomic.Int64
 
 // OldAdUpdate is one insert-or-update whose ad is supplied in "old ClassAd"
 // serialization (newline-separated `Name = Value` lines, as sent over a TCP
@@ -43,6 +52,7 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 		return nil
 	}
 	codec := c.currentCodec()
+	gen := c.sealGen.Load() // before any encode reads the policy: see freshSealBody
 	enc := c.newStreamEncoder()
 	seen := make(map[uint32]struct{}, 128)
 	var unesc []byte // reused string-unescape scratch (see fastString)
@@ -55,7 +65,7 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 		stored, flags := storeBody(codec, nil, wireBytes, c.rawWhole())
 		h := c.h.Hash(batch[i].Key)
 		byShard[int(h&c.mask)] = append(byShard[int(h&c.mask)], pendingPut{hash: h, key: batch[i].Key, ad: stored, codec: codec,
-			hdrFlags: flags, ct: c.namesCurrentTime(wireBytes)})
+			hdrFlags: flags, ct: c.namesCurrentTime(wireBytes), sealGen: gen})
 	}
 	for si, writes := range byShard {
 		c.shards[si].commit(writes)
@@ -79,15 +89,20 @@ func (c *Collection) UpdateOld(batch []OldAdUpdate) error {
 func (c *Collection) encodeOld(text string, enc *wire.StreamEncoder, seen map[uint32]struct{}, unesc *[]byte) ([]byte, error) {
 	enc.Reset()
 	clear(seen)
-	err := encodeOldText(text, enc, seen, unesc)
 	// An ad with an attribute this collection seals takes the same fallback: the streaming encoder does
 	// not seal, so its output would store the value in the clear. Deferring PER AD rather than refusing
 	// the whole path keeps the fast path for every ad that has nothing to seal -- which for job and
-	// history ads is nearly all of them -- instead of making encryption cost every ingest.
-	if err == nil && c.sealer != nil && c.anySealedAttr(seen) {
-		err = errDeferOld
+	// history ads is nearly all of them -- instead of making encryption cost every ingest. Each name is
+	// tested as it is streamed: seen holds name hashes, which cannot be turned back into names.
+	var seals func(string) bool
+	if c.sealer != nil {
+		seals = c.shouldEncrypt
 	}
-	if err == errDuplicate || err == errDeferOld {
+	err := encodeOldText(text, enc, seen, unesc, seals)
+	if err == errDeferSeal {
+		oldSealDeferrals.Add(1)
+	}
+	if err == errDuplicate || err == errDeferOld || err == errDeferSeal {
 		ad, e := classad.ParseOld(text)
 		if e != nil {
 			return nil, e
@@ -107,8 +122,9 @@ func (c *Collection) encodeOld(text string, enc *wire.StreamEncoder, seen map[ui
 }
 
 // encodeOldText parses old-ClassAd text (one ad) directly into enc, recording
-// each attribute name in seen to detect duplicates.
-func encodeOldText(text string, enc *wire.StreamEncoder, seen map[uint32]struct{}, unesc *[]byte) error {
+// each attribute name in seen to detect duplicates. It returns errDeferSeal at the
+// first name seals reports true for; a nil seals streams every name.
+func encodeOldText(text string, enc *wire.StreamEncoder, seen map[uint32]struct{}, unesc *[]byte, seals func(string) bool) error {
 	for text != "" {
 		var line string
 		if nl := strings.IndexByte(text, '\n'); nl >= 0 {
@@ -141,11 +157,17 @@ func encodeOldText(text string, enc *wire.StreamEncoder, seen map[uint32]struct{
 			if !markSeen(seen, ad.Attributes[0].Name) {
 				return errDuplicate
 			}
+			if seals != nil && seals(ad.Attributes[0].Name) {
+				return errDeferSeal
+			}
 			enc.Expr(ad.Attributes[0].Name, ad.Attributes[0].Value)
 			continue
 		}
 		if !markSeen(seen, name) {
 			return errDuplicate
+		}
+		if seals != nil && seals(name) {
+			return errDeferSeal
 		}
 		if fastScalar(enc, name, val) {
 			continue

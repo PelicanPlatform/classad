@@ -81,6 +81,9 @@ type shard struct {
 	// record written before the attribute was sealed holds its value in the clear. Set at
 	// construction; never mutated (the policy it calls is read live).
 	sealsName func(string) bool
+	// freshSeal is the collection's freshSealBody, or nil when it has no sealer: called under the
+	// write lock on every record a commit stores, with the sealGen the record was encoded under.
+	freshSeal func(body []byte, codec Codec, raw bool, gen uint64) ([]byte, bool)
 	// profAttr is the attribute a sealed segment's retention profile is built over
 	// (Retention.EvictByAttr, else MaxAgeAttr); empty means no profile is kept. It is an
 	// atomic because SetRetention may change the eviction axis while the store is running,
