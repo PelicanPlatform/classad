@@ -236,41 +236,128 @@ func (pc probeCtx) distributeDNF(e ast.Expr) [][]ast.Expr {
 // tryDNF recursively builds the bounded DNF: OR concatenates disjunct groups, AND takes
 // the cross-product of its operands' groups. ok is false if the group count would
 // exceed maxDNFGroups.
+//
+// Every group slice it returns has a backing array of its own, so a caller may append
+// to one without disturbing another.
 func (pc probeCtx) tryDNF(e ast.Expr) ([][]ast.Expr, bool) {
 	e = unparen(e)
 	if b, ok := e.(*ast.BinaryOp); ok {
 		switch b.Op {
 		case "||":
-			// An OR-of-equalities on one attribute is a single `in` probe -- keep it as
-			// a leaf rather than splitting it into a group per value.
-			if _, ok := pc.orEqProbe(b); ok {
-				return [][]ast.Expr{{e}}, true
-			}
-			l, ok1 := pc.tryDNF(b.Left)
-			r, ok2 := pc.tryDNF(b.Right)
-			if !ok1 || !ok2 || len(l)+len(r) > maxDNFGroups {
+			groups, t, ok := pc.orDNF(b)
+			if !ok {
 				return nil, false
 			}
-			return append(l, r...), true
+			return t.groups(groups), true
 		case "&&":
-			l, ok1 := pc.tryDNF(b.Left)
-			r, ok2 := pc.tryDNF(b.Right)
-			if !ok1 || !ok2 || len(l)*len(r) > maxDNFGroups {
-				return nil, false
-			}
-			out := make([][]ast.Expr, 0, len(l)*len(r))
-			for _, ga := range l {
-				for _, gb := range r {
-					g := make([]ast.Expr, 0, len(ga)+len(gb))
-					g = append(g, ga...)
-					g = append(g, gb...)
-					out = append(out, g)
-				}
-			}
-			return out, true
+			return pc.andDNF(b)
 		}
 	}
 	return [][]ast.Expr{{e}}, true
+}
+
+// orTerm is what orDNF knows about one node of an `||` spine besides its groups.
+type orTerm struct {
+	expr ast.Expr // the node, parentheses removed
+	// eq is set when the node is `Attr == literal`, or an `||` of those all on one
+	// attribute: an OR-of-equalities that probeFrom plans as one `in` probe. on is then
+	// the probe of its first disjunct, which names that attribute.
+	eq bool
+	on Probe
+}
+
+// groups returns the node's DNF groups: one group holding the node itself when it is an
+// OR-of-equalities, which stays a leaf rather than becoming a group per value, and
+// otherwise the groups orDNF built for it.
+func (t orTerm) groups(built [][]ast.Expr) [][]ast.Expr {
+	if t.eq {
+		return [][]ast.Expr{{t.expr}}
+	}
+	return built
+}
+
+// orDNF is tryDNF for an `||` node. It visits each node of the spine once, deciding
+// bottom-up whether the node is an OR-of-equalities on one attribute (see orTerm).
+// Asking orEqProbe that at every node would flatten the node's whole subtree each time,
+// which on a left-deep chain of n disjuncts costs O(n^2).
+//
+// The result is the one the top-down rule gives: a node that is an OR-of-equalities is
+// a single leaf; any other node concatenates its operands' groups, and fails beyond
+// maxDNFGroups. When the node is an OR-of-equalities its groups are nil; t.groups
+// supplies them.
+func (pc probeCtx) orDNF(b *ast.BinaryOp) ([][]ast.Expr, orTerm, bool) {
+	lg, lt, ok := pc.orOperandDNF(b.Left)
+	if !ok {
+		return nil, orTerm{}, false
+	}
+	rg, rt, ok := pc.orOperandDNF(b.Right)
+	if !ok {
+		return nil, orTerm{}, false
+	}
+	// orEqProbe compares every disjunct's attribute with the first one's. sameProbeAttr
+	// is an equivalence (case-folded equality, component by component), so comparing the
+	// first disjunct of each operand says the same.
+	if lt.eq && rt.eq && sameProbeAttr(lt.on, rt.on) {
+		return nil, orTerm{expr: b, eq: true, on: lt.on}, true
+	}
+	l, r := lt.groups(lg), rt.groups(rg)
+	if len(l)+len(r) > maxDNFGroups {
+		return nil, orTerm{}, false
+	}
+	return append(l, r...), orTerm{expr: b}, true
+}
+
+// orOperandDNF is orDNF for one operand of an `||` node, which may itself be one.
+func (pc probeCtx) orOperandDNF(e ast.Expr) ([][]ast.Expr, orTerm, bool) {
+	e = unparen(e)
+	if b, ok := e.(*ast.BinaryOp); ok && b.Op == "||" {
+		return pc.orDNF(b)
+	}
+	if p, ok := pc.probeFrom(e); ok && p.Op == "==" && len(p.Vals) == 1 {
+		return nil, orTerm{expr: e, eq: true, on: p}, true
+	}
+	g, ok := pc.tryDNF(e)
+	return g, orTerm{expr: e}, ok
+}
+
+// andDNF is tryDNF for an `&&` node. It takes the cross-product over the node's whole
+// `&&` spine at once, in spine order, which gives the groups -- and their order -- that
+// nesting the products pairwise does. Each operand has at least one group, so a product
+// over part of the spine never exceeds the product over all of it, and the bound is hit
+// exactly when the pairwise products would hit it.
+//
+// Multiplying pairwise copies the left operand's conjuncts into a fresh group at every
+// node, which on a left-deep chain of n conjuncts costs O(n^2). Here an operand with one
+// group is appended to the groups in place, and only an operand with two or more groups
+// -- at most log2(maxDNFGroups) of them can pass the bound -- copies the groups so far.
+func (pc probeCtx) andDNF(b *ast.BinaryOp) ([][]ast.Expr, bool) {
+	var acc [][]ast.Expr
+	for i, c := range flattenAnd(b, nil) {
+		g, ok := pc.tryDNF(c)
+		if !ok || len(acc)*len(g) > maxDNFGroups {
+			return nil, false
+		}
+		switch {
+		case i == 0:
+			acc = g
+		case len(g) == 1:
+			for j := range acc {
+				acc[j] = append(acc[j], g[0]...)
+			}
+		default:
+			out := make([][]ast.Expr, 0, len(acc)*len(g))
+			for _, ga := range acc {
+				for _, gb := range g {
+					ng := make([]ast.Expr, 0, len(ga)+len(gb))
+					ng = append(ng, ga...)
+					ng = append(ng, gb...)
+					out = append(out, ng)
+				}
+			}
+			acc = out
+		}
+	}
+	return acc, true
 }
 
 // flattenAnd collects the top-level `&&` conjuncts of e (unwrapping parentheses).
