@@ -11,7 +11,8 @@ import (
 // evaluation must not change any of them -- in particular the cases where a builtin
 // materializes a lazy list whose element refers back to the attribute being
 // evaluated, which only see the cycle if the list is evaluated as part of the same
-// evaluation.
+// evaluation. The countMatches and evalInEachContext cases are later: a nested ad sees
+// the ad around it, so they are cycles.
 func TestCycleDetectionGolden(t *testing.T) {
 	cases := []struct{ src, want string }{
 		{`[A = member(1, {A})]`, "false"},
@@ -25,8 +26,8 @@ func TestCycleDetectionGolden(t *testing.T) {
 		{`[A = max({A,2})]`, "error"},
 		{`[A = avg({A})]`, "error"},
 		{`[A = quantize(3, {A})]`, "error"},
-		{`[A = countMatches(B, {[C=1]}); B = A]`, "0"},
-		{`[A = evalInEachContext(A, {[C=1]})]`, "[[undefined]]"},
+		{`[A = countMatches(B, {[C=1]}); B = A]`, "error"},
+		{`[A = evalInEachContext(A, {[C=1]})]`, "error"},
 		{`[A = {A}[0]]`, "error"},
 		{`[A = {B}[0]; B = A]`, "error"},
 		{`[A = member(1, {B}); B = {A}[0]]`, "false"},
@@ -36,7 +37,7 @@ func TestCycleDetectionGolden(t *testing.T) {
 		{`[A = member(B, {1}); B = member(A, {1})]`, "error"},
 		{`[L = {A}; A = member(1, L)]`, "false"},
 		{`[A = allCompare("<", {A, 3}, 5)]`, "error"},
-		{`[A = evalInEachContext(B, {[C=1]}); B = A]`, "[undefined]"},
+		{`[A = evalInEachContext(B, {[C=1]}); B = A]`, "error"},
 		{`[A = B; B = C; C = D; D = E; E = F; F = G; G = H; H = I; I = A]`, "error"}, // deeper than the inline set
 		{`[A = B; B = C; C = D; D = E; E = F; F = G; G = H; H = I; I = 7]`, "7"},
 	}
