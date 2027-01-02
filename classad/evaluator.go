@@ -2139,10 +2139,9 @@ func (e *Evaluator) evaluateIfThenElse(args []ast.Expr) Value {
 //
 // where the slot advertises AvailableGPUs = { GPUs_tag1, ... } with each GPUs_tagN a
 // nested ad, and MY.RequireGPUs is a job expression like `Capability > 4` evaluated
-// against each GPU ad. Limitation vs. the reference engine: it does not perform the
-// MY/TARGET alternate-scope reversal, so an expression mixing a nested ad's own
-// attributes with MY/TARGET job/slot attributes is not fully supported; requirements
-// over the nested (GPU) ad's own attributes -- the common case -- work as expected.
+// against each GPU ad. The expression may also name attributes of the job, as
+// condor_submit's gpus_minimum_memory does with GlobalMemoryMb >= GPUsMinMemory; see
+// evalInNested.
 func (e *Evaluator) evaluateEvalInEach(args []ast.Expr, wantList bool) Value {
 	if len(args) != 2 {
 		return NewErrorValue()
@@ -2167,16 +2166,21 @@ func (e *Evaluator) evaluateEvalInEach(args []ast.Expr, wantList bool) Value {
 	if err != nil {
 		return NewErrorValue()
 	}
+	// The ad the nested ads belong to: the one the list was read in.
+	container := listV.list().scope
+	if container == nil {
+		container = e.classad
+	}
 	if wantList {
 		out := make([]Value, len(elems))
 		for i, el := range elems {
-			out[i] = e.evalInNested(evalExpr, el)
+			out[i] = e.evalInNested(evalExpr, el, container)
 		}
 		return NewListValue(out)
 	}
 	var n int64
 	for _, el := range elems {
-		if b, ok := boolEquiv(e.evalInNested(evalExpr, el)); ok && b {
+		if b, ok := boolEquiv(e.evalInNested(evalExpr, el, container)); ok && b {
 			n++
 		}
 	}
@@ -2186,13 +2190,28 @@ func (e *Evaluator) evaluateEvalInEach(args []ast.Expr, wantList bool) Value {
 // evalInNested evaluates expr with the nested ad (elem, which must evaluate to a
 // ClassAd) as the innermost scope; a non-ClassAd element yields undefined/error,
 // which countMatches simply does not count.
-func (e *Evaluator) evalInNested(expr ast.Expr, elem Value) Value {
+//
+// A name the nested ad lacks is looked up in container, the ad it belongs to, and then
+// in container's TARGET, which is also the nested ad's TARGET. So when a job evaluates
+// an expression over a slot's devices, TARGET there is the job: the reverse of what it
+// means in the rest of the job's expression. This mirrors evaluateInContext in
+// src/condor_utils/compat_classad.cpp.
+func (e *Evaluator) evalInNested(expr ast.Expr, elem Value, container *ClassAd) Value {
 	ad, err := elem.ClassAdValue()
 	if err != nil {
 		if elem.IsUndefined() {
 			return NewUndefinedValue()
 		}
 		return NewErrorValue()
+	}
+	if container != nil {
+		target := e.targetOf(container)
+		if target == nil && e.classad != nil && container == e.targetOf(e.classad) {
+			// EvalWithContext pairs the ads in one direction only.
+			target = e.classad
+		}
+		// The links go on a copy, as in selectAttr: the ad may be shared.
+		ad = &ClassAd{ad: ad.ad, index: ad.index, target: target, parent: container, lexicalParent: true}
 	}
 	return e.child(ad).Evaluate(expr)
 }
